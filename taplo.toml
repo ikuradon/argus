@@ -1,0 +1,8 @@
+include = ["**/*.toml"]
+exclude = ["**/rustfmt.toml", "web/**", "target/**", "**/target/**", "data/**", "spike/**/results/**"]
+
+[formatting]
+indent_string = "  "
+array_auto_collapse = false
+array_auto_expand = false
+reorder_keys = false

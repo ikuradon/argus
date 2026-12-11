@@ -1,0 +1,42 @@
+// Size budgets (docs/s5-design.md §2.2, §10.7). Measured on gzip of the shipped files.
+import { gzipSync } from 'node:zlib';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+const dist = new URL('../dist/', import.meta.url).pathname;
+const walk = (d) =>
+  readdirSync(d).flatMap((n) => {
+    const p = join(d, n);
+    return statSync(p).isDirectory() ? walk(p) : [p];
+  });
+const files = walk(dist).filter((f) => !/\.(br|gz)$/.test(f) && !f.endsWith('manifest.tsv') && !f.endsWith('.gitkeep'));
+const gz = (f) => gzipSync(readFileSync(f), { level: 9 }).length;
+const html = readFileSync(join(dist, 'index.html'), 'utf8');
+const startup = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => join(dist, m[1]));
+const sum = (list) => list.reduce((n, f) => n + gz(f), 0);
+const embedded = walk(dist)
+  .filter((f) => !f.endsWith('manifest.tsv') && !f.endsWith('.gitkeep'))
+  .reduce((n, f) => n + statSync(f).size, 0);
+const report = {
+  entry_js_gzip: sum(files.filter((f) => /assets\/app\..*\.js$/.test(f))),
+  startup_gzip: sum(startup),
+  all_js_gzip: sum(files.filter((f) => f.endsWith('.js'))),
+  css_gzip: sum(files.filter((f) => f.endsWith('.css'))),
+  all_assets_gzip: sum(files),
+  embedded_bytes_identity_br_gz: embedded
+};
+const BUDGET = {
+  entry_js_gzip: 90 * 1024,
+  startup_gzip: 105 * 1024,
+  all_js_gzip: 120 * 1024,
+  css_gzip: 15 * 1024,
+  all_assets_gzip: 140 * 1024,
+  embedded_bytes_identity_br_gz: 1.5 * 1024 * 1024
+};
+let failed = false;
+for (const [k, v] of Object.entries(report)) {
+  const over = v > BUDGET[k];
+  failed ||= over;
+  process.stdout.write(`${over ? 'OVER ' : 'ok   '}${k.padEnd(32)} ${String(v).padStart(8)} / ${BUDGET[k]}\n`);
+}
+if (failed) process.exit(1);

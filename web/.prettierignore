@@ -1,0 +1,5 @@
+# prettier only formats .svelte; oxfmt owns every other file type
+*
+!src/**/*.svelte
+!src/
+!src/components/

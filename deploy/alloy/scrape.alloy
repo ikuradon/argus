@@ -1,0 +1,32 @@
+// Substitute the receiver and the private Traefik scrape target of the production host.
+// See README.md for the local Serve bridge and ingest textfile directory.
+prometheus.scrape "argus_serve" {
+  job_name        = "argus-serve"
+  targets         = [{ "__address__" = "127.0.0.1:19190", "site" = "production" }]
+  scrape_interval = "30s"
+  scrape_timeout  = "5s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}
+
+prometheus.exporter.unix "argus_ingest" {
+  disable_collectors = ["*"]
+  enable_collectors  = ["textfile"]
+  textfile {
+    directory = "/run/argus-metrics"
+  }
+}
+
+prometheus.scrape "argus_ingest" {
+  job_name        = "argus-ingest"
+  targets         = prometheus.exporter.unix.argus_ingest.targets
+  scrape_interval = "30s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}
+
+// Omit this if the existing shared Traefik scrape exports router metrics.
+prometheus.scrape "argus_edge" {
+  job_name        = "argus-edge"
+  targets         = [{ "__address__" = "127.0.0.1:19191", "site" = "production" }]
+  scrape_interval = "30s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}

@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spike/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+argus-panoptes = { path = "crates/argus-panoptes" }
+argus-meta = { path = "crates/argus-meta" }
+argus-ingest = { path = "crates/argus-ingest" }
+argus-backfill = { path = "crates/argus-backfill" }
+argus-artemis = { path = "crates/argus-artemis" }
+argus-index = { path = "crates/argus-index" }
+argus-minos = { path = "crates/argus-minos" }
+argus-nostr = { path = "crates/argus-nostr" }
+argus-obs = { path = "crates/argus-obs" }
+argus-proto = { path = "crates/argus-proto" }
+argus-query = { path = "crates/argus-query" }
+argus-rules = { path = "crates/argus-rules" }
+argus-serve = { path = "crates/argus-serve" }
+argus-text = { path = "crates/argus-text" }
+anyhow = "=1.0.105"
+async-trait = "=0.1.89"
+base64 = "=0.22.1"
+bech32 = "=0.12.0"
+clap = { version = "=4.6.1", features = ["derive", "env"] }
+hex = "=0.4.3"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+ipnet = "=2.12.2"
+lindera = { version = "=7.3.0", default-features = false }
+lindera-dictionary = { version = "=7.3.0", default-features = false }
+negentropy = "=0.5.3"
+prometheus = "=0.14.0"
+ring = "=0.17.14"
+proptest = "=1.11.0"
+rayon = "=1.12.0"
+redb = "=4.6.0"
+secp256k1 = "=0.31.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+sha2 = "=0.10.9"
+tantivy = "=0.27.0"
+tantivy-tokenizer-api = "=0.7.0"
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+time = "=0.3.55"
+tokio = { version = "=1.54.1", features = ["sync"] }
+toml = "=1.1.2"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["json"] }
+tungstenite = "=0.29.0"
+unicode-normalization = "=0.1.26"
+unicode-script = "=0.5.8"
+unicode-segmentation = "=1.13.3"
+url = "=2.5.9"
+zstd = "=0.13.6"
+
+[profile.dev]
+debug = 0
+
+# redb optimized in debug builds and tests: the metadata cost guards (crates/argus-meta/tests/cost.rs,
+# crates/argus-panoptes/tests/exclusion_cost.rs) load a million rows. Test time only.
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.test]
+debug = 0

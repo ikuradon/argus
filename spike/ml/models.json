@@ -1,0 +1,6 @@
+{
+  "30m": {"revision": "24899e5de370b56d179604a007c0d727bf144504", "dimensions": 256, "onnx_revision": "1b41a27f31213fc55a9c4653c067770e39406408"},
+  "70m": {"revision": "07a8b0aba47d29d2ca21f89b915c1efe2c23d1cc", "dimensions": 384},
+  "130m": {"revision": "e3114c6ee10dbab8b4b235fbc6dcf9dd4d5ac1a6", "dimensions": 512, "onnx_revision": "cbd305d39c17cc58375ceb29586996e7d98d48c0"},
+  "310m": {"revision": "18b60fb8c2b9df296fb4212bb7d23ef94e579cd3", "dimensions": 768, "onnx_revision": "fcf9f60dcb54b4271358de97c0688ec2b97325a6"}
+}

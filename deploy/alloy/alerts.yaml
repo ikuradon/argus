@@ -1,0 +1,154 @@
+groups:
+  - name: argus-s3r
+    rules:
+      - alert: ArgusLastEventOld
+        # Not while the weekly maintenance step (D46) has ingest stopped, and only for 30 minutes of it.
+        expr: |
+          (argus_ingest_last_event_age_seconds{job="argus-ingest"} > 900)
+          unless on() (
+            argus_maintenance_meta_check_in_progress{job="argus-ingest"} == 1
+            and (time() - argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest"}) < 1800
+          )
+        for: 2m
+        annotations:
+          summary: Argus has received no new live event for over 15 minutes
+      - alert: ArgusHourlyReconcileOverdue
+        expr: |
+          (time() - argus_sync_last_success_timestamp{job="argus-ingest",source="yabu-me",window="hourly"} > 5400)
+          or absent(argus_sync_last_success_timestamp{job="argus-ingest",source="yabu-me",window="hourly"})
+        for: 5m
+        annotations:
+          summary: Argus has missed the hourly reconciliation deadline
+      - alert: ArgusReaderUnavailable
+        expr: |
+          (argus_serve_reader_available{job="argus-serve"} == 0)
+          or (up{job="argus-serve"} == 0)
+          or absent(up{job="argus-serve"})
+        for: 2m
+        annotations:
+          summary: Argus serve or its adopted reader is unavailable
+      - alert: ArgusReaderOld
+        expr: |
+          (
+            (argus_serve_reader_age_seconds{job="argus-serve"} > 900)
+            unless on() (
+              argus_maintenance_meta_check_in_progress{job="argus-ingest"} == 1
+              and (time() - argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest"}) < 1800
+            )
+          )
+          or (argus_serve_reload_failure_seconds{job="argus-serve"} > 60)
+        for: 2m
+        annotations:
+          summary: Inspect Argus reader age and snapshot publication
+      - alert: ArgusIngestSafeMode
+        expr: argus_ingest_safe_mode{job="argus-ingest"} == 1
+        annotations:
+          summary: Close the Argus public entry and check metadata recovery
+      - alert: ArgusRemovalDeferred
+        expr: argus_reconcile_deferred{job="argus-ingest",source="yabu-me"} > 0
+        for: 1m
+        annotations:
+          summary: Argus reconciliation has removals awaiting approval
+      - alert: ArgusIngestStopped
+        expr: |
+          (
+            (time() - node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom"} > 180)
+            or absent(node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom"})
+            or (up{job="argus-ingest"} == 0)
+          )
+          unless on() (
+            argus_maintenance_meta_check_in_progress{job="argus-ingest"} == 1
+            and (time() - argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest"}) < 1800
+          )
+        for: 2m
+        annotations:
+          summary: Argus ingest has stopped updating metrics or the collector is unavailable
+      - alert: ArgusPublic5xx
+        expr: |
+          sum(increase(traefik_router_requests_total{router=~"argus-(http|ws)@file",code=~"5.."}[5m])) >= 5
+        for: 2m
+        annotations:
+          summary: Argus public routes are returning 5xx
+      - alert: ArgusSearchP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(traefik_router_request_duration_seconds_bucket{router="argus-search@file",code=~"2.."}[5m]))
+          ) > 0.3
+          and
+          sum(increase(traefik_router_request_duration_seconds_count{router="argus-search@file",code=~"2.."}[5m])) >= 20
+        for: 10m
+        annotations:
+          summary: Argus successful HTTP search p95 exceeds 300 ms at Traefik
+      - alert: ArgusLiveDeliveryInterrupted
+        expr: increase(argus_serve_live_park_expired_total{job="argus-serve"}[5m]) > 0
+        annotations:
+          summary: Argus live subscriptions reached the wait limit
+      - alert: ArgusLiveDeliveryParked
+        expr: argus_serve_live_park_oldest_seconds{job="argus-serve"} >= 300
+        annotations:
+          summary: Argus live delivery has been waiting for at least 300 seconds
+      - alert: ArgusSubscriptionCapacityFull
+        expr: |
+          argus_serve_reserved_live_subscriptions{job="argus-serve"}
+          >= argus_serve_max_total_subscriptions{job="argus-serve"} > 0
+        for: 5m
+        annotations:
+          summary: Argus has filled its global subscription capacity
+      - alert: ArgusSubscriptionCapacityRejected
+        expr: increase(argus_serve_rate_limited_total{job="argus-serve",reason="subscription_limit_global"}[5m]) > 0
+        annotations:
+          summary: Argus refused registrations at the global subscription limit
+      - alert: ArgusInitialWorkerUnhealthy
+        expr: argus_serve_initial_worker_unhealthy{job="argus-serve"} == 1
+        annotations:
+          summary: Argus initial search worker pool requires a restart
+      - alert: ArgusMetaIntegrityCheckFailed
+        expr: argus_meta_check_failed{job="argus-ingest"} == 1
+        annotations:
+          summary: The Argus metadata integrity check failed; stop ingest cleanly and inspect meta.redb before any upgrade
+      - alert: ArgusMetaIntegrityCheckStale
+        expr: time() - argus_meta_check_last_success_timestamp_seconds{job="argus-ingest"} > 691200
+        for: 30m
+        annotations:
+          summary: The last successful Argus metadata integrity check is older than eight days
+      - alert: ArgusMaintenanceMetaCheckFailed
+        expr: |
+          (argus_maintenance_meta_check_last_result{job="argus-ingest"} == 0)
+          or (increase(argus_maintenance_meta_check_failures_total{job="argus-ingest"}[1h]) > 0)
+        annotations:
+          summary: The weekly Argus stopped-store metadata check failed or ingest did not restart; see the runbook before the next upgrade
+      - alert: ArgusMaintenanceMetaCheckMissed
+        # Stale, or the series is absent: the timer never ran, or a reboot cleared /run and the boot
+        # restore (argus-meta-check-metrics.service) did not bring it back.
+        expr: |
+          (time() - argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest"} > 691200)
+          or absent(argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest"})
+        # A day of grace: an install that has not run its first step yet, or a boot restore that is a
+        # little late, is not a missed week.
+        for: 1d
+        annotations:
+          summary: No weekly Argus stopped-store metadata check has succeeded for over eight days, or its metric is missing
+      - alert: ArgusMetaExportFailed
+        # Until a later export succeeds. A failed removal of old exports carries a time that is not
+        # older than the success it came with.
+        expr: |
+          (argus_backup_last_failure_timestamp_seconds{job="argus-ingest"} > 0)
+          >= argus_backup_last_success_timestamp_seconds{job="argus-ingest"}
+        annotations:
+          summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+      - alert: ArgusMetaExportStale
+        expr: time() - argus_backup_last_success_timestamp_seconds{job="argus-ingest"} > 129600
+        for: 1h
+        annotations:
+          summary: The newest complete Argus metadata export is older than 36 hours
+      - alert: ArgusR2MetaExportStale
+        # Written by the host job that copies the exports to R2 (deploy/maintenance/r2-meta-export.sh)
+        # after a run that succeeded, into /run: absent when it never did, or not since a reboot.
+        # `for` is the day of grace of the absent arm, so the age arm starts at one day and pages at
+        # an age of two.
+        expr: |
+          (time() - argus_r2_meta_export_newest_timestamp_seconds{job="argus-ingest"} > 86400)
+          or absent(argus_r2_meta_export_newest_timestamp_seconds{job="argus-ingest"})
+        for: 1d
+        annotations:
+          summary: The newest Argus metadata export on R2 is older than 48 hours, or the host job has reported nothing for a day

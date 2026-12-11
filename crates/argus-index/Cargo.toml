@@ -1,0 +1,22 @@
+[package]
+name = "argus-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+argus-nostr.workspace = true
+argus-proto.workspace = true
+argus-rules.workspace = true
+argus-text.workspace = true
+tantivy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zstd.workspace = true

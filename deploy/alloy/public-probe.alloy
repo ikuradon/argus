@@ -1,0 +1,22 @@
+// Load on an Alloy host outside the production host while this endpoint is public.
+prometheus.exporter.blackbox "argus_public" {
+  config_file = "/etc/alloy/argus-public-probe.yaml"
+
+  target {
+    name    = "argus-public-nip11"
+    address = "https://search.yabu.me/"
+    module  = "argus_nip11"
+  }
+  target {
+    name    = "argus-public-search"
+    address = "https://search.yabu.me/api/search"
+    module  = "argus_search"
+  }
+}
+
+prometheus.scrape "argus_public_probe" {
+  targets         = prometheus.exporter.blackbox.argus_public.targets
+  scrape_interval = "30s"
+  scrape_timeout  = "10s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}

@@ -1,0 +1,926 @@
+{
+  "grammar_version": 2,
+  "valid": [
+    {
+      "q": "(foo OR bar) live:true mode:keyword",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "or",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "foo"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "bar"
+                }
+              }
+            ]
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "live",
+              "value": true
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "mode",
+              "value": "keyword"
+            }
+          }
+        ]
+      },
+      "canonical": "(foo OR bar) live:true mode:keyword",
+      "warnings": []
+    },
+    {
+      "q": "(猫 live:false)",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "live",
+              "value": false
+            }
+          }
+        ]
+      },
+      "canonical": "猫 live:false",
+      "warnings": []
+    },
+    {
+      "q": "foo \"live:true\"",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "quote",
+              "value": "live:true"
+            }
+          }
+        ]
+      },
+      "canonical": "foo \"live:true\"",
+      "warnings": []
+    },
+    {
+      "q": "Live:true live：true",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "Live:true"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "live：true"
+            }
+          }
+        ]
+      },
+      "canonical": "Live:true live：true",
+      "warnings": []
+    },
+    {
+      "q": "(foo (bar live:true))",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "bar"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "live",
+              "value": true
+            }
+          }
+        ]
+      },
+      "canonical": "foo bar live:true",
+      "warnings": []
+    },
+    {
+      "q": "foo OR bar baz",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "and",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "bar"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "baz"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "canonical": "foo OR bar baz",
+      "warnings": []
+    },
+    {
+      "q": "foo -bar",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "bar"
+              }
+            }
+          }
+        ]
+      },
+      "canonical": "foo -bar",
+      "warnings": []
+    },
+    {
+      "q": "foo -(bar OR baz)",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "or",
+              "children": [
+                {
+                  "type": "predicate",
+                  "predicate": {
+                    "type": "word",
+                    "value": "bar"
+                  }
+                },
+                {
+                  "type": "predicate",
+                  "predicate": {
+                    "type": "word",
+                    "value": "baz"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "canonical": "foo -(bar OR baz)",
+      "warnings": []
+    },
+    {
+      "q": "(foo) bar",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "bar"
+            }
+          }
+        ]
+      },
+      "canonical": "foo bar",
+      "warnings": []
+    },
+    {
+      "q": "foo OR: or",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "OR:"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "or"
+            }
+          }
+        ]
+      },
+      "canonical": "foo OR: or",
+      "warnings": []
+    },
+    {
+      "q": "12:30 Re:ゼロ https://example.org/a :smile: ＯＲ －foo OR:",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "12:30"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "Re:ゼロ"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "https://example.org/a"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": ":smile:"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "ＯＲ"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "－foo"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "OR:"
+            }
+          }
+        ]
+      },
+      "canonical": "12:30 Re:ゼロ https://example.org/a :smile: ＯＲ －foo OR:",
+      "warnings": []
+    },
+    {
+      "q": "(´・ω・`)",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "word",
+          "value": "´・ω・`"
+        }
+      },
+      "canonical": "´・ω・`",
+      "warnings": []
+    },
+    {
+      "q": "kind:01",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "kind",
+          "value": 1
+        }
+      },
+      "canonical": "kind:1",
+      "warnings": []
+    },
+    {
+      "q": "t:OR",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "tag",
+          "value": "OR"
+        }
+      },
+      "canonical": "t:OR",
+      "warnings": []
+    },
+    {
+      "q": "t:\"x\" OR bar",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "tag",
+              "value": "x"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "bar"
+            }
+          }
+        ]
+      },
+      "canonical": "t:x OR bar",
+      "warnings": []
+    },
+    {
+      "q": "\"OR\" \"-foo\"",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "quote",
+              "value": "OR"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "quote",
+              "value": "-foo"
+            }
+          }
+        ]
+      },
+      "canonical": "\"OR\" \"-foo\"",
+      "warnings": []
+    },
+    {
+      "q": "since:0日前 until:1日前",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "since",
+              "value": {
+                "type": "days_ago",
+                "value": 0
+              }
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "until",
+              "value": {
+                "type": "days_ago",
+                "value": 1
+              }
+            }
+          }
+        ]
+      },
+      "canonical": "since:今日 until:昨日",
+      "warnings": []
+    },
+    {
+      "q": "猫 OR domain:example.org",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "domain",
+              "value": "example.org"
+            }
+          }
+        ]
+      },
+      "canonical": "猫 OR domain:example.org",
+      "warnings": [
+        "ignored_domain"
+      ]
+    },
+    {
+      "q": "site:BÜCHER.example.",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "site",
+          "value": "xn--bcher-kva.example"
+        }
+      },
+      "canonical": "site:xn--bcher-kva.example",
+      "warnings": []
+    },
+    {
+      "q": "mention:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "mention",
+          "value": {
+            "type": "pubkey",
+            "value": "abababababababababababababababababababababababababababababababab"
+          }
+        }
+      },
+      "canonical": "to:abababababababababababababababababababababababababababababababab",
+      "warnings": []
+    },
+    {
+      "q": "reply:e:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "reply",
+          "value": {
+            "type": "event",
+            "value": "abababababababababababababababababababababababababababababababab"
+          }
+        }
+      },
+      "canonical": "reply:abababababababababababababababababababababababababababababababab",
+      "warnings": []
+    },
+    {
+      "q": "to:a:030000:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB:d:part",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "mention",
+          "value": {
+            "type": "address",
+            "value": "30000:abababababababababababababababababababababababababababababababab:d:part"
+          }
+        }
+      },
+      "canonical": "to:a:30000:abababababababababababababababababababababababababababababababab:d:part",
+      "warnings": []
+    },
+    {
+      "q": "reply:a:000:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "reply",
+          "value": {
+            "type": "address",
+            "value": "0:abababababababababababababababababababababababababababababababab:"
+          }
+        }
+      },
+      "canonical": "reply:a:0:abababababababababababababababababababababababababababababababab:",
+      "warnings": []
+    },
+    {
+      "q": "to:i:AbC:xyz",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "mention",
+          "value": {
+            "type": "external",
+            "value": "AbC:xyz"
+          }
+        }
+      },
+      "canonical": "to:i:AbC:xyz",
+      "warnings": []
+    },
+    {
+      "q": "from:_@BÜCHER.example",
+      "ast": {
+        "type": "predicate",
+        "predicate": {
+          "type": "from",
+          "value": {
+            "type": "nip05",
+            "value": {
+              "name": "_",
+              "domain": "xn--bcher-kva.example"
+            }
+          }
+        }
+      },
+      "canonical": "from:_@xn--bcher-kva.example",
+      "warnings": []
+    }
+  ],
+  "invalid": [
+    {
+      "q": "猫 live:",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 9
+      }
+    },
+    {
+      "q": "猫 live: true",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 9
+      }
+    },
+    {
+      "q": "猫 live:\"true\"",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 15
+      }
+    },
+    {
+      "q": "猫 live:\"\"",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 11
+      }
+    },
+    {
+      "q": "猫 live:猫",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 12
+      }
+    },
+    {
+      "q": "foo live:TRUE",
+      "code": "invalid_live_value",
+      "span": {
+        "start": 9,
+        "end": 13
+      }
+    },
+    {
+      "q": "foo OR bar live:true",
+      "code": "invalid_live_placement",
+      "span": {
+        "start": 11,
+        "end": 20
+      }
+    },
+    {
+      "q": "猫 -live:true",
+      "code": "invalid_live_placement",
+      "span": {
+        "start": 5,
+        "end": 14
+      }
+    },
+    {
+      "q": "猫 live:true live:false",
+      "code": "invalid_live_placement",
+      "span": {
+        "start": 14,
+        "end": 24
+      }
+    },
+    {
+      "q": "live:true",
+      "code": "positive_required",
+      "span": {
+        "start": 0,
+        "end": 9
+      }
+    },
+    {
+      "q": "foo live:true mode:semantic",
+      "code": "unsupported_mode",
+      "span": {
+        "start": 14,
+        "end": 27
+      }
+    },
+    {
+      "q": "foo live:true mode:hybrid",
+      "code": "unsupported_mode",
+      "span": {
+        "start": 14,
+        "end": 25
+      }
+    },
+    {
+      "q": "kind:",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 5
+      }
+    },
+    {
+      "q": "kind: 1",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 6
+      }
+    },
+    {
+      "q": "foo OR(bar)",
+      "code": "syntax",
+      "span": {
+        "start": 4,
+        "end": 6
+      }
+    },
+    {
+      "q": "(OR)",
+      "code": "syntax",
+      "span": {
+        "start": 1,
+        "end": 3
+      }
+    },
+    {
+      "q": "foo - bar",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 6
+      }
+    },
+    {
+      "q": "--foo",
+      "code": "syntax",
+      "span": {
+        "start": 1,
+        "end": 2
+      }
+    },
+    {
+      "q": "foo\"bar\"",
+      "code": "syntax",
+      "span": {
+        "start": 3,
+        "end": 4
+      }
+    },
+    {
+      "q": "(foo)bar",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 6
+      }
+    },
+    {
+      "q": "t:\"x\"OR bar",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 6
+      }
+    },
+    {
+      "q": "t:\"x\"y",
+      "code": "syntax",
+      "span": {
+        "start": 5,
+        "end": 6
+      }
+    },
+    {
+      "q": "()",
+      "code": "syntax",
+      "span": {
+        "start": 1,
+        "end": 2
+      }
+    },
+    {
+      "q": "foo OR",
+      "code": "syntax",
+      "span": {
+        "start": 4,
+        "end": 6
+      }
+    },
+    {
+      "q": "foo OR OR bar",
+      "code": "syntax",
+      "span": {
+        "start": 7,
+        "end": 9
+      }
+    },
+    {
+      "q": "\"foo",
+      "code": "syntax",
+      "span": {
+        "start": 0,
+        "end": 4
+      }
+    },
+    {
+      "q": "\"\"",
+      "code": "syntax",
+      "span": {
+        "start": 0,
+        "end": 2
+      }
+    },
+    {
+      "q": "\"a\\n\"",
+      "code": "syntax",
+      "span": {
+        "start": 2,
+        "end": 4
+      }
+    },
+    {
+      "q": "foo OR -bar",
+      "code": "positive_required",
+      "span": {
+        "start": 0,
+        "end": 11
+      }
+    },
+    {
+      "q": "domain:x",
+      "code": "positive_required",
+      "span": {
+        "start": 0,
+        "end": 8
+      }
+    },
+    {
+      "q": "has:zap",
+      "code": "unsupported_has_zap",
+      "span": {
+        "start": 0,
+        "end": 7
+      }
+    },
+    {
+      "q": "mode:hybrid foo",
+      "code": "unsupported_mode",
+      "span": {
+        "start": 0,
+        "end": 11
+      }
+    },
+    {
+      "q": "kind:65536",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 10
+      }
+    },
+    {
+      "q": "kind:1,2",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 8
+      }
+    },
+    {
+      "q": "site:127.0.0.1",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 14
+      }
+    },
+    {
+      "q": "since:2025-02-29",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 16
+      }
+    },
+    {
+      "q": "foo (mode:keyword OR bar)",
+      "code": "invalid_mode_placement",
+      "span": {
+        "start": 5,
+        "end": 17
+      }
+    },
+    {
+      "q": "from:A@example.org",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 18
+      }
+    },
+    {
+      "q": "to:i:",
+      "code": "invalid_value",
+      "span": {
+        "start": 0,
+        "end": 5
+      }
+    }
+  ]
+}

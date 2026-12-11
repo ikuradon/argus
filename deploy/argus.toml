@@ -1,0 +1,55 @@
+data_dir = "/var/lib/argus"
+spool_dir = "/var/lib/argus/spool"
+backup_dir = "/var/backups/argus"
+denylist = "/etc/argus-policy/denylist.json"
+signal_socket = "/run/argus/generation.sock"
+snapshot_retention_seconds = 600
+maintenance_seconds = 60
+backfill_threads = 1
+# 17:00–20:00 UTC = 翌日 02:00–05:00 JST
+monthly_night_utc = [17, 20]
+# Bounded graceful ingest stop (below the 60 s stop_grace_period).
+shutdown_seconds = 45
+
+[size_limits]
+content_bytes = 65536
+event_bytes = 262144
+
+[serve]
+# Example addresses: match ARGUS_SERVE_BACKEND_IP and the fixed Traefik IP on the site backend bridge (ARGUS_BACKEND_NETWORK).
+listen = "10.88.0.3:8080"
+ws_listen = "10.88.0.3:8081"
+metrics_listen = "127.0.0.1:9090"
+trusted_proxies = ["10.88.0.2/32"]
+requests_per_minute = 120
+request_burst = 30
+http_connections = 512
+http_connections_per_ip = 64
+ws_connections = 4096
+ws_connections_per_ip = 64
+max_total_subscriptions = 1024
+max_subscriptions_per_ip = 512
+socket_buffer_bytes = 65536
+# Bounded graceful serve stop (below the 30 s stop_grace_period).
+shutdown_seconds = 20
+live_access = "anyone"
+# WebUI: the public origin of this site, for the CSP connect-src (wss://… is derived from it).
+# Enable together with the Traefik static routes (deploy/traefik-http.public.yaml).
+# public_origin = "https://search.yabu.me"
+ws_max_lifetime = 3600
+max_message_length = 65536
+max_subscriptions = 8
+max_filters = 8
+max_limit = 100
+default_limit = 20
+max_subid_length = 64
+
+[[sources]]
+id = "yabu-me"
+# Required, site-specific: the upstream relay URL on the internal network. The value below is a
+# synthetic placeholder and must be replaced.
+transport = { type = "relay", url = "ws://relay.example:7777" }
+kinds = [0, 1, 20, 42, 1111, 30023]
+negentropy = true
+req_limit = 500
+requests_per_second = 2

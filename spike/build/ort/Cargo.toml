@@ -1,0 +1,11 @@
+[package]
+name = "argus-spike-ort"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "download-binaries", "tls-rustls"] }
+
+[profile.release]
+strip = "symbols"

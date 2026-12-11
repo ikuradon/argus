@@ -1,0 +1,46 @@
+[package]
+name = "argus-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argus-index.workspace = true
+argus-nostr.workspace = true
+argus-proto.workspace = true
+argus-query.workspace = true
+argus-rules.workspace = true
+argus-text.workspace = true
+base64.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+libc = "=0.2.191"
+socket2 = "=0.6.5"
+prometheus.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tantivy.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util", "signal"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "=0.3.34", features = ["sink"] }
+tantivy-tokenizer-api.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots = "=1.0.12"
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
+secp256k1.workspace = true
+tempfile.workspace = true
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }

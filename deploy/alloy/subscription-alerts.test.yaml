@@ -1,0 +1,70 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'argus_serve_open_subscriptions{job="argus-serve",instance="full"}'
+        values: '1024+0x6 976'
+      - series: 'argus_serve_reserved_live_subscriptions{job="argus-serve",instance="full"}'
+        values: '1024+0x6 976'
+      - series: 'argus_serve_max_total_subscriptions{job="argus-serve",instance="full"}'
+        values: '1024+0x7'
+      - series: 'argus_serve_rate_limited_total{job="argus-serve",instance="full",reason="subscription_limit_global"}'
+        values: '0 0 0 0 0 2 2 2'
+      - series: 'argus_serve_open_subscriptions{job="argus-serve",instance="short"}'
+        values: '1024+0x2 976+0x4'
+      - series: 'argus_serve_reserved_live_subscriptions{job="argus-serve",instance="short"}'
+        values: '1024+0x2 976+0x4'
+      - series: 'argus_serve_max_total_subscriptions{job="argus-serve",instance="short"}'
+        values: '1024+0x7'
+      - series: 'argus_serve_rate_limited_total{job="argus-serve",instance="short",reason="subscription_limit_global"}'
+        values: '7+0x3 0+0x3'
+      - series: 'argus_serve_rate_limited_total{job="argus-serve",instance="short",reason="subscription_limit_ip"}'
+        values: '0+1x7'
+      - series: 'argus_serve_open_subscriptions{job="argus-serve",instance="credits-full"}'
+        values: '1023 1020 1021 1023+0x4'
+      - series: 'argus_serve_live_replacement_credits{job="argus-serve",instance="credits-full"}'
+        values: '1 4 3 1+0x3 0'
+      - series: 'argus_serve_reserved_live_subscriptions{job="argus-serve",instance="credits-full"}'
+        values: '1024+0x6 1023'
+      - series: 'argus_serve_max_total_subscriptions{job="argus-serve",instance="credits-full"}'
+        values: '1024+0x7'
+      - series: 'argus_serve_rate_limited_total{job="argus-serve",instance="credits-full",reason="subscription_limit_global"}'
+        values: '0 0 0 0 0 1 1 1'
+      - series: 'argus_serve_open_subscriptions{job="argus-serve",instance="credits-short"}'
+        values: '1023+0x7'
+      - series: 'argus_serve_live_replacement_credits{job="argus-serve",instance="credits-short"}'
+        values: '1+0x2 0+0x4'
+      - series: 'argus_serve_reserved_live_subscriptions{job="argus-serve",instance="credits-short"}'
+        values: '1024+0x2 1023+0x4'
+      - series: 'argus_serve_max_total_subscriptions{job="argus-serve",instance="credits-short"}'
+        values: '1024+0x7'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgusSubscriptionCapacityFull
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ArgusSubscriptionCapacityRejected
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusSubscriptionCapacityFull
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: full }
+            exp_annotations:
+              summary: Argus has filled its global subscription capacity
+          - exp_labels: { job: argus-serve, instance: credits-full }
+            exp_annotations:
+              summary: Argus has filled its global subscription capacity
+      - eval_time: 5m
+        alertname: ArgusSubscriptionCapacityRejected
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: full, reason: subscription_limit_global }
+            exp_annotations:
+              summary: Argus refused registrations at the global subscription limit
+          - exp_labels: { job: argus-serve, instance: credits-full, reason: subscription_limit_global }
+            exp_annotations:
+              summary: Argus refused registrations at the global subscription limit
+      - eval_time: 7m
+        alertname: ArgusSubscriptionCapacityFull
+        exp_alerts: []

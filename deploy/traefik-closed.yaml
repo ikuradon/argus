@@ -1,0 +1,13 @@
+# Keep loaded on the shared file provider even while Argus is public.
+# Match the public file's entryPoint and TLS options.
+http:
+  routers:
+    argus-closed:
+      rule: 'Host(`search.yabu.me`)'
+      priority: 10000
+      entryPoints: [websecure]
+      tls: {}
+      observability:
+        accessLogs: false
+        tracing: false
+      service: noop@internal

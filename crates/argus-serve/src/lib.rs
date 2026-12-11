@@ -1,0 +1,283 @@
+mod api;
+mod cursor;
+mod drain;
+mod generation;
+mod http;
+mod input;
+mod live;
+#[cfg(test)]
+mod measurements;
+mod metrics;
+mod nip05;
+mod resources;
+mod search;
+#[cfg(test)]
+mod test_fixture;
+mod web;
+mod ws;
+
+use std::{
+  path::Path,
+  sync::{Arc, atomic::AtomicU64},
+  time::Duration,
+};
+
+use argus_proto::ServeConfig;
+use argus_query::{QueryError, Span};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Failure {
+  #[serde(skip)]
+  status: u16,
+  code: &'static str,
+  message: &'static str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  span: Option<Span>,
+}
+
+impl Failure {
+  const UNAVAILABLE: Self = Self::new(503, "snapshot_unavailable", "error: snapshot unavailable");
+  const EXPENSIVE: Self = Self::new(422, "query_too_expensive", "error: query too expensive");
+  const BUSY: Self = Self::new(503, "busy", "error: search busy");
+  const RATE: Self = Self::new(429, "rate_limited", "rate-limited: retry later");
+  const INVALID: Self = Self::new(400, "invalid_request", "invalid: request");
+  const LARGE: Self = Self::new(422, "result_too_large", "error: result too large");
+
+  const fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+    Self {
+      status,
+      code,
+      message,
+      span: None,
+    }
+  }
+
+  fn at(self, span: Span) -> Self {
+    Self {
+      span: Some(span),
+      ..self
+    }
+  }
+}
+
+impl From<QueryError> for Failure {
+  fn from(error: QueryError) -> Self {
+    let (status, message) = match error.code {
+      "unsupported_has_zap" => (422, "unsupported: has:zap requires zap receipts"),
+      "unsupported_mode" => (422, "unsupported: search mode"),
+      "syntax" => (400, "invalid: query syntax"),
+      "positive_required" => (400, "invalid: positive query term required"),
+      _ => (400, "invalid: query value or limit"),
+    };
+    Self::new(status, error.code, message).at(error.span)
+  }
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+struct Server {
+  generations: Arc<generation::GenerationManager>,
+  live: live::LiveHub,
+  resolver: nip05::Nip05Resolver,
+  limits: Arc<resources::Limits>,
+  metrics: Arc<metrics::Metrics>,
+  cursor: cursor::CursorCodec,
+  delivery: ws::DeliveryCache,
+  next_version: AtomicU64,
+  drain: Arc<drain::Drain>,
+  #[cfg(test)]
+  before_initial_fifo: std::sync::Mutex<Option<test_fixture::Gate>>,
+  #[cfg(test)]
+  before_page_confirm: std::sync::Mutex<Option<test_fixture::BlockingGate>>,
+  #[cfg(test)]
+  before_http_handoff: std::sync::Mutex<Option<test_fixture::Gate>>,
+  #[cfg(test)]
+  before_ws_event_handoff: std::sync::Mutex<Option<test_fixture::Gate>>,
+  #[cfg(test)]
+  before_once_completion: std::sync::Mutex<Option<test_fixture::Gate>>,
+  #[cfg(test)]
+  ws_park_delay: std::sync::Mutex<Option<Duration>>,
+  #[cfg(test)]
+  initial_worker_gates: std::sync::Mutex<std::collections::VecDeque<test_fixture::BlockingGate>>,
+}
+
+pub fn run(
+  config: &ServeConfig,
+  data_dir: &Path,
+  signal: Option<&Path>,
+  retention_seconds: u64,
+) -> anyhow::Result<()> {
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(4)
+    .max_blocking_threads(24)
+    .enable_all()
+    .build()?;
+  let result = runtime.block_on(run_server(config, data_dir, signal, retention_seconds));
+  // Do not wait for blocking work that may never end: the shutdown bound has already been applied.
+  runtime.shutdown_timeout(Duration::from_secs(1));
+  result
+}
+
+/// Begin a graceful shutdown and wait for it to complete within `bound`: stop accepting, let
+/// in-flight HTTP finish, close every WebSocket with 1001 and no CLOSED. An error means the bound
+/// ran out first.
+async fn shutdown(server: &Server, bound: Duration) -> anyhow::Result<()> {
+  tracing::info!(
+    phase = "shutdown_started",
+    active = server.drain.active(),
+    bound_seconds = bound.as_secs_f64()
+  );
+  server.drain.begin();
+  if server.drain.wait_idle(bound).await {
+    tracing::info!(phase = "shutdown_finished", active = 0);
+    Ok(())
+  } else {
+    tracing::error!(
+      phase = "shutdown_timeout",
+      reason = "bound_exceeded",
+      active = server.drain.active()
+    );
+    anyhow::bail!("serve shutdown bound exceeded")
+  }
+}
+
+/// SIGTERM and SIGINT, registered. Constructing this installs the handlers, so it must be done
+/// before any listener is bound or advertised: an async fn would register only when first polled.
+struct Signals {
+  terminate: tokio::signal::unix::Signal,
+  interrupt: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+  fn register() -> std::io::Result<Self> {
+    use tokio::signal::unix::{SignalKind, signal};
+    Ok(Self {
+      terminate: signal(SignalKind::terminate())?,
+      interrupt: signal(SignalKind::interrupt())?,
+    })
+  }
+
+  async fn wait(mut self) {
+    tokio::select! {
+      _ = self.terminate.recv() => (),
+      _ = self.interrupt.recv() => (),
+    }
+  }
+}
+
+async fn run_server(
+  config: &ServeConfig,
+  data_dir: &Path,
+  signal: Option<&Path>,
+  retention_seconds: u64,
+) -> anyhow::Result<()> {
+  // Before anything is bound or advertised: a stop right after the readiness line is a graceful one.
+  let signals = Signals::register()?;
+  if let Some(origin) = config.public_origin.as_deref() {
+    web::csp(Some(origin)).map_err(|error| anyhow::anyhow!(error))?;
+  }
+  tracing::info!(web_stub = web::STUB, "WebUI assets");
+  let retention = Duration::from_secs(retention_seconds);
+  anyhow::ensure!(
+    retention >= generation::MIN_RETENTION,
+    "snapshot retention is too short for serve"
+  );
+  anyhow::ensure!(
+    config.metrics_listen.ip().is_loopback()
+      && [config.listen, config.ws_listen]
+        .iter()
+        .all(|addr| *addr != config.metrics_listen || addr.port() == 0),
+    "serve metrics must have a separate internal listener"
+  );
+  anyhow::ensure!(
+    config.listen != config.ws_listen || config.listen.port() == 0,
+    "serve HTTP and WebSocket listeners must be separate"
+  );
+  let generations = Arc::new(generation::GenerationManager::new(
+    data_dir.join("snapshots"),
+    retention,
+  ));
+  let limits = resources::Limits::new(config.clone())?;
+  let metrics = Arc::new(metrics::Metrics::new()?);
+  let server = Arc::new(Server {
+    live: live::LiveHub::new(
+      Arc::clone(&generations),
+      Arc::clone(&limits),
+      Arc::clone(&metrics),
+    ),
+    generations,
+    limits,
+    metrics,
+    resolver: nip05::Nip05Resolver::new(),
+    cursor: cursor::CursorCodec::new()?,
+    delivery: ws::DeliveryCache::default(),
+    next_version: AtomicU64::new(1),
+    drain: Arc::default(),
+    #[cfg(test)]
+    before_initial_fifo: std::sync::Mutex::default(),
+    #[cfg(test)]
+    before_page_confirm: std::sync::Mutex::default(),
+    #[cfg(test)]
+    before_http_handoff: std::sync::Mutex::default(),
+    #[cfg(test)]
+    before_ws_event_handoff: std::sync::Mutex::default(),
+    #[cfg(test)]
+    before_once_completion: std::sync::Mutex::default(),
+    #[cfg(test)]
+    ws_park_delay: std::sync::Mutex::default(),
+    #[cfg(test)]
+    initial_worker_gates: std::sync::Mutex::default(),
+  });
+  let public = http::bind(config.listen, config.socket_buffer_bytes)?;
+  let ws = http::bind(config.ws_listen, config.socket_buffer_bytes)?;
+  let metrics = http::bind(config.metrics_listen, config.socket_buffer_bytes)?;
+  let hint = signal.map_or_else(|| data_dir.join("generation.sock"), Path::to_path_buf);
+  let hint = generation::HintSocket::bind(hint);
+  http::bound(
+    public.local_addr()?,
+    ws.local_addr()?,
+    metrics.local_addr()?,
+  );
+  #[cfg(debug_assertions)]
+  if let Some(millis) = std::env::var("ARGUS_TEST_SERVE_STARTUP_DELAY_MS")
+    .ok()
+    .and_then(|value| value.parse::<u64>().ok())
+  {
+    // Test hook: stay between the readiness line and the first poll of the signal future.
+    tokio::time::sleep(Duration::from_millis(millis)).await;
+  }
+  let signal = signals.wait();
+  tokio::pin!(signal);
+  #[cfg(debug_assertions)]
+  if std::env::var_os("ARGUS_TEST_SERVE_STUCK").is_some() {
+    // Test hook: something that never finishes, to exercise the shutdown bound.
+    let guard = server.drain.guard();
+    tokio::spawn(async move {
+      let _guard = guard;
+      std::future::pending::<()>().await;
+    });
+  }
+  let serving = async {
+    tokio::select! {
+        result = http::listen(public, Arc::clone(&server), resources::Endpoint::Http) => result,
+        result = http::listen(ws, Arc::clone(&server), resources::Endpoint::Ws) => result,
+        result = http::metrics(metrics, Arc::clone(&server)) => result,
+        _ = server.generations.run(hint) => Ok(()),
+        _ = server.live.run() => Ok(()),
+    }
+  };
+  tokio::pin!(serving);
+  tokio::select! {
+    result = &mut serving => result,
+    () = &mut signal => {
+      // The listeners stay in `serving` (they close themselves and idle) while sessions drain; the
+      // metrics listener keeps answering for a last scrape.
+      let drained = shutdown(&server, Duration::from_secs(config.shutdown_seconds.max(1)));
+      tokio::select! {
+        result = drained => result,
+        result = &mut serving => result,
+      }
+    }
+  }
+}

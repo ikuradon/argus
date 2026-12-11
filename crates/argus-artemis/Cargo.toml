@@ -1,0 +1,19 @@
+[package]
+name = "argus-artemis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+argus-proto.workspace = true
+argus-nostr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

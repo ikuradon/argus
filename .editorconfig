@@ -1,0 +1,42 @@
+root = true
+
+[*]
+indent_style = space
+indent_size = 2
+end_of_line = lf
+insert_final_newline = true
+charset = utf-8
+trim_trailing_whitespace = true
+
+# Make recipes use literal tabs with the default recipe prefix.
+# justfile recipes support spaces and use the repository defaults.
+[{Makefile,makefile,GNUmakefile}]
+indent_style = tab
+
+# Match the existing Bash case indentation and spacing at redirects.
+[{*.sh,tools/prepare-s3-measurements,tools/run-s3-local-load}]
+shell_variant = bash
+switch_case_indent = true
+space_redirects = true
+
+# Keep Markdown hard line breaks.
+[*.md]
+trim_trailing_whitespace = false
+
+# Preserve test fixtures and tool-managed lockfiles byte for byte.
+[{tests/query-vectors.json,tests/nip50/wire.json,tests/**.jsonl,eval/queries.yaml,**.lock,package-lock.json,**/package-lock.json}]
+indent_style = unset
+indent_size = unset
+end_of_line = unset
+insert_final_newline = unset
+charset = unset
+trim_trailing_whitespace = unset
+
+# Keep generated output and evaluation data in their original formats.
+[{target/**,**/target/**,node_modules/**,**/node_modules/**,data/**,spike/**/results/**,spike/s0b/results-*.json}]
+indent_style = unset
+indent_size = unset
+end_of_line = unset
+insert_final_newline = unset
+charset = unset
+trim_trailing_whitespace = unset

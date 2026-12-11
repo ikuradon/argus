@@ -1,0 +1,58 @@
+# Install in the shared Traefik file provider only while Argus is public.
+http:
+  routers:
+    argus-http:
+      rule: 'Host(`search.yabu.me`) && ((Path(`/`) && (Method(`OPTIONS`) || (Method(`GET`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))) || ((Path(`/api/search`) || Path(`/api/query/parse`)) && Method(`POST`)))'
+      priority: 10010
+      entryPoints: [websecure]
+      tls: {}
+      observability:
+        accessLogs: false
+        tracing: false
+        metrics: true
+      middlewares: [argus-http-inflight]
+    argus-search:
+      rule: 'Path(`/api/search`) && Method(`POST`)'
+      parentRefs: [argus-http]
+      service: argus-public-http
+    argus-parse:
+      rule: 'Path(`/api/query/parse`) && Method(`POST`)'
+      parentRefs: [argus-http]
+      service: argus-public-http
+    argus-root:
+      rule: 'Path(`/`) && (Method(`OPTIONS`) || (Method(`GET`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
+      parentRefs: [argus-http]
+      service: argus-public-http
+    # Static WebUI files: their own router, priority and middleware so that loading the page never
+    # spends the API in-flight budget (and the reverse). HTML `GET /` is routed here; NIP-11
+    # (`Accept: application/nostr+json`) stays on argus-http. HEAD and any other method or path
+    # match no Argus router and fall through to the closed route.
+    argus-static:
+      rule: 'Host(`search.yabu.me`) && Method(`GET`) && (PathPrefix(`/assets/`) || Path(`/favicon.svg`) || Path(`/THIRD_PARTY.txt`) || (Path(`/`) && !HeaderRegexp(`Accept`, `nostr\+json`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
+      priority: 10015
+      entryPoints: [websecure]
+      tls: {}
+      observability:
+        accessLogs: false
+        tracing: false
+        metrics: true
+      middlewares: [argus-static-inflight]
+      service: argus-public-http
+    argus-ws:
+      rule: 'Host(`search.yabu.me`) && Path(`/`) && Method(`GET`) && HeaderRegexp(`Upgrade`, `(?i)^websocket$`)'
+      priority: 10020
+      entryPoints: [websecure]
+      tls: {}
+      # ServersTransport bounds the Upgrade response headers. Argus bounds frame writes.
+      observability:
+        accessLogs: false
+        tracing: false
+        metrics: true
+      service: argus-public-ws
+  middlewares:
+    argus-http-inflight:
+      inFlightReq:
+        amount: 16
+    argus-static-inflight:
+      inFlightReq:
+        amount: 8

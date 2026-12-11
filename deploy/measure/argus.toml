@@ -1,0 +1,48 @@
+data_dir = "/var/lib/argus"
+spool_dir = "/var/lib/argus/spool"
+backup_dir = "/var/backups/argus"
+denylist = "/etc/argus-policy/denylist.json"
+signal_socket = "/run/argus/generation.sock"
+snapshot_retention_seconds = 600
+monthly_night_utc = [17, 20]                 # 02:00–05:00 JST
+backfill_threads = 1
+
+[size_limits]
+content_bytes = 65536
+event_bytes = 262144
+
+[serve]
+live_access = "anyone"
+listen = "127.0.0.1:8080"
+ws_listen = "127.0.0.1:8081"
+metrics_listen = "127.0.0.1:9090"
+trusted_proxies = []
+# Benchmark clients share loopback. Keep this config on network_mode: none.
+# fanout.mjs opens 512 sockets for 1,024 subscriptions.
+# measure.sh search selects argus-search.toml for its 16 concurrent HTTP clients.
+http_connections = 32
+http_connections_per_ip = 32
+ws_connections = 512
+ws_connections_per_ip = 512
+max_total_subscriptions = 1024
+max_subscriptions_per_ip = 1024
+subscription_memory_per_ip = 67108864
+requests_per_minute = 600000
+request_burst = 10000
+max_message_length = 65536
+max_subscriptions = 8
+max_filters = 8
+max_limit = 100
+default_limit = 20
+max_subid_length = 64
+
+[[sources]]
+id = "yabu-me"
+# Required, site-specific: the upstream relay URL on the internal network. The value below is a
+# synthetic placeholder and must be replaced.
+transport = { type = "relay", url = "ws://relay.example:7777" }
+kinds = [0, 1, 20, 42, 1111, 30023]
+negentropy = true
+req_limit = 500
+requests_per_second = 2
+events_per_second = 1000

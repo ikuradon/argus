@@ -1,0 +1,142 @@
+# Argus Search API v1
+
+
+検索と構文解析の入出力は UTF-8 の JSON。成功時は HTTP 200。JSON のリクエストを使い、URL やアクセスログに検索語を入れない。
+
+| 経路 | S3 の契約 |
+| --- | --- |
+| `POST /api/search` | `{q,limit?,cursor?}`。limit は既定 20・1〜100。応答 `{hits:[{event,score}],next_cursor,generation}`。 `event` は署名済みの元イベントの形。カーソルなしの初回は現行世代。 |
+| `POST /api/query/parse` | `{q}` → `{grammar_version,ast,canonical,warnings}`。パースだけで相対日付を保持し、nip05 通信も索引アクセスも行わない。 |
+| `/api/similar`・`/api/profiles` | S4 のためのパス。S3 は未提供（404）。mode の keyword 以外は明示の未対応エラー。 |
+| `GET /`、静的 asset | `argus-serve/src/web.rs` に S5 の組み込み配信を差せる境界。API と NIP-11 と WS の優先順位は [NIP-50 と NIP-11](s3-design.md#5-nip-50-と-nip-11)。 |
+
+API のエラーは固定の `code` と `message`、必要な場合だけ span。
+400（構文・カーソル不正）、408（ヘッダーまたは入力の期限超過）、413（body 過大）、415（JSON のメディア型または charset が不正）、422（未対応・費用超過・解決不能・単体の結果過大）、409（`cursor_expired` または再開できない世代）、429（レート制限、`Retry-After`）、503（混雑・現行 reader の一時不調）。
+クエリ・応答・エラーとも `Cache-Control: no-store`。S5 は同一 origin から使用し、サーバだけがパースする。TypeScript は AST の組み立て直しを共有ベクトルで確認する。
+
+### C24
+
+- 母集団は初回の G と初回評価時刻の検索結果。最初から失効していた文書を除き、同時点での BM25、相対日付、新しさと解決済み鍵で順位・母集団を固定する。続きも同じ G で再現する。
+- 起点は消費した元の順位の最後の `(score, id)` の直後。同点は ID 昇順。採点の後で、最新の採用世代に同じ入場が生きており、今も期限内の文書だけを返す。削除・失効による除外は元の順位を消費する。
+- opaque なカーソルに版、系列・世代、正規化した検索条件への認証済み結合、採点版、参照 JST 日付を決めた時刻、最後のスコアと ID、深さ、有効期限を結び付ける。改ざんや異なる問いへの流用を拒否する。
+- nip05 の解決済み鍵を継続へ引き継ぎ、再解決しない。カーソルの base64url 表現は最大 2,048 bytes。デコード・復号の前に検査する。版と起動識別子を含む封筒に認証暗号を使い、封筒も認証の対象にする。
+- 鍵はプロセスの起動ごとに生成する。形式とサイズが有効でも起動識別子が異なる場合は再起動後と同じ 409 `cursor_expired`。同じ起動で形式不正、認証失敗、問い違いは 400 `invalid_cursor`。
+- 最初のページを確定した単調時計時刻から 120 秒、ちょうどで失効する。途中の応答確定でも検査し、時間切れでは 409 `cursor_expired`。継続で期限を伸ばさない。
+- 元の 200 位で停止し、201 位以降を除外分の補充に使わない。最初の 200 順位が全滅、または残りが全滅なら、そこまで消費して `hits:[]`、`next_cursor:null`。次がある場合だけ消費位置が進んだカーソルを返す。
+- 次の有効項目が単体なら上限内だが残りの応答枠に入らないときは、その項目を消費せず、消費済みの最後の順位でページを切る。一件だけでも封筒込みで上限超過なら 422 `result_too_large`、部分ページ・同じカーソルは返さない。
+- 旧 G の消失・read error・再構築・採点契約の版違いは 409 `cursor_generation_unavailable`。途中で気付いても部分応答を返さない。カーソル無しの初回 G の read error や、最終確認に使う現行 reader が無い場合は 503。
+
+### HTTP の返却確定
+
+1. 初回と継続は同じ手順を使う。G で順位を確定し、採用世代の reader で入場と C7 を確認し、その時刻で期限切れを除く。過去 G だけが開けても検索成功にしない。
+2. 応答を上限内で組み立て、送信側がヘッダーを書き始められる段階で確定を請求する。世代係は採用 reader がまだ有効か、採用世代が同じか、カーソルと各項目の期限を過ぎていないかを短く直列に検査する。すべて通った時点を応答確定点とし、ヘッダーと本文を一組で送信する。ソケットの空き待ちはこの直列操作の外で行う。
+3. JSON 組立中に採用世代が変わったり失効境界を越えたりしたら、固定した順位から現時点の除外と消費位置を再計算する。応答を変更できる回数は初回に加えて 1 回まで。締切や再試行の上限に達すれば 503、カーソルそのものの失効は 409。
+4. 送信側が応答を確定した後の墓標・失効・世代切替で、すでに渡した応答を取り消さない。送信開始前にキャンセルされた要求や検査に失敗した候補は送らない。送信の全体期限は §9。
+
+
+構文と JSON AST の共有例は [検索文法](query-grammar.md) と [共有ベクトル](../tests/query-vectors.json) を参照。世代は `{store_id,batch}`。スコアは固定精度の整数。エラーの形式は `{code,message,span?}`。span は `{start,end}`（UTF-8 byte、終端は範囲外）。
+
+## 起動と公開世代
+
+`argus --config argus.toml serve` と `pythia` は同じサーバーを起動する。HTTP 検索・API・NIP-11 は `[serve].listen`（既定 `127.0.0.1:8080`）、WS は
+`[serve].ws_listen`（既定 `127.0.0.1:8081`）、Prometheus の `GET /metrics` は `[serve].metrics_listen`（既定 `127.0.0.1:9090`）で受け付ける。metrics はループバックに bind する。
+
+取り込みと同じ `snapshot_retention_seconds` を配備設定から渡す。既定は 600 秒、serve の下限は 260 秒。serve に bind mount する単位は `data_dir/snapshots/` ディレクトリで、`CURRENT` はその中の原子的に置換されるテキストファイル。読み取り側の UDS は `signal_socket`（既定 `data_dir/generation.sock`）に bind する。合図なしでも毎秒 CURRENT を読む。
+
+起動時に開いた世代の `store_id` と同じ系列を追う。store ID のない旧形式は、起動時に開いた一つの世代の再オープンを許す。別系列への切り替えには serve の再起動が必要。正規に公開された索引をディレクトリごとコピーして読み取る場合も同じ設定を使う。
+
+`trusted_proxies` は CIDR の一覧。既定では TCP peer の IP を用いる。信頼済み peer からの `X-Forwarded-For` は右から信頼済み hop を除いて評価する。`requests_per_minute`（既定 120）と `request_burst`（既定 30）は WS の REQ と HTTP で共有する。
+
+HTTP の JSON 入力は最大 16 KiB。応答の最大は 16 MiB。リクエスト本体には `Content-Type: application/json` を設定する。charset を添える場合は UTF-8 を使う。期限はヘッダー 5 秒、ボディ 5 秒、検索 5 秒、応答送信 5 秒で、接続全体に 20 秒の上限がある。HTTP は要求ごとに接続を閉じる。
+
+HTTP は応答の実サイズを 64 MiB の出力枠に計上する。WS の出力には別の 64 MiB の枠があり、使用量は `argus_serve_work` の `http_output_bytes` と `ws_output_bytes` で個別に観測できる。
+
+`argus_serve_reader_available` は有効な採用 reader の有無を 1 または 0 で示す。`argus_serve_reader_age_seconds` は保持している最古の reader の経過秒数で、保持中の reader がなければ 0。`argus_serve_reload_failure_seconds` は継続中の再読込失敗の経過秒数で、復旧すると 0 に戻る。
+
+`argus_serve_http_search_stage_seconds` は成功した HTTP Search API の所要時間を入場、CPU 枠待ち、順位計算、返却 ID の再照合と JSON、書き出しに分ける。問いの分類と応答中の採用世代の変更を固定ラベルで記録する。
+
+HTTP と WS は TCP 受付から独立した接続枠を持つ。`[serve]` の HTTP は
+`http_connections`（既定 64）と `http_connections_per_ip`（既定 4）、
+WS は `ws_connections`（既定 448）と `ws_connections_per_ip`（既定 28）で設定する。
+公開設定の総枠は HTTP 512 本・WS 4,096 本、利用者 IP ごと各 64 本。それぞれの受け口で信頼済み proxy のヘッダー待ちを
+接続枠の内数として最大 64 本まで許す。XFF を検査して、その受け口で利用者 IP の枠を
+取得した時点でヘッダー待ち枠を返す。信頼済み proxy からの XFF が欠落、不正、
+または信頼済み hop しか含まない場合は 400 `forwarded_client_required`。
+
+HTTP 側の Upgrade は 400 `http_listener`、WS 側の通常の HTTP 要求は
+426 `websocket_required` と `Upgrade: websocket` を返す。公開 HTTPS と WSS の URL は同じで、
+proxy が受け口を選ぶ。WS の接続上限では 503 `busy` を返す。TCP 受付で枠を取れないときは、
+WS 専用の最大 8 本・1 秒の枠でヘッダーを待ち、503 を書く。この応答枠も満杯なら接続を閉じる。
+NIP-11 の `limitation` に両方の全体・IP ごとの接続上限、購読の実効上限、`ws_max_lifetime` を載せる。
+以前の `connections`、`connections_per_ip`、`http_reserved_connections`、
+`http_reserved_connections_per_ip` を使った設定は上の 4 項目に移行する。
+
+WS は受信フレームが 300 秒なければ Close 1001 で終了する。`[serve]` の
+`ws_max_lifetime`（正の整数秒、既定 3,600 秒）は Upgrade から満了までの上限。
+接続ごとの期限はその 90〜100% に分散し、Ping、Pong や購読操作でも延びない。
+満了時は書き出し中のフレームを既存の送信期限内で
+完了させ、未送信のキューを破棄して Close 1001（`connection lifetime reached`）を送る。
+購読ごとの `CLOSED` は送らない。クライアントは再接続し、REQ を送り直して購読を再開できる。
+再送の初回結果は再接続までの空白を補える。rx-nostr は元のフィルタを再送するため、
+`since` を省略した REQ では約 1 時間ごとの寿命切断後に受信済みの投稿が再び届くことがある。
+クライアントはイベント ID で重複を除く。
+購読枠の拒否など購読単位の終了には、理由付きの `CLOSED` を返す。
+受付済みの REQ は、メッセージ受信から IP のレート、初回の受付枠と実行 worker の開始を最大 10 秒待てる。
+解析 job の実行開始からは、初回処理のための 5 秒予算を使う。
+一時的な混雑で受付期限に達した場合は Close 1001 で切断し、再接続したクライアントが REQ を再送できるようにする。
+停止猶予を超えた worker の異常では対象 REQ だけに `CLOSED`（`error: initial search worker unavailable`）を返す。
+`argus_serve_ws_upgrade_rejected_total` は WS 側の接続枠で断った接続、
+`argus_serve_ws_lifetime_closed_total` は寿命に達した接続を数える。
+
+WS の入力は接続ごとに毎分 600 コマンド、burst 64 の固定枠を持つ。
+この枠は `requests_per_minute` や `request_burst` の設定から独立している。一度きりの検索が既定なので、
+同じ接続で検索を連続して送るクライアントは送信間隔と短時間の件数を管理する。
+この枠を超えると接続を理由欄が空の Close 1008（ポリシー違反）で閉じる。
+利用者 IP の入力上限などでも同じ close code を返す。
+
+WS は JSON の検査・復号前に利用者 IP でもコマンド数とバイトを課金する。IP ごとの件数の既定値は 600/min・burst 64 で、要求の設定値が大きい場合はその値を用いる。バイトの burst は `max_message_length` の 4 倍（下限 64 KiB）、毎分の回復量は burst の 8 倍。REQ は従来の HTTP 共通の要求枠にも入る。wire のタグ値は 1 値 1,024 bytes 以内。保持する購読には全体 64 MiB、利用者 IP ごとに 8 MiB、購読の版ごとに 4 MiB の計上枠を適用する。受付時に組み立てたキーワード条件もこの枠に含める。別枠の通常 HTTP 検索が使えるよう、WS 初回検索と継続カーソルは通常 HTTP 検索と worker を分ける。カーソルは同時に 4 件まで受理する。
+
+検索 REQ は既定で一度きり。初回の EVENT（0 件以上）、EOSE、`CLOSED`（`live updates require live:true`）の順に返す。
+クライアントはこの理由を検索の正常完了として扱い、この REQ の再送は不要。
+nostr-tools では `oneose` の直後の `onclose` に理由が渡る。rx-nostr では EOSE とその後の
+`CLOSED` を確認する。`error:` や `invalid:` で始まる `CLOSED` は理由に応じて失敗として扱う。
+`search` の式で `live:true` を指定した時だけ、EOSE 後も購読が続く。複数フィルタは
+全て true、または全て false／省略に揃える。フィルタの未知キー `"live"` は指定として効かない。
+NIP-11 の `limitation.search_live_opt_in` と `search_live_access` で実効条件を確認できる。
+`[serve] live_access` は既定の `"anyone"` を受け付ける。将来用の `"authenticated"` は設定エラー。
+結果を返す HTTP 検索では明示した `live:true`／`live:false` を 422 `live_requires_websocket` で返す。
+`POST /api/query/parse` は [文法 v2](query-grammar.md) を検査し、両方の指定を受け付ける。
+
+live 購読の公開設定は全体 `max_total_subscriptions = 1024`、利用者 IP ごと
+`max_subscriptions_per_ip = 512`、1 接続 `max_subscriptions = 8`。
+分類後の初回処理・配信待機中も件数に含める。一度きりの検索は件数を消費しない。
+初回の保持数（全体 1,024、IP 512、WS 32）およびバイトの上限は両方に適用する。
+live の件数だけが満杯なら、一度きりの検索は続けられる。共有バイトが満杯なら両方とも拒否する。全体・IP・接続・保持バイトの上限を超えた REQ には、
+それぞれ `error: subscription limit`、`error: client subscription limit`、
+`error: connection subscription limit`、`error: subscription memory limit` の
+`CLOSED` を返す。EOSE の後、一致がない購読も接続の寿命まで保持できる。
+購読単位の出力超過では当該版に `error: subscription output limit` を返す。
+
+ライブの共有準備が繰り返し失敗した場合は、影響を受けた購読を最後に確定した位置で待機させる。次の索引世代を採用すると、同じ版の保存位置からイベントを順に照合する。この継続区間に C8 の一致と順序を適用する。
+待機期限を超えた場合は、その版が属する WS を Close 1001（`live delivery interrupted; please reconnect`）で閉じる。
+同じ WS で最初に満了した版の期限から 0〜5 秒に終了処理の開始を分散し、進行中のフレームには別の書込み猶予を使う。
+当該 WS の健全な購読も再接続して再送する。新しい版は切断前の位置を引き継がない。
+切断前後の空白に入った投稿は、再送した REQ の初回結果と、`limit:0` や履歴上限で不足する場合の通常の HTTP 検索で補う。
+
+`[serve]` の `live_park_max` は正の整数秒で、既定は 600 秒。購読が同じ位置で最初に待機した時刻から測る。WS の通信や購読操作、同じ世代の reader の開き直し、次世代で同じ位置の再試行が失敗することでは期限を延長しない。その位置を越えて照合と enqueue が進むと待機を解除する。
+
+公開の live 上限は 1,024。C10 のライブ照合は HTTP 16 並列と一度きりの初回検索を重ね、
+採用から対象版の最後の enqueue までを各コミット 500 ms 以内とする（計画 §10.11）。
+
+API POST の Content-Type は単一の `application/json` とし、charset を添える場合は `utf-8` を 1 回だけ指定できる。重複や不正な引用符は 415。
+
+## WebUI の配信（S5）
+
+`GET /`（NIP-11 の `Accept` でも WebSocket の Upgrade でもないもの）は埋め込みの WebUI。ほかに `GET /assets/<ハッシュつきの名前>`・`/favicon.svg`・`/THIRD_PARTY.txt` だけを配信し、`/index.html` を含むそれ以外は 404（HTML に戻さない）。HEAD と POST `/` は 405。
+
+- 圧縮はビルド時に作る（`br`・`gzip`・identity の 3 表現）。`Accept-Encoding` は q 値・`*`・`identity;q=0`・複数ヘッダを解釈し、受け入れ可能な表現がなければ 406（`no-store`）。強い `ETag` は選んだ表現ごとで、`If-None-Match` は一覧・`*`・`W/` を解釈して 304 を返す。`/` は `Vary: Accept, Accept-Encoding`、アセットは `Vary: Accept-Encoding`。
+- キャッシュ: `/assets/…` は `public, max-age=31536000, immutable`、`index.html`・`favicon.svg`・`THIRD_PARTY.txt` は `no-cache`。API・NIP-11・エラーは従来どおり `no-store`。
+- すべての静的応答に CSP（`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' [WS の origin]; …`）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、COOP/CORP を付ける。インラインのスクリプト・スタイルと外部の読み込みは許さない。
+- `[serve].public_origin`（任意）は**単一の正規の origin** だけを受け付ける: `https://<DNS 名>[:port]`（ラベルは小文字の `a-z0-9-`、2 ラベル以上）、開発用に限り `http://localhost`・`http://127.x.y.z`・`http://[::1]`（port 可）。文字列がパースした origin の正規形と一致しなければ起動を失敗させる（末尾の `/`・大文字・既定の port の明記・ワイルドカード `*`・パス・クエリ・フラグメント・ユーザ情報・区切り・CSP の語 `'self'`/`data:`・IP リテラルの https・ループバックでない http）。ここから WS の origin（`wss://`／`ws://`）を作って CSP の `connect-src` に加える。未設定なら `'self'` のみ。リクエストの `Host` は CSP に入れない。
+- 静的な応答は検索の枠と別に課金する: IP ごとの別バケット（毎分 120・burst 40）と同時 32。API・NIP-11 の IP レート（`requests_per_minute`・`request_burst`）、`http_requests`（36）、JSON の出力枠は使わない。TCP 受付の接続枠とヘッダー待ちは 8080 で共有する。
+- `argus-serve` の `build.rs` が `web/dist`（`manifest.tsv`: パス・MIME と、identity・`.br`・`.gz` の 3 表現それぞれの sha256 と長さ）を取り込む。3 表現すべてを自分の digest と長さで照合し、`index.html`・`favicon.svg`・`THIRD_PARTY.txt` が無ければ失敗する。br・gz が元に戻ることはパック時（`web/scripts/pack.mjs`）と `web/scripts/verify-dist.mjs` が保証する。`web/dist` が無ければ 1 枚のスタブ、`ARGUS_REQUIRE_WEB=1` では失敗。壊れた `dist` は常に失敗。詳細は [S5 設計](s5-design.md#105-ビルドと配信の失敗条件重要-5)。

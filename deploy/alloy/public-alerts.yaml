@@ -1,0 +1,30 @@
+# Load while the endpoint is expected to be public, independently of probe uptime.
+groups:
+  - name: argus-s3r-public
+    rules:
+      - alert: ArgusPublicNip11Unavailable
+        expr: |
+          (probe_success{job="argus-public-nip11"} == 0)
+          or absent(probe_success{job="argus-public-nip11"})
+        for: 2m
+        annotations:
+          summary: Argus public TLS or NIP-11 probe failed
+      - alert: ArgusPublicSearchUnavailable
+        expr: |
+          (probe_success{job="argus-public-search"} == 0)
+          or absent(probe_success{job="argus-public-search"})
+        for: 2m
+        annotations:
+          summary: Argus public TLS or search API probe failed
+      - alert: ArgusPublicLiveDeliveryInterrupted
+        expr: increase(argus_serve_live_park_expired_total{job="argus-serve"}[5m]) > 0
+        annotations:
+          summary: Argus live subscriptions reached the wait limit
+      - alert: ArgusPublicLiveDeliveryParked
+        expr: argus_serve_live_park_oldest_seconds{job="argus-serve"} >= 300
+        annotations:
+          summary: Argus live delivery has been waiting for at least 300 seconds
+      - alert: ArgusPublicInitialWorkerUnhealthy
+        expr: argus_serve_initial_worker_unhealthy{job="argus-serve"} == 1
+        annotations:
+          summary: Argus initial search worker pool requires a restart

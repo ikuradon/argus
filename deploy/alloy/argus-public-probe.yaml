@@ -1,0 +1,32 @@
+modules:
+  argus_nip11:
+    prober: http
+    timeout: 8s
+    http:
+      valid_status_codes: [200]
+      no_follow_redirects: true
+      fail_if_not_ssl: true
+      headers:
+        Accept: application/nostr+json
+      fail_if_header_not_matches:
+        - header: Content-Type
+          regexp: '(?i)^application/nostr\+json(;|$)'
+      fail_if_body_not_matches_regexp:
+        - '"supported_nips"\s*:\s*\[[^\]]*\b50\b'
+  argus_search:
+    prober: http
+    timeout: 8s
+    http:
+      method: POST
+      valid_status_codes: [200]
+      no_follow_redirects: true
+      fail_if_not_ssl: true
+      headers:
+        Content-Type: application/json
+      body: '{"q":"argus-healthcheck","limit":1}'
+      fail_if_header_not_matches:
+        - header: Content-Type
+          regexp: '(?i)^application/json(;|$)'
+      fail_if_body_not_matches_regexp:
+        - '"hits"\s*:\s*\['
+        - '"generation"\s*:\s*\{'

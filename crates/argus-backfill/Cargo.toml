@@ -1,0 +1,20 @@
+[package]
+name = "argus-backfill"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argus-artemis.workspace = true
+argus-rules.workspace = true
+argus-nostr.workspace = true
+argus-proto.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+rayon.workspace = true
+argus-obs.workspace = true
+url.workspace = true

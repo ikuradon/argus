@@ -1,0 +1,25 @@
+{
+  "lindera": {
+    "version": "7.3.0",
+    "published_base": "https://github.com/lindera/lindera/releases/download/v7.3.0/",
+    "ipadic": {
+      "published_file": "lindera-ipadic-7.3.0.zip",
+      "published_sha256": "fdf5e04c40be2d49d98610d875ac575fac21ffc67463a8bf808ec717d72d6451",
+      "source": "https://Lindera.dev/mecab-ipadic-2.7.0-20250920.tar.gz",
+      "source_sha256": "a7ba9f645ffe7094e56ae1c4a81d100df8fbb1e28bbe1792622e9728e162db3d"
+    },
+    "unidic": {
+      "published_file": "lindera-unidic-7.3.0.zip",
+      "published_sha256": "8707aef1076306dcae951153b8a6fe306b10e92fec298fae0f40a4e2fc1cc901",
+      "source": "https://clrd.ninjal.ac.jp/unidic_archive/cwj/2.1.2/unidic-mecab-2.1.2_src.zip",
+      "source_sha256": "6cce98269214ce7de6159f61a25ffc5b436375c098cc86d6aa98c0605cbf90d4"
+    }
+  },
+  "ort": {
+    "rust_version": "2.0.0-rc.15",
+    "platform": "x86_64-unknown-linux-gnu",
+    "runtime_version": "1.31.0",
+    "cpu_distribution": "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/x86_64-unknown-linux-gnu.tar.lzma2",
+    "sha256": "02aac0d3b4927026292088986d7a377c657c88761b1c068be217a67b35447678"
+  }
+}

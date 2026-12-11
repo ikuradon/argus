@@ -1,0 +1,162 @@
+name: argus
+
+x-argus: &argus
+  image: '${ARGUS_IMAGE:?Set ARGUS_IMAGE to the approved Argus image}'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  ipc: private
+  init: true
+  # Longer than the bounded ingest shutdown (shutdown_seconds, 45 s) so a stop is never a kill.
+  stop_grace_period: 60s
+  environment:
+    ARGUS_CONFIG: /etc/argus.toml
+  labels:
+    traefik.enable: 'false'
+  logging:
+    driver: json-file
+    options:
+      max-size: '10m'
+      max-file: '3'
+
+x-config: &config
+  type: bind
+  source: ./argus.toml
+  target: /etc/argus.toml
+  read_only: true
+  bind: { create_host_path: false }
+
+services:
+  ingest:
+    <<: *argus
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if ! grep -qx 'argus-backup-v1' /var/backups/argus/.argus-backup-volume; then
+          printf '%s\n' '{"level":"ERROR","message":"Argus backup volume marker missing"}' >&2
+          exit 1
+        fi
+        exec /usr/local/bin/argus "$$@"
+      - argus
+    command: [ingest]
+    user: '23101:23101'
+    cpus: 2
+    mem_limit: 4g
+    memswap_limit: 4g
+    # Start through the runbook so a reboot cannot start an unfinished daytime bootstrap.
+    restart: 'no'
+    networks: [relay]
+    volumes:
+      - *config
+      - type: bind
+        source: ./state
+        target: /var/lib/argus
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./policy
+        target: /etc/argus-policy
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: '${ARGUS_BACKUP_DIR:?Set ARGUS_BACKUP_DIR to the separate backup mount}'
+        target: /var/backups/argus
+        bind: { create_host_path: false }
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -r /var/lib/argus/ingest.prom &&
+          grep -qx 'argus-backup-v1' /var/backups/argus/.argus-backup-volume &&
+          test "$$(($$(date +%s) - $$(stat -c %Y /var/lib/argus/ingest.prom)))" -lt 180 &&
+          grep -qx 'argus_ingest_safe_mode 0' /var/lib/argus/ingest.prom
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 3m
+
+  serve:
+    <<: *argus
+    command: [serve]
+    user: '23102:23102'
+    # Longer than the bounded serve shutdown (serve.shutdown_seconds, 20 s) so a stop is never a kill.
+    stop_grace_period: 30s
+    cpus: 4
+    mem_limit: 8g
+    memswap_limit: 8g
+    ulimits:
+      nofile: { soft: 16384, hard: 16384 }
+    # Boot through the host firewall setup first. Retry process failures only.
+    restart: 'on-failure:5'
+    tmpfs:
+      - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23102,gid=23102
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+      net.ipv6.conf.default.disable_ipv6: '1'
+    # Backend network only. The host does not publish either listener.
+    expose: ['8080', '8081']
+    # Create resolver.conf with this same address before starting serve (runbook §1).
+    dns: ['${ARGUS_RESOLVER_IP:?Set ARGUS_RESOLVER_IP to the managed IPv4 resolver}']
+    # The 10.88.x.x defaults are examples; set the addresses of the site networks.
+    networks:
+      backend:
+        ipv4_address: ${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}
+      edge:
+        ipv4_address: ${ARGUS_SERVE_EDGE_IP:-10.88.1.3}
+        gw_priority: 1
+    volumes:
+      - *config
+      - type: bind
+        source: ./state/snapshots
+        target: /var/lib/argus/snapshots
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./resolver.conf
+        target: /etc/resolv.conf
+        read_only: true
+        bind: { create_host_path: false }
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9090;
+          printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3;
+          grep -qx 'argus_serve_reader_available 1' <&3
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  backfill:
+    <<: *argus
+    profiles: [night]
+    command: [backfill, --help]
+    # Argus publishes spool with mode 0600. Share the writer identity and mount
+    # only its spool, so the one-shot can hand it over without a privileged copy.
+    user: '23101:23101'
+    cpus: 1
+    mem_limit: 1g
+    memswap_limit: 1g
+    restart: 'no'
+    networks: [relay]
+    volumes:
+      - *config
+      - type: bind
+        source: ./state/spool
+        target: /var/lib/argus/spool
+        bind: { create_host_path: false }
+
+# The relay and edge network names are examples; set the names of the site networks.
+networks:
+  relay:
+    external: true
+    name: ${ARGUS_RELAY_NETWORK:-relay_network}
+  edge:
+    external: true
+    name: ${ARGUS_EDGE_NETWORK:-edge_network}
+  backend:
+    external: true
+    name: ${ARGUS_BACKEND_NETWORK:?Set ARGUS_BACKEND_NETWORK to the site internal backend bridge}

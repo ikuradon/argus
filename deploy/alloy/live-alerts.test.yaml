@@ -1,0 +1,75 @@
+rule_files:
+  - alerts.yaml
+  - public-alerts.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'argus_serve_reader_available{job="argus-serve",instance="waiting"}'
+        values: '1+0x5'
+      - series: 'up{job="argus-serve",instance="waiting"}'
+        values: '1+0x5'
+      - series: 'argus_serve_live_park_expired_total{job="argus-serve",instance="waiting"}'
+        values: '0 0 0 0 0 2'
+      - series: 'argus_serve_live_park_oldest_seconds{job="argus-serve",instance="waiting"}'
+        values: '0 60 120 180 299 300'
+      - series: 'argus_serve_initial_worker_unhealthy{job="argus-serve",instance="waiting"}'
+        values: '0 0 0 0 0 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArgusLiveDeliveryInterrupted
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ArgusLiveDeliveryParked
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ArgusPublicLiveDeliveryInterrupted
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ArgusPublicLiveDeliveryParked
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusReaderUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusLiveDeliveryInterrupted
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus live subscriptions reached the wait limit
+      - eval_time: 5m
+        alertname: ArgusLiveDeliveryParked
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus live delivery has been waiting for at least 300 seconds
+      - eval_time: 5m
+        alertname: ArgusPublicLiveDeliveryInterrupted
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus live subscriptions reached the wait limit
+      - eval_time: 5m
+        alertname: ArgusPublicLiveDeliveryParked
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus live delivery has been waiting for at least 300 seconds
+      - eval_time: 4m
+        alertname: ArgusInitialWorkerUnhealthy
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusInitialWorkerUnhealthy
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus initial search worker pool requires a restart
+      - eval_time: 4m
+        alertname: ArgusPublicInitialWorkerUnhealthy
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusPublicInitialWorkerUnhealthy
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: waiting }
+            exp_annotations:
+              summary: Argus initial search worker pool requires a restart

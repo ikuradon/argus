@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  printf '%s\n' 'usage: tools/run-s3-local-load WORK_DIRECTORY' >&2
+  exit 2
+fi
+work=$(realpath "$1")
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+test -f "$work/stress/snapshots/1/meta.json"
+printf '1\n' > "$work/stress/snapshots/CURRENT.next"
+mv "$work/stress/snapshots/CURRENT.next" "$work/stress/snapshots/CURRENT"
+if [[ -n ${ARGUS_S3_LOAD_BINARY:-} ]]; then
+  binary=$(realpath "$ARGUS_S3_LOAD_BINARY")
+else
+  cargo build --locked --release -p argus
+  binary=$(realpath "${CARGO_TARGET_DIR:-target}/release/argus")
+fi
+label=${ARGUS_S3_LOAD_LABEL:-load}
+name=argus-s3-load-$(basename "$work")
+config="$work/$label.toml"
+export ARGUS_S3_SUBSCRIPTION_CAP=${ARGUS_S3_SUBSCRIPTION_CAP:-1024}
+case $ARGUS_S3_SUBSCRIPTION_CAP in
+  1024 | 1536 | 2048) ;;
+  *)
+    printf '%s\n' 'expected a subscription cap of 1024, 1536, or 2048' >&2
+    exit 2
+    ;;
+esac
+# Set ARGUS_S3_ONCE_LOAD=1 for the §10.11 mixed C10 workload.
+# load-s3-switch.mjs enforces 500 ms for each adoption.
+ws_connections=$((ARGUS_S3_SUBSCRIPTION_CAP / 2))
+if [[ ${ARGUS_S3_ONCE_LOAD:-0} == 1 ]]; then
+  ws_connections=$((ws_connections + 16))
+fi
+printf '%s\n' 'data_dir = "/view"' '[serve]' 'listen = "127.0.0.1:0"' 'ws_listen = "127.0.0.1:0"' \
+  'metrics_listen = "127.0.0.1:0"' 'requests_per_minute = 600000' 'request_burst = 10000' \
+  'http_connections = 32' 'http_connections_per_ip = 32' "ws_connections = $ws_connections" "ws_connections_per_ip = $ws_connections" \
+  "max_total_subscriptions = $ARGUS_S3_SUBSCRIPTION_CAP" "max_subscriptions_per_ip = $ARGUS_S3_SUBSCRIPTION_CAP" 'subscription_memory_per_ip = 67108864' \
+  'max_message_length = 65536' > "$config"
+export ARGUS_S3_SUBSCRIPTIONS=${ARGUS_S3_SUBSCRIPTIONS:-$ARGUS_S3_SUBSCRIPTION_CAP}
+forwarded=()
+if [[ ${ARGUS_S3_REGISTRATION_LOAD:-0} == 1 || ${ARGUS_S3_ONCE_LOAD:-0} == 1 ]]; then
+  printf '%s\n' 'trusted_proxies = ["127.0.0.1/32"]' >> "$config"
+  forwarded=(-H 'X-Forwarded-For: 192.0.2.1')
+fi
+chmod 644 "$config"
+image=${ARGUS_S3_LOAD_IMAGE:-argus-e2e-strfry:4cd3cf6}
+docker image inspect "$image" > /dev/null
+docker run -d --rm --name "$name" --network host --read-only --cpus=4 --memory=8g --memory-swap=8g --ulimit nofile=16384:16384 --user 65534:65534 \
+  --mount "type=bind,src=$binary,dst=/usr/local/bin/argus,readonly" \
+  --mount "type=bind,src=$config,dst=/load.toml,readonly" \
+  --mount "type=bind,src=$work/stress/snapshots,dst=/view/snapshots,readonly" \
+  --mount "type=bind,src=/usr/lib/x86_64-linux-gnu,dst=/hostlib,readonly" \
+  --entrypoint /hostlib/ld-linux-x86-64.so.2 "$image" \
+  --library-path /hostlib /usr/local/bin/argus --config /load.toml serve
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+start=$SECONDS
+port=""
+until [[ -n "$port" ]]; do
+  if ((SECONDS - start > 20)); then
+    docker logs "$name" >&2
+    exit 1
+  fi
+  port=$(docker logs "$name" | python3 -c '
+import json, sys
+for item in sys.stdin:
+    fields = json.loads(item).get("fields", {})
+    if fields.get("message") == "Argus serve listening":
+        print(fields["port"])
+')
+  if [[ -z "$port" ]]; then
+    sleep .1
+  fi
+done
+until curl --fail --silent --noproxy '*' --max-time 8 "${forwarded[@]}" -H 'Content-Type: application/json' \
+  -d '{"q":"kind:1 nostter","limit":1}' "http://127.0.0.1:$port/api/search" > /dev/null; do
+  if ((SECONDS - start > 30)); then
+    docker logs "$name" >&2
+    exit 1
+  fi
+  sleep .1
+done
+read -r ws_port metrics_port < <(docker logs "$name" | python3 -c '
+import json, sys
+for item in sys.stdin:
+    fields = json.loads(item).get("fields", {})
+    if fields.get("message") == "Argus serve listening":
+        print(fields["ws_port"], fields["metrics_port"])
+')
+url="http://127.0.0.1:$port"
+metrics="http://127.0.0.1:$metrics_port/metrics"
+capture_cgroup() {
+  docker exec "$name" sh -c '
+        for key in memory.current memory.peak memory.stat memory.events memory.swap.current memory.swap.max memory.max memory.pressure cpu.max; do
+            printf "[%s]\n" "$key"
+            cat "/sys/fs/cgroup/$key" 2>/dev/null || printf "unavailable\n"
+        done
+    '
+}
+curl --fail --silent --noproxy '*' --max-time 5 "$metrics" > "$work/$label-before.prom"
+capture_cgroup > "$work/$label-before.cgroup"
+rc=0
+case ${ARGUS_S3_LOAD_MODE:-steady} in
+  steady) tools/loadtest "$url" --documents 2000000 --output "$work/$label.json" || rc=$? ;;
+  switch | mixed) "${ARGUS_S3_NODE:-node}" tools/load-s3-switch.mjs "$url" "$metrics" "$work" "$label" "$ARGUS_S3_LOAD_MODE" "ws://127.0.0.1:$ws_port" || rc=$? ;;
+  *)
+    printf '%s\n' 'expected steady, switch, or mixed load' >&2
+    exit 2
+    ;;
+esac
+curl --fail --silent --noproxy '*' --max-time 5 "$metrics" > "$work/$label-after.prom"
+capture_cgroup > "$work/$label-after.cgroup"
+docker logs "$name" > "$work/$label-server.log" 2>&1
+docker stats --no-stream --format '{{json .}}' "$name" > "$work/$label-container.json"
+exit "$rc"

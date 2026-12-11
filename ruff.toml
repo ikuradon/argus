@@ -1,0 +1,11 @@
+indent-width = 2
+line-length = 120
+
+[format]
+indent-style = "space"
+
+[lint.per-file-ignores]
+# Preserve the existing spike code during the formatting migration.
+"spike/ml/qa-embedding-ann.py" = ["E401", "E741"]
+"spike/ml/qa-embedding-pool.py" = ["E741"]
+"spike/s0b/image/bench.py" = ["F401"]

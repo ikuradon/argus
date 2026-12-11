@@ -1,0 +1,15 @@
+[
+  {"input":["REQ","empty",{"search":"absent"}],"response":["EOSE","empty"],"completion":["CLOSED","empty","live updates require live:true"]},
+  {"input":["REQ","mixed",{"search":"sample"},{}],"response":["CLOSED","mixed","unsupported: search required"]},
+  {"input":["REQ","bad",{"search":"foo OR"}],"response":["CLOSED","bad","invalid: query syntax"]},
+  {"input":["REQ","unsupported",{"search":"has:zap"}],"response":["CLOSED","unsupported","unsupported: has:zap requires zap receipts"]},
+  {"input":["COUNT","count",{}],"response":["CLOSED","count","unsupported: COUNT"]},
+  {"input":["NEG-OPEN","neg",{},"00"],"response":["NEG-ERR","neg","unsupported: negentropy"]},
+  {"input":["NEG-MSG","neg","00"],"response":["NEG-ERR","neg","unsupported: negentropy"]},
+  {"input":["CLOSE","id","extra"],"response":["NOTICE","invalid: malformed request"]},
+  {"input":["REQ","null",{"search":null}],"response":["NOTICE","invalid: malformed request"]},
+  {"input":["REQ","prefix",{"search":"sample","ids":["0123"]}],"response":["NOTICE","invalid: malformed request"]},
+  {"input":["REQ"],"response":["NOTICE","invalid: malformed request"]},
+  {"input":["DOES-NOT-EXIST"],"response":["NOTICE","invalid: malformed request"]},
+  {"raw":"[\"REQ\",\"duplicate\",{\"search\":\"sample\",\"#t\":[],\"\\u0023t\":[]}]","response":["NOTICE","invalid: malformed request"]}
+]

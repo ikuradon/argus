@@ -1,0 +1,117 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  # A failure is an alert until a later success, however long that takes.
+  - interval: 1m
+    input_series:
+      # Succeeded at 1h, failed at 25h, succeeded again at 30h.
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="recovers"}'
+        values: '3600+0x1799 108000+0x600'
+      - series: 'argus_backup_last_failure_timestamp_seconds{job="argus-ingest",instance="recovers"}'
+        values: '0+0x1499 90000+0x900'
+      # Never exported at all.
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="never"}'
+        values: '0+0x2400'
+      - series: 'argus_backup_last_failure_timestamp_seconds{job="argus-ingest",instance="never"}'
+        values: '60+0x2400'
+      # Removing old exports failed in the same second as the export it came with.
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="retention"}'
+        values: '3600+0x2400'
+      - series: 'argus_backup_last_failure_timestamp_seconds{job="argus-ingest",instance="retention"}'
+        values: '3600+0x2400'
+      # No failure.
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="healthy"}'
+        values: '0+0x2400'
+      - series: 'argus_backup_last_failure_timestamp_seconds{job="argus-ingest",instance="healthy"}'
+        values: '0+0x2400'
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: ArgusMetaExportFailed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: never }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+          - exp_labels: { job: argus-ingest, instance: retention }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+      - eval_time: 29h
+        alertname: ArgusMetaExportFailed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: never }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+          - exp_labels: { job: argus-ingest, instance: recovers }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+          - exp_labels: { job: argus-ingest, instance: retention }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+      - eval_time: 31h
+        alertname: ArgusMetaExportFailed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: never }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+          - exp_labels: { job: argus-ingest, instance: retention }
+            exp_annotations:
+              summary: The last Argus metadata export, or the removal of old ones, failed and none succeeded since; check the backup volume
+  # A day without a new export is tolerated; a day and a half is not. No export at all (0) is stale.
+  - interval: 1m
+    input_series:
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="old"}'
+        values: '3600+0x3600'
+      # A new export every 24 hours.
+      - series: 'argus_backup_last_success_timestamp_seconds{job="argus-ingest",instance="daily"}'
+        values: '3600+0x1439 90000+0x1439 176400+0x720'
+      - series: 'argus_r2_meta_export_newest_timestamp_seconds{job="argus-ingest",instance="old"}'
+        values: '3600+0x3600'
+      - series: 'argus_r2_meta_export_newest_timestamp_seconds{job="argus-ingest",instance="daily"}'
+        values: '3600+0x1439 90000+0x1439 176400+0x720'
+    alert_rule_test:
+      - eval_time: 36h
+        alertname: ArgusMetaExportStale
+        exp_alerts: []
+      - eval_time: 39h
+        alertname: ArgusMetaExportStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: old }
+            exp_annotations:
+              summary: The newest complete Argus metadata export is older than 36 hours
+      - eval_time: 49h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts: []
+      - eval_time: 51h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: old }
+            exp_annotations:
+              summary: The newest Argus metadata export on R2 is older than 48 hours, or the host job has reported nothing for a day
+  # The job never ran, or never succeeded: the metric is not there. A day of grace.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: The newest Argus metadata export on R2 is older than 48 hours, or the host job has reported nothing for a day
+  # A reboot cleared /run and no run has succeeded since.
+  - interval: 1m
+    input_series:
+      - series: 'argus_r2_meta_export_newest_timestamp_seconds{job="argus-ingest",instance="rebooted"}'
+        values: '3600+0x60'
+    alert_rule_test:
+      - eval_time: 20h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: ArgusR2MetaExportStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: The newest Argus metadata export on R2 is older than 48 hours, or the host job has reported nothing for a day

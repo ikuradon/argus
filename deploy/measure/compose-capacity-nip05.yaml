@@ -1,0 +1,16 @@
+# Optional full-capacity test with an operator-approved DNS/HTTPS-only network.
+services:
+  serve:
+    network_mode: !reset null
+    networks: [capacity_nip05]
+    dns: ['${ARGUS_CAPACITY_RESOLVER:?Set the approved IPv4 resolver}']
+    volumes:
+      - type: bind
+        source: ./capacity-resolver.conf
+        target: /etc/resolv.conf
+        read_only: true
+        bind: { create_host_path: false }
+networks:
+  capacity_nip05:
+    external: true
+    name: '${ARGUS_CAPACITY_NETWORK:?Set the approved resolver and HTTPS test network}'

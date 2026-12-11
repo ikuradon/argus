@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  printf '%s\n' 'usage: tools/prepare-s3-measurements CORPUS_DIRECTORY WORK_DIRECTORY' >&2
+  exit 2
+fi
+corpus=$(realpath "$1")
+work=$(realpath "$2")
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+
+test ! -e "$work/corpus"
+zstd -dc "$corpus/events.jsonl.zst" > "$work/events.jsonl"
+# The corpus fingerprint, ID list and known items are not published: they come with the corpus.
+(cd "$work" && sha256sum -c "$corpus/manifest.sha256")
+python3 - "$work" "$corpus" << 'PYTHON'
+import json
+from pathlib import Path
+import sys
+import time
+import yaml
+
+work = Path(sys.argv[1])
+corpus_dir = Path(sys.argv[2])
+ids = (corpus_dir / "corpus-ids.txt").read_text().splitlines()
+with (work / "events.jsonl").open() as corpus:
+    observed = [json.loads(line)["id"] for line in corpus]
+assert len(observed) == len(ids) == 200_000
+assert set(observed) == set(ids)
+assert len(set(observed)) == len(observed)
+(work / "queries.json").write_text(json.dumps(yaml.safe_load(Path("eval/queries.yaml").read_text())["queries"]))
+(work / "known.json").write_text((corpus_dir / "known-items.yaml").read_text())
+(work / "clock").write_text(str(int(time.time())) + "\n")
+(work / "corpus.toml").write_text(
+    f"data_dir = {json.dumps(str(work / 'corpus'))}\n"
+    "backfill_threads = 4\nbatch_events = 5000\nspool_batch_events = 5000\n"
+)
+PYTHON
+
+cargo build --locked --release -p argus
+binary=${CARGO_TARGET_DIR:-target}/release/argus
+"$binary" --config "$work/corpus.toml" backfill "$work/events.jsonl" > "$work/backfill.log"
+printf '%s\n' '{"source":"s3-corpus","pubkeys":[]}' > "$work/corpus/denylist.json"
+"$binary" --config "$work/corpus.toml" ingest --once > "$work/ingest.log"
+rm "$work/events.jsonl"
+ARGUS_S3_MEASURE_DIR="$work" cargo test --locked --release -p argus-serve fixed_corpus_keyword_pool_and_exact_recall -- --nocapture

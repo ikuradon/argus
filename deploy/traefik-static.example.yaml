@@ -1,0 +1,33 @@
+# Reference for checking the existing shared Traefik configuration.
+# Publishing Argus does not require replacing the shared static configuration.
+entryPoints:
+  websecure:
+    # Reference only. Read the address of the existing shared entryPoint.
+    address: ':443'
+    forwardedHeaders:
+      insecure: false
+      # Set trustedIPs only for the actual upstream load balancer, if present.
+  metrics:
+    address: '127.0.0.1:9100'
+providers:
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
+# Apply this allowlist only if shared access logging is in use and the change
+# has been reviewed. The Argus routers themselves disable access logs.
+accessLog:
+  format: json
+  fields:
+    defaultMode: drop
+    names:
+      RouterName: keep
+      ServiceName: keep
+      DownstreamStatus: keep
+      Duration: keep
+    headers:
+      defaultMode: drop
+metrics:
+  prometheus:
+    entryPoint: metrics
+    addRoutersLabels: true
+    buckets: [0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 5, 15]

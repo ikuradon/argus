@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Measure sustained local S3 Search API latency on a fixed generation."""
+
+import argparse
+import concurrent.futures
+import http.client
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import threading
+import time
+from urllib.parse import urlsplit
+
+
+QUERIES = [
+  "草",
+  "ぬるぽ",
+  "ウォレット",
+  "東京",
+  "機種変",
+  "ラーメン",
+  "GitHub",
+  "nostter",
+  "kind:1 コーヒー",
+  "リレー OR アップデート",
+]
+
+
+def percentile(samples, p):
+  return samples[math.ceil(len(samples) * p) - 1]
+
+
+def sample(address, requests, worker, seed, barrier, forwarded_client, min_duration):
+  rng = random.Random(f"{seed}/{worker}")
+  pairings = [(q, limit) for q in QUERIES for limit in (20, 100)]
+  generations = set()
+  durations = []
+  cold = None
+  errors = []
+  client = http.client.HTTPConnection(address.hostname, address.port, timeout=12)
+  headers = {"Content-Type": "application/json"}
+  if forwarded_client:
+    headers["X-Forwarded-For"] = forwarded_client
+  barrier.wait(timeout=15)
+  deadline = time.monotonic() + min_duration
+  attempted = 0
+  try:
+    while attempted <= requests or time.monotonic() < deadline:
+      i = attempted
+      attempted += 1
+      if i == 0 or (i - 1) % len(pairings) == 0:
+        rng.shuffle(pairings)
+      query, limit = pairings[(i - 1) % len(pairings)]
+      body = json.dumps({"q": query, "limit": limit})
+      start = time.perf_counter_ns()
+      try:
+        client.request("POST", "/api/search", body, headers)
+        response = client.getresponse()
+        message = json.loads(response.read())
+        ms = (time.perf_counter_ns() - start) / 1e6
+        if response.status != 200:
+          errors.append({"status": response.status, "code": message.get("code")})
+          continue
+        generation = message["generation"]
+        assert len(message["hits"]) <= limit
+        generations.add(generation["batch"])
+        if i == 0:
+          cold = ms
+        else:
+          durations.append(ms)
+      except (OSError, ValueError, http.client.HTTPException, KeyError) as exc:
+        errors.append({"error": type(exc).__name__})
+        client.close()
+  finally:
+    client.close()
+  return durations, cold, generations, errors, attempted - 1
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("url")
+  parser.add_argument("--connections", type=int, default=16)
+  parser.add_argument("--requests", type=int, default=100, help="measured requests per connection, in multiples of 20")
+  parser.add_argument(
+    "--min-duration", type=float, default=0, help="keep each worker sending for at least this many seconds"
+  )
+  parser.add_argument("--seed", type=int, default=23)
+  parser.add_argument("--documents", type=int, required=True)
+  parser.add_argument("--server-cpus", type=int, default=4)
+  parser.add_argument("--output", type=Path)
+  parser.add_argument("--switches", action="store_true", help="require multiple response generations")
+  parser.add_argument(
+    "--forwarded-client", type=ipaddress.ip_address, help="client IP for a trusted loopback test proxy"
+  )
+  options = parser.parse_args()
+  address = urlsplit(options.url)
+  if address.scheme != "http" or not ipaddress.ip_address(address.hostname).is_loopback:
+    parser.error("a loopback HTTP listener is required")
+  if options.requests <= 0 or options.requests % 20 or options.connections <= 0:
+    parser.error("positive connection count and a positive multiple of 20 requests are required")
+  if not math.isfinite(options.min_duration) or options.min_duration < 0:
+    parser.error("minimum duration must be finite and nonnegative")
+  psi = Path("/proc/pressure/cpu")
+  started = time.monotonic()
+  psi_before = psi.read_text()
+  barrier = threading.Barrier(options.connections)
+  with concurrent.futures.ThreadPoolExecutor(options.connections) as workers:
+    all_results = list(
+      workers.map(
+        lambda worker: sample(
+          address,
+          options.requests,
+          worker,
+          options.seed,
+          barrier,
+          str(options.forwarded_client) if options.forwarded_client else None,
+          options.min_duration,
+        ),
+        range(options.connections),
+      )
+    )
+  samples = sorted(value for durations, _, _, _, _ in all_results for value in durations)
+  errors = [error for _, _, _, errors, _ in all_results for error in errors]
+  generations = sorted(set().union(*(item[2] for item in all_results)))
+  cold = sorted(ms for _, ms, _, _, _ in all_results if ms is not None)
+  offered = sum(item[4] for item in all_results)
+
+  def stats(values):
+    if not values:
+      return None
+    return {
+      "p50": percentile(values, 0.50),
+      "p95": percentile(values, 0.95),
+      "p99": percentile(values, 0.99),
+      "max": values[-1],
+    }
+
+  report = {
+    "documents": options.documents,
+    "generation_batches": generations,
+    "seed": options.seed,
+    "connections": options.connections,
+    "server_cpus": options.server_cpus,
+    "offered": offered,
+    "samples": len(samples),
+    "errors": errors,
+    "error_rate": len(errors) / (offered + options.connections),
+    "duration_seconds": time.monotonic() - started,
+    "warm_ms": stats(samples),
+    "first_ms": stats(cold),
+    "cpu_pressure_before": psi_before,
+    "cpu_pressure_after": psi.read_text(),
+    "host_cpus": os.cpu_count(),
+    "host_memory": Path("/proc/meminfo").read_text().splitlines()[0],
+    "platform": platform.platform(),
+  }
+  serialized = json.dumps(report, indent=2) + "\n"
+  if options.output:
+    options.output.write_text(serialized)
+  print(serialized, end="")
+  successful_generations = len(generations) > 1 if options.switches else len(generations) == 1
+  if errors or len(samples) != offered or not successful_generations:
+    raise SystemExit(1)
+
+
+if __name__ == "__main__":
+  main()

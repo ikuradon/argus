@@ -1,0 +1,8 @@
+{
+  "models/30m/fp32.onnx": "5ffd75c4d39c2d783efc46f45c1b5c9b0e19699e2b2b60396ae45dbd7d8ef869",
+  "models/30m/int8.onnx": "bd07545fa4eb8e7765939536944da1138a7e61441d81633adfa1faf218df6bb1",
+  "models/30m/tokenizer.json": "0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062",
+  "models/310m/fp32.onnx": "18e2360d2e74c9264b410b67e8ba3e3246d428e9746b95a0a49767ef482ba874",
+  "models/310m/int8.onnx": "3e2813049b858a7d9f67b25cb17a93b5ba3dd74845ad0688ea0760d2c5d3888a",
+  "models/310m/tokenizer.json": "0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062"
+}

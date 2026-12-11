@@ -1,0 +1,231 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  # A failed check fires at once; a healthy one never does.
+  - interval: 1m
+    input_series:
+      - series: 'argus_meta_check_failed{job="argus-ingest",instance="failing"}'
+        values: '0 0 1 1 1'
+      - series: 'argus_meta_check_failed{job="argus-ingest",instance="healthy"}'
+        values: '0+0x4'
+      - series: 'argus_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="failing"}'
+        values: '0+0x4'
+      - series: 'argus_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="healthy"}'
+        values: '0+0x4'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArgusMetaIntegrityCheckFailed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ArgusMetaIntegrityCheckFailed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: failing }
+            exp_annotations:
+              summary: The Argus metadata integrity check failed; stop ingest cleanly and inspect meta.redb before any upgrade
+  # The last success is older than eight days (weekly step plus a day of slack), absent or recent.
+  - interval: 1m
+    input_series:
+      - series: 'argus_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="old"}'
+        values: '0+0x12000'
+      - series: 'argus_meta_check_failed{job="argus-ingest",instance="old"}'
+        values: '0+0x12000'
+      # Refreshed continuously: never old.
+      - series: 'argus_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="fresh"}'
+        values: '0+60x12000'
+      - series: 'argus_meta_check_failed{job="argus-ingest",instance="fresh"}'
+        values: '0+0x12000'
+    alert_rule_test:
+      # Seven days and a few hours after the last success: below the threshold (a missed weekly
+      # step is still tolerated), and three days is no longer an alert.
+      - eval_time: 4440m
+        alertname: ArgusMetaIntegrityCheckStale
+        exp_alerts: []
+      - eval_time: 11500m
+        alertname: ArgusMetaIntegrityCheckStale
+        exp_alerts: []
+      - eval_time: 11600m
+        alertname: ArgusMetaIntegrityCheckStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: old }
+            exp_annotations:
+              summary: The last successful Argus metadata integrity check is older than eight days
+  # No scraped series at all is the ingest-stopped alert's business, not this one's.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_safe_mode{job="argus-ingest",instance="no-check"}'
+        values: '0+0x400'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArgusMetaIntegrityCheckStale
+        exp_alerts: []
+
+  # The weekly maintenance step: a failed run fires and stays until a later success; a healthy one
+  # never does.
+  - interval: 1m
+    input_series:
+      - series: 'argus_maintenance_meta_check_last_result{job="argus-ingest",instance="failing"}'
+        values: '1 1 0 0 0'
+      - series: 'argus_maintenance_meta_check_last_result{job="argus-ingest",instance="healthy"}'
+        values: '1 1 1 1 1'
+      - series: 'argus_maintenance_meta_check_failures_total{job="argus-ingest",instance="counter"}'
+        values: '0 0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArgusMaintenanceMetaCheckFailed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ArgusMaintenanceMetaCheckFailed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: failing }
+            exp_annotations:
+              summary: The weekly Argus stopped-store metadata check failed or ingest did not restart; see the runbook before the next upgrade
+          - exp_labels: { job: argus-ingest, instance: counter }
+            exp_annotations:
+              summary: The weekly Argus stopped-store metadata check failed or ingest did not restart; see the runbook before the next upgrade
+  # A missed run: no success for more than eight days. A fresh one, or one a week ago, is quiet.
+  - interval: 1m
+    input_series:
+      - series: 'argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="missed"}'
+        values: '0+0x14000'
+      - series: 'argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="weekly"}'
+        values: '0+0x10080 604800+0x4000'
+    alert_rule_test:
+      - eval_time: 10000m
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []
+      - eval_time: 11600m
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []
+      - eval_time: 12990m
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: missed }
+            exp_annotations:
+              summary: No weekly Argus stopped-store metadata check has succeeded for over eight days, or its metric is missing
+  # While the step has ingest stopped, the ingest-stopped alert is held back, for 30 minutes at most.
+  - interval: 1m
+    input_series:
+      - series: 'node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom",instance="h"}'
+        values: '0+0x60'
+      - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
+        values: '0+0x9 1+0x20 0+0x30'
+      - series: 'argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest",instance="h"}'
+        values: '0+0x9 540+0x50'
+    alert_rule_test:
+      # Stopped, no step: fires after its 2 minutes.
+      - eval_time: 8m
+        alertname: ArgusIngestStopped
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+            exp_annotations:
+              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+      # The step has been running for 10 to 25 minutes: held back.
+      - eval_time: 20m
+        alertname: ArgusIngestStopped
+        exp_alerts: []
+      # After the step is over (in progress is 0 again) it fires again.
+      - eval_time: 45m
+        alertname: ArgusIngestStopped
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+            exp_annotations:
+              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+  # An in-progress marker that was left behind does not silence anything for long.
+  - interval: 1m
+    input_series:
+      - series: 'node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom",instance="h"}'
+        values: '0+0x60'
+      - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
+        values: '1+0x60'
+      - series: 'argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest",instance="h"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgusIngestStopped
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ArgusIngestStopped
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+            exp_annotations:
+              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+  # The last-event and reader-age alerts are held back the same way.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_last_event_age_seconds{job="argus-ingest",instance="h"}'
+        values: '2000+0x60'
+      - series: 'argus_serve_reader_age_seconds{job="argus-serve",instance="s"}'
+        values: '2000+0x60'
+      - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
+        values: '0+0x9 1+0x20 0+0x30'
+      - series: 'argus_maintenance_meta_check_started_timestamp_seconds{job="argus-ingest",instance="h"}'
+        values: '0+0x9 540+0x50'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ArgusLastEventOld
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, instance: h }
+            exp_annotations:
+              summary: Argus has received no new live event for over 15 minutes
+      - eval_time: 20m
+        alertname: ArgusLastEventOld
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ArgusReaderOld
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ArgusReaderOld
+        exp_alerts:
+          - exp_labels: { job: argus-serve, instance: s }
+            exp_annotations:
+              summary: Inspect Argus reader age and snapshot publication
+  # A step that never ran: the collector is healthy but there is no maintenance series at all.
+  # Nine days after the first sample the missed-run alert must fire; before the grace ends it must not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-ingest",instance="h"}'
+        values: '1+0x13000'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []
+      - eval_time: 9d
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: No weekly Argus stopped-store metadata check has succeeded for over eight days, or its metric is missing
+  # A reboot clears /run: the series disappears after day 3. Without a restore the alert fires once
+  # the series has been gone for the grace period; with the restore at boot (the persisted last
+  # success comes back) it never does.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-ingest",instance="h"}'
+        values: '1+0x13000'
+      - series: 'argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="h"}'
+        values: '0+0x4320 _x8680'
+    alert_rule_test:
+      - eval_time: 3d
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []
+      - eval_time: 3d2h
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []
+      - eval_time: 4d2h
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: No weekly Argus stopped-store metadata check has succeeded for over eight days, or its metric is missing
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-ingest",instance="h"}'
+        values: '1+0x13000'
+      # Restored at boot from the persisted state: the same last success, back after a short gap.
+      - series: 'argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest",instance="h"}'
+        values: '0+0x4320 _x10 0+0x8670'
+    alert_rule_test:
+      - eval_time: 4d2h
+        alertname: ArgusMaintenanceMetaCheckMissed
+        exp_alerts: []

@@ -1,0 +1,158 @@
+name: argus-bench
+
+x-argus: &argus
+  image: '${ARGUS_IMAGE:?Use the image named in the measurement bundle}'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  ipc: private
+  init: true
+  restart: 'no'
+  # Longer than the bounded ingest shutdown (shutdown_seconds, 45 s) so a stop is never a kill.
+  stop_grace_period: 60s
+  environment:
+    ARGUS_CONFIG: /etc/argus.toml
+
+x-config: &config
+  type: bind
+  source: ./argus.toml
+  target: /etc/argus.toml
+  read_only: true
+  bind: { create_host_path: false }
+
+x-spool: &spool
+  type: bind
+  source: ./state/spool
+  target: /var/lib/argus/spool
+  bind: { create_host_path: false }
+
+x-ingest: &ingest
+  <<: *argus
+  entrypoint:
+    - /bin/sh
+    - -ec
+    - |
+      grep -qx argus-backup-v1 /var/backups/argus/.argus-backup-volume ||
+        { printf '%s\n' 'Argus backup mount marker missing' >&2; exit 1; }
+      exec /usr/local/bin/argus "$$@"
+    - argus
+  command: [ingest]
+  user: '23101:23101'
+  cpus: 2
+  mem_limit: 4g
+  memswap_limit: 4g
+  volumes:
+    - *config
+    - type: bind
+      source: ./state
+      target: /var/lib/argus
+      bind: { create_host_path: false }
+    - type: bind
+      source: ./policy
+      target: /etc/argus-policy
+      read_only: true
+      bind: { create_host_path: false }
+    - type: bind
+      source: '${ARGUS_BACKUP_DIR:?Set ARGUS_BACKUP_DIR to the separate mounted exports directory}'
+      target: /var/backups/argus
+      bind: { create_host_path: false }
+
+services:
+  ingest:
+    <<: *ingest
+    networks: [relay]
+
+  drain:
+    <<: *ingest
+    profiles: [tools]
+    command: [ingest, --once]
+    network_mode: none
+
+  backfill:
+    <<: *argus
+    profiles: [night]
+    command: [backfill, --help]
+    user: '23101:23101'
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    networks: [relay]
+    volumes: [*config, *spool]
+
+  serve:
+    <<: *argus
+    command: [serve]
+    user: '23102:23102'
+    # Longer than the bounded serve shutdown (serve.shutdown_seconds, 20 s) so a stop is never a kill.
+    stop_grace_period: 30s
+    cpus: 4
+    mem_limit: 8g
+    memswap_limit: 8g
+    ulimits:
+      nofile: { soft: 16384, hard: 16384 }
+    network_mode: none
+    tmpfs:
+      - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23102,gid=23102
+    volumes:
+      - <<: *config
+        source: '${ARGUS_MEASURE_SERVE_CONFIG:-./argus.toml}'
+      - type: bind
+        source: ./state/snapshots
+        target: /var/lib/argus/snapshots
+        read_only: true
+        bind: { create_host_path: false }
+
+  fixture:
+    <<: *argus
+    profiles: [tools]
+    command: [backfill, --help]
+    user: '23101:23101'
+    cpus: 1
+    mem_limit: 1g
+    memswap_limit: 1g
+    network_mode: none
+    volumes:
+      - *config
+      - *spool
+      - type: bind
+        source: ./fixture
+        target: /fixture
+        read_only: true
+        bind: { create_host_path: false }
+
+  client:
+    <<: *argus
+    profiles: [tools]
+    network_mode: service:serve
+    user: '65532:65532'
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    ulimits:
+      nofile: { soft: 16384, hard: 16384 }
+
+  observer:
+    <<: *argus
+    profiles: [tools]
+    entrypoint: [python3, /opt/measure/collect.py]
+    user: '23101:23101'
+    cpus: 1
+    mem_limit: 512m
+    memswap_limit: 512m
+    network_mode: none
+    volumes:
+      - type: bind
+        source: ./state
+        target: /state
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./results
+        target: /results
+        read_only: true
+        bind: { create_host_path: false }
+
+networks:
+  relay:
+    external: true
+    name: '${ARGUS_RELAY_NETWORK:-relay_network}'

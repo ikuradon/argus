@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore the Argus weekly check metrics after a boot (/run is cleared)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/argus
+Environment=ARGUS_COMPOSE_DIR=/opt/argus
+Environment=ARGUS_METRICS_DIR=/run/argus-metrics
+ExecStart=/opt/argus/maintenance-bin/weekly-meta-check.sh --restore-metrics
+
+[Install]
+WantedBy=multi-user.target

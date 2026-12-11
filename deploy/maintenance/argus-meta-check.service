@@ -1,0 +1,12 @@
+[Unit]
+Description=Argus stopped-store metadata check (stop ingest, check a copy, start ingest)
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/argus
+Environment=ARGUS_COMPOSE_DIR=/opt/argus
+Environment=ARGUS_METRICS_DIR=/run/argus-metrics
+ExecStart=/opt/argus/maintenance-bin/weekly-meta-check.sh
+TimeoutStartSec=30min

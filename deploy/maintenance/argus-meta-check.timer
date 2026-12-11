@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Argus stopped-store metadata check (night window)
+
+[Timer]
+# Monday 02:05 JST, the start of the monthly night window (17:00-20:00 UTC).
+OnCalendar=Sun *-*-* 17:05:00 UTC
+Persistent=false
+Unit=argus-meta-check.service
+
+[Install]
+WantedBy=timers.target

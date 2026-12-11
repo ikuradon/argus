@@ -1,0 +1,46 @@
+# Argus の評価用の問い（40 問）。メンテナが作成（2026-12-02）。
+# 判定の手順は docs/plan.md §2.1。intent は判定者向けの「何を探している人か」。
+# type: slang=俗語・ネットスラング / katakana=カタカナ語・揺れ / name=固有名詞 / emoji=顔文字・絵文字 /
+#       mixed=英語・記号まじり / exact=完全一致 / semantic=言い換え（語が一致しなくても意味で当たってほしい）
+# 既知の 1 件探し（20 問）は評価用データの取得後に eval/known-items.yaml として別に作る（公開版には含めない。eval/README.md）（作り方は spike のタスク）。
+queries:
+  - {id: q01, type: slang, q: "草", intent: "笑っている反応の投稿（「草」「草生える」）。植物の草の話は不適切ではないが下位でよい"}
+  - {id: q02, type: slang, q: "ぬるぽ", intent: "ぬるぽ／ガッの定番のやりとり"}
+  - {id: q03, type: slang, q: "おはのす", intent: "Nostr での朝の挨拶"}
+  - {id: q04, type: slang, q: "ノス廃", intent: "Nostr に入り浸っている人の自虐・話題"}
+  - {id: q05, type: slang, q: "つらみ", intent: "つらい気持ちの吐露"}
+  - {id: q06, type: slang, q: "それな", intent: "同意の相づち"}
+  - {id: q07, type: slang, q: "ぽわ", intent: "やぶみ・Nostr の内輪の挨拶や鳴き声（ぽわ〜）"}
+  - {id: q08, type: slang, q: "ざぶとん", intent: "うまいことを言った投稿への反応（座布団）。表記揺れ「座布団」も当たってほしい"}
+  - {id: q09, type: katakana, q: "リレー", intent: "Nostr のリレー（サーバ）の話題"}
+  - {id: q10, type: katakana, q: "ウォレット", intent: "Lightning などのウォレットの話題。「ワレット」の揺れも"}
+  - {id: q11, type: katakana, q: "ｻｰﾊﾞｰ", intent: "半角カナで書いた問い。「サーバー」「サーバ」を含む投稿に当たってほしい"}
+  - {id: q12, type: katakana, q: "コーヒー", intent: "コーヒーを飲んだ・淹れた話。「珈琲」「コーヒ」も当たると良い"}
+  - {id: q13, type: katakana, q: "ラーメン", intent: "ラーメンを食べた話"}
+  - {id: q14, type: katakana, q: "アップデート", intent: "アプリやソフトの更新の話。「アプデ」も当たると良い"}
+  - {id: q15, type: name, q: "やぶみ", intent: "yabu.me リレー（やぶみ）自体の話題"}
+  - {id: q16, type: name, q: "nostter", intent: "Nostr クライアント nostter の話題"}
+  - {id: q17, type: name, q: "Amethyst", intent: "Android の Nostr クライアント Amethyst の話題"}
+  - {id: q18, type: name, q: "東京", intent: "東京に関する投稿"}
+  - {id: q19, type: name, q: "ビットコイン", intent: "Bitcoin の話題。「BTC」「Bitcoin」も当たると良い"}
+  - {id: q20, type: name, q: "zap", intent: "Zap（送金）した・された話。「ザップ」も"}
+  - {id: q21, type: emoji, q: "(´・ω・`)", intent: "しょぼんの顔文字を含む投稿"}
+  - {id: q22, type: emoji, q: "⚡", intent: "稲妻の絵文字を含む投稿（zap の文脈が多い想定）"}
+  - {id: q23, type: emoji, q: "🍣", intent: "寿司の絵文字を含む投稿"}
+  - {id: q24, type: mixed, q: "NIP-50", intent: "NIP-50（検索）についての投稿。「NIP50」「nip-50」も"}
+  - {id: q25, type: mixed, q: "Rust 勉強", intent: "プログラミング言語 Rust を勉強している話"}
+  - {id: q26, type: mixed, q: "iPhone 機種変", intent: "iPhone を買い替えた話"}
+  - {id: q27, type: mixed, q: "GitHub", intent: "GitHub に関する投稿（github・ギットハブ）"}
+  - {id: q28, type: exact, q: "\"おはようございます\"", intent: "この語をそのまま含む投稿だけ"}
+  - {id: q29, type: exact, q: "\"お疲れさまでした\"", intent: "この表記どおり（「お疲れ様でした」は含まない）"}
+  - {id: q30, type: exact, q: "\"寝ます\"", intent: "この語をそのまま含む投稿だけ"}
+  - {id: q31, type: exact, q: "\"雪が降\"", intent: "「雪が降る」「雪が降った」などの完全一致の部分文字列"}
+  - {id: q32, type: semantic, q: "眠れない夜", intent: "寝付けない・不眠の投稿（「寝れない」「眠れん」「朝まで起きてる」など）"}
+  - {id: q33, type: semantic, q: "仕事に行きたくない", intent: "出勤が嫌だ・会社休みたい、という投稿"}
+  - {id: q34, type: semantic, q: "おいしいご飯を食べた", intent: "食事が美味しかったという感想全般"}
+  - {id: q35, type: semantic, q: "寒くて布団から出られない", intent: "寒さで起きられない・布団から出たくない"}
+  - {id: q36, type: semantic, q: "電車が止まって困った", intent: "電車の遅延・運休で困った話"}
+  - {id: q37, type: semantic, q: "猫がかわいい", intent: "猫の写真や猫への愛着の投稿"}
+  - {id: q38, type: semantic, q: "新しいクライアントを試した", intent: "新しい Nostr クライアントを使ってみた感想"}
+  - {id: q39, type: semantic, q: "体調が悪い", intent: "風邪・熱・頭痛など体調不良の投稿"}
+  - {id: q40, type: semantic, q: "週末どこかに出かけたい", intent: "休日のお出かけの予定・願望"}

@@ -1,0 +1,25 @@
+# Used only by measure.sh search. Ingest and fanout use argus.toml.
+data_dir = "/var/lib/argus"
+signal_socket = "/run/argus/generation.sock"
+snapshot_retention_seconds = 600
+
+[serve]
+live_access = "anyone"
+listen = "127.0.0.1:8080"
+ws_listen = "127.0.0.1:8081"
+metrics_listen = "127.0.0.1:9090"
+trusted_proxies = []
+# Leave headroom for 16 concurrent HTTP clients from loopback.
+# Allow 480 WS connections so the two limits total 512.
+http_connections = 32
+http_connections_per_ip = 32
+ws_connections = 480
+ws_connections_per_ip = 480
+requests_per_minute = 600000
+request_burst = 10000
+max_message_length = 65536
+max_subscriptions = 8
+max_filters = 8
+max_limit = 100
+default_limit = 20
+max_subid_length = 64

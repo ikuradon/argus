@@ -1,0 +1,6 @@
+{
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": ["web/**", "data/**", "**/target/**", "**/node_modules/**", "spike/**/results/**"]
+}

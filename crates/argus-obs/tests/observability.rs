@@ -1,0 +1,343 @@
+use std::{
+  io::Write,
+  sync::{Arc, Mutex},
+  time::Duration,
+};
+
+use argus_minos::Observer;
+use argus_nostr::{ClientMessage, EventId, IdForm, Signature};
+use argus_obs::{Config, IngestResult, Metrics, Npub, Pubkey, Sensitive, SourceTransport};
+use serde_json::json;
+
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Capture {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.0.lock().unwrap().write(buf)
+  }
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn json_logs_redact_event_content_pubkey_npub_and_search() {
+  let output = Arc::new(Mutex::new(Vec::new()));
+  let writer = output.clone();
+  let subscriber = tracing_subscriber::fmt()
+    .json()
+    .with_writer(move || Capture(writer.clone()))
+    .finish();
+
+  let content = "sentinel synthetic content";
+  let query = "sentinel synthetic search";
+  let pubkey = Pubkey::from_bytes([9; 32]);
+  let npub =
+    bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("npub").unwrap(), pubkey.as_bytes())
+      .unwrap();
+
+  let frame = json!(["EVENT", {
+        "id": EventId::from_bytes([1; 32]), "pubkey": pubkey, "kind": 1, "created_at": 1,
+        "tags": [["p", pubkey.to_hex()], ["x", npub]], "content": content, "sig": Signature::from_bytes([0; 64])
+    }]).to_string();
+  let parsed = ClientMessage::from_json(&frame).unwrap();
+  let req = json!(["REQ", "synthetic", {"search": query, "#p": [pubkey.to_hex()]}]).to_string();
+  let request = ClientMessage::from_json(&req).unwrap();
+  let term = Sensitive::new(query.to_owned());
+  let private_npub = Npub::new(npub.clone());
+  tracing::subscriber::with_default(subscriber, || {
+    tracing::info!(event = ?parsed, request = ?request, search = %term, npub = ?private_npub, pubkey = %pubkey, "diagnostics");
+  });
+  let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+  let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+  assert_eq!(json["fields"]["message"], "diagnostics");
+  assert!(output.contains("[redacted]"));
+  for value in [content, query, pubkey.to_hex().as_str(), npub.as_str()] {
+    assert!(
+      !output.contains(value),
+      "sensitive fixture appeared in JSON logs"
+    );
+  }
+}
+
+#[test]
+fn config_merges_environment_and_validates_source_scope() {
+  let text = r#"
+        data_dir = "/tmp/from-toml"
+        artemis_capacity = 16
+        [[sources]]
+        id = "first"
+        transport = { type = "relay", url = "ws://127.0.0.1:7999" }
+        kinds = [1, 5, 30023]
+        negentropy = true
+        window_seconds = 600
+        events_per_second = 100
+        requests_per_second = 10
+        trust = 1
+        [[sources]]
+        id = "second"
+        transport = { type = "spool", directory = "data/spool" }
+    "#;
+  let cfg = Config::parse(Some(text), |name| {
+    Ok((name == "ARGUS_ARTEMIS_CAPACITY").then(|| "42".into()))
+  })
+  .unwrap();
+  assert_eq!(cfg.data_dir.to_str(), Some("/tmp/from-toml"));
+  assert_eq!(cfg.artemis_capacity.get(), 42);
+  assert_eq!(cfg.sources.len(), 2);
+  assert!(matches!(
+    cfg.sources[0].transport,
+    SourceTransport::Relay { .. }
+  ));
+  assert!(matches!(
+    cfg.sources[1].transport,
+    SourceTransport::Spool { .. }
+  ));
+  assert!(Config::parse(Some(&text.replace("1, 5, 30023", "4")), |_| Ok(None)).is_err());
+}
+
+#[test]
+fn absolute_input_limit_is_validated_against_both_policy_byte_limits() {
+  use argus_obs::ConfigError;
+
+  let defaults = Config::parse(None, |_| Ok(None)).unwrap();
+  assert!(defaults.absolute_input_bytes > defaults.size_limits.event_bytes);
+  let settings = |absolute, content, event| {
+    format!(
+      "absolute_input_bytes = {absolute}\n[size_limits]\ncontent_bytes = {content}\nevent_bytes = {event}\n"
+    )
+  };
+  let valid = settings(1024, 1024, 1024);
+  assert_eq!(
+    Config::parse(Some(&valid), |_| Ok(None))
+      .unwrap()
+      .absolute_input_bytes,
+    1024
+  );
+  for invalid in [
+    settings(1023, 1024, 512),
+    settings(1023, 512, 1024),
+    settings(0, 0, 0),
+  ] {
+    assert!(matches!(
+      Config::parse(Some(&invalid), |_| Ok(None)),
+      Err(ConfigError::SizeLimits)
+    ));
+  }
+}
+
+#[test]
+fn neg_control_limit_must_allow_empty_neg_response() {
+  use argus_obs::ConfigError;
+
+  assert!(matches!(
+    Config::parse(Some("neg_control_bytes = 127"), |_| Ok(None)),
+    Err(ConfigError::NegControlBytes)
+  ));
+  assert!(Config::parse(Some("neg_control_bytes = 128"), |_| Ok(None)).is_ok());
+}
+
+#[test]
+fn prometheus_registers_closed_labels_and_both_serializers() {
+  let metrics = Metrics::new(["fixture".into()], ["future"]).unwrap();
+  metrics.count_event("fixture", IngestResult::Indexed);
+  metrics.count_event("unconfigured", IngestResult::Indexed);
+  metrics.judged("future", Duration::from_millis(1));
+  metrics.judged("unconfigured", Duration::from_millis(1));
+  metrics.verified(IdForm::Tao);
+  metrics.verified(IdForm::Nip01Literal);
+  let text = metrics.encode().unwrap();
+  assert!(text.contains("argus_ingest_events_total{result=\"indexed\",source=\"fixture\"} 1"));
+  assert!(text.contains("argus_ingest_id_serialization_total{form=\"tao\"} 1"));
+  assert!(text.contains("argus_ingest_id_serialization_total{form=\"nip01_literal\"} 1"));
+  assert!(text.contains("argus_minos_judge_seconds_count{judge=\"future\"} 1"));
+  assert!(!text.contains("unconfigured"));
+}
+
+#[test]
+fn failed_boundary_decodes_and_index_documents_are_redacted() {
+  use argus_index::Fields;
+  use argus_nostr::{Event, Filter};
+  use argus_proto::{Annotations, SourcedEvent};
+  use argus_rules::IndexedEvent;
+  use std::collections::BTreeSet;
+
+  let lured = "synthetic private malformed value";
+  let content = "synthetic private stored content";
+  let pubkey = Pubkey::from_bytes([17; 32]);
+  let mut event = json!({
+      "id": EventId::from_bytes([1; 32]), "pubkey": pubkey, "created_at": 1, "kind": 1,
+      "tags": [], "content": content, "sig": Signature::from_bytes([0; 64]),
+  });
+  let bytes = serde_json::to_vec(&event).unwrap();
+  let valid = Event::from_json(&bytes, bytes.len()).unwrap();
+  let doc = Fields::default()
+    .document(
+      &IndexedEvent {
+        event: valid,
+        sources: BTreeSet::new(),
+        judge_version: 1,
+        annotations: Annotations::new(),
+      },
+      1,
+      1,
+    )
+    .unwrap();
+
+  event["kind"] = json!(lured);
+  let bytes = serde_json::to_vec(&event).unwrap();
+  let event_error = Event::from_json(&bytes, bytes.len()).unwrap_err();
+  let filter = serde_json::to_vec(&json!({"since": lured})).unwrap();
+  let filter_error = Filter::from_json(&filter, filter.len()).unwrap_err();
+  let spool = serde_json::to_vec(&json!({
+      "version": 1, "event": event, "source_id": "fixture", "via": "spool", "received_at": 2,
+  }))
+  .unwrap();
+  let spool_error =
+    SourcedEvent::read_spool_record(&mut std::io::Cursor::new(&spool), spool.len()).unwrap_err();
+  let wire = serde_json::to_vec(&json!(["EVENT", event])).unwrap();
+  let wire_error = ClientMessage::from_wire(&wire, wire.len()).unwrap_err();
+
+  let output = Arc::new(Mutex::new(Vec::new()));
+  let writer = output.clone();
+  let subscriber = tracing_subscriber::fmt()
+    .json()
+    .with_writer(move || Capture(writer.clone()))
+    .finish();
+  tracing::subscriber::with_default(subscriber, || {
+    tracing::warn!(%event_error, ?event_error, %filter_error, ?filter_error, %spool_error, ?spool_error, %wire_error, ?wire_error, ?doc);
+  });
+  let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+  assert!(output.contains("IndexDocument([redacted])"));
+  assert!(output.contains("invalid JSON input"));
+  for secret in [
+    lured.to_owned(),
+    content.to_owned(),
+    pubkey.to_hex(),
+    format!("{:?}", content.as_bytes()),
+    format!("{:?}", pubkey.as_bytes()),
+  ] {
+    assert!(
+      !output.contains(&secret),
+      "sensitive fixture appeared in JSON logs"
+    );
+  }
+}
+#[test]
+fn monthly_night_accepts_deploy_toml_and_validates_the_environment() {
+  use argus_obs::Config;
+
+  let configured = "monthly_night_utc = [17, 20]";
+  assert_eq!(
+    Config::parse(None, |_| Ok(None)).unwrap().monthly_night_utc,
+    [17, 20]
+  );
+  assert_eq!(
+    Config::parse(Some(configured), |_| Ok(None))
+      .unwrap()
+      .monthly_night_utc,
+    [17, 20]
+  );
+  for override_value in ["18,21", " [18, 21] "] {
+    let config = Config::parse(Some(configured), |name| {
+      Ok((name == "ARGUS_MONTHLY_NIGHT_UTC").then(|| override_value.to_owned()))
+    })
+    .unwrap();
+    assert_eq!(config.monthly_night_utc, [18, 21]);
+  }
+  assert!(Config::parse(Some("monthly_night_utc = [20, 20]"), |_| Ok(None)).is_err());
+  for invalid in ["", "17", "20,17", "17,25", "0,25", "17,20,21", "a,20"] {
+    let result = Config::parse(None, |name| {
+      Ok((name == "ARGUS_MONTHLY_NIGHT_UTC").then(|| invalid.to_owned()))
+    });
+    assert!(result.is_err(), "accepted invalid monthly night: {invalid}");
+  }
+}
+
+#[test]
+fn bootstrap_requests_per_second_is_off_by_default_and_validated() {
+  use argus_obs::ConfigError;
+
+  let source = |extra: &str| {
+    format!(
+      r#"
+        [[sources]]
+        id = "first"
+        transport = {{ type = "relay", url = "ws://127.0.0.1:7999" }}
+        {extra}
+      "#
+    )
+  };
+  let parse = |extra: &str| Config::parse(Some(&source(extra)), |_| Ok(None));
+
+  // Unset: off, and the source keeps its configured rate.
+  let config = parse("requests_per_second = 4").unwrap();
+  assert_eq!(config.sources[0].bootstrap_requests_per_second, None);
+  assert_eq!(config.sources[0].requests_per_second(), 4);
+  assert_eq!(
+    parse("").unwrap().sources[0].requests_per_second(),
+    argus_obs::DEFAULT_REQUESTS_PER_SECOND
+  );
+
+  // Not lower than requests_per_second; equal is allowed.
+  let config = parse("requests_per_second = 2\nbootstrap_requests_per_second = 4").unwrap();
+  assert_eq!(
+    config.sources[0]
+      .bootstrap_requests_per_second
+      .map(|n| n.get()),
+    Some(4)
+  );
+  assert!(parse("requests_per_second = 4\nbootstrap_requests_per_second = 4").is_ok());
+  assert!(parse("requests_per_second = 2\nbootstrap_requests_per_second = 3").is_ok());
+  assert!(matches!(
+    parse("requests_per_second = 4\nbootstrap_requests_per_second = 3"),
+    Err(ConfigError::BootstrapRate)
+  ));
+  // The owner-approved total toward one relay is 4 requests per second.
+  assert_eq!(argus_obs::MAX_BOOTSTRAP_REQUESTS_PER_SECOND, 4);
+  assert!(matches!(
+    parse("requests_per_second = 2\nbootstrap_requests_per_second = 5"),
+    Err(ConfigError::BootstrapRate)
+  ));
+  assert!(matches!(
+    parse("requests_per_second = 2\nbootstrap_requests_per_second = 40"),
+    Err(ConfigError::BootstrapRate)
+  ));
+  // The default of 10 requests per second is already above the cap, so the
+  // boost needs an explicit lower requests_per_second.
+  assert!(matches!(
+    parse("bootstrap_requests_per_second = 4"),
+    Err(ConfigError::BootstrapRate)
+  ));
+  // Positive only.
+  assert!(parse("bootstrap_requests_per_second = 0").is_err());
+  assert!(parse("requests_per_second = 4\nbootstrap_requests_per_second = -1").is_err());
+}
+
+#[test]
+// The kind 5 history lane reads at 2,000 events per second unless a
+// source sets another rate. `events_per_second` (every other lane) is not changed by it.
+fn history_events_per_second_defaults_to_the_owner_rate() {
+  let source = |extra: &str| {
+    format!(
+      r#"
+        [[sources]]
+        id = "first"
+        transport = {{ type = "relay", url = "ws://127.0.0.1:7999" }}
+        {extra}
+      "#
+    )
+  };
+  let parse = |extra: &str| Config::parse(Some(&source(extra)), |_| Ok(None));
+
+  assert_eq!(argus_obs::DEFAULT_HISTORY_EVENTS_PER_SECOND, 2000);
+  let config = parse("events_per_second = 1000").unwrap();
+  assert_eq!(config.sources[0].history_events_per_second(), 2000);
+  assert_eq!(
+    config.sources[0].events_per_second.map(|n| n.get()),
+    Some(1000)
+  );
+  let config = parse("history_events_per_second = 500").unwrap();
+  assert_eq!(config.sources[0].history_events_per_second(), 500);
+  assert!(parse("history_events_per_second = 0").is_err());
+}
