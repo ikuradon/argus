@@ -607,6 +607,73 @@
       },
       "canonical": "from:_@xn--bcher-kva.example",
       "warnings": []
+    },
+    {
+      "q": "猫 sort:relevance",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "sort",
+              "value": "relevance"
+            }
+          }
+        ]
+      },
+      "canonical": "猫 sort:relevance",
+      "warnings": []
+    },
+    {
+      "q": "(猫 OR 犬) sort:newest live:true",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "or",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "猫"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "犬"
+                }
+              }
+            ]
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "sort",
+              "value": "newest"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "live",
+              "value": true
+            }
+          }
+        ]
+      },
+      "canonical": "(猫 OR 犬) sort:newest live:true",
+      "warnings": []
     }
   ],
   "invalid": [
@@ -920,6 +987,54 @@
       "span": {
         "start": 0,
         "end": 5
+      }
+    },
+    {
+      "q": "猫 sort:best",
+      "code": "invalid_value",
+      "span": {
+        "start": 4,
+        "end": 13
+      }
+    },
+    {
+      "q": "猫 sort:Relevance",
+      "code": "invalid_value",
+      "span": {
+        "start": 4,
+        "end": 18
+      }
+    },
+    {
+      "q": "foo (sort:newest OR bar)",
+      "code": "invalid_sort_placement",
+      "span": {
+        "start": 5,
+        "end": 16
+      }
+    },
+    {
+      "q": "猫 -sort:newest",
+      "code": "invalid_sort_placement",
+      "span": {
+        "start": 5,
+        "end": 16
+      }
+    },
+    {
+      "q": "猫 sort:newest sort:relevance",
+      "code": "invalid_sort_placement",
+      "span": {
+        "start": 16,
+        "end": 30
+      }
+    },
+    {
+      "q": "sort:relevance",
+      "code": "positive_required",
+      "span": {
+        "start": 0,
+        "end": 14
       }
     }
   ]

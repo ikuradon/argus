@@ -68,7 +68,7 @@ impl View<'_> {
           state.kind5.insert((source.clone(), id), event.created_at);
         }
         for target in event.tag_values("e").filter_map(|value| value.parse().ok()) {
-          self.load_doc(&mut state, target)?;
+          self.load_summary(&mut state, target, Some(event.pubkey))?;
         }
         for address in event
           .tag_values("a")
@@ -105,10 +105,26 @@ impl View<'_> {
     Ok(())
   }
 
+  /// Load the summary of a document that the rules may remove but never rewrite, from its
+  /// columns: a deletion request may name thousands of large documents. With `by`, only if that
+  /// author wrote it: the rules write a tombstone without the document, and remove no other
+  /// author's.
+  fn load_summary(&self, state: &mut State, id: EventId, by: Option<Pubkey>) -> Result<()> {
+    if let std::collections::btree_map::Entry::Vacant(entry) = state.summaries.entry(id)
+      && let Some(doc) = locate(self.searcher, self.fields, id)?
+    {
+      let summary = self.fields.summary(self.searcher, doc)?;
+      if by.is_none_or(|author| summary.author == author) {
+        entry.insert(summary);
+      }
+    }
+    Ok(())
+  }
+
   fn load_replacement(&self, state: &mut State, address: &Address) -> Result<()> {
     if let Some(winner) = self.db.replacement(address)? {
       state.replacements.insert(address.clone(), winner);
-      self.load_doc(state, winner.id)?;
+      self.load_summary(state, winner.id, None)?;
       if let Some(exclusion) = self.db.exclusion(winner.id)? {
         state.exclusions.insert(winner.id, exclusion);
       }

@@ -457,7 +457,8 @@ pub enum QueryError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MalformedEvent {
   pub subscription: Sensitive<String>,
-  /// Present only when the frame is a plain EVENT frame with a valid `id`.
+  /// Present only when the frame is a plain EVENT frame with a readable `id`
+  /// (`EventFrameHead::id`).
   pub id: Option<EventId>,
   /// Present only when the frame is a plain EVENT frame with a `u64` `created_at`.
   pub created_at: Option<u64>,

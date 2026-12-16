@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use argus_obs::{Config, json_logger};
 use argus_panoptes::Recovery;
@@ -34,6 +34,19 @@ enum Command {
     #[arg(long)]
     accept_meta_loss: bool,
   },
+  /// Mirror published generations into OpenSearch (`[opensearch]`), following them
+  Mirror {
+    /// Build a new index from the current generation first, then follow
+    #[arg(long)]
+    backfill: bool,
+    /// Where `/metrics` listens (internal network only)
+    #[arg(
+      long,
+      env = "ARGUS_MIRROR_METRICS_ADDR",
+      default_value = "0.0.0.0:19191"
+    )]
+    metrics_listen: SocketAddr,
+  },
   /// Check meta.redb on a copy and record the result. The store must be stopped
   MetaCheck,
   /// Migrate a stopped store's meta.redb to the current metadata schema, keeping the old file
@@ -64,6 +77,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
   match cli.command {
     Command::Serve => argus_serve::run(
       &config.serve,
+      &config.opensearch,
       &config.data_dir,
       config.signal_socket.as_deref(),
       config.snapshot_retention_seconds,
@@ -85,6 +99,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         once || !matches!(recovery, Recovery::Normal),
       )?;
       argus_ingest::run(&config, recovery, once, None)?;
+    }
+    Command::Mirror {
+      backfill,
+      metrics_listen,
+    } => {
+      signals::install(Duration::from_secs(config.shutdown_seconds.get()), false)?;
+      argus_mirror::run(argus_mirror::Options {
+        snapshots: config.data_dir.join("snapshots"),
+        url: config.opensearch.url.clone(),
+        timeout: Duration::from_millis(config.opensearch.timeout_ms),
+        metrics_listen,
+        backfill,
+      })?;
     }
     Command::MetaCheck => {
       if argus_panoptes::check_stopped_store(&config.data_dir) != argus_panoptes::Verdict::Success {

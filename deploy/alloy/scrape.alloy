@@ -30,3 +30,13 @@ prometheus.scrape "argus_edge" {
   scrape_interval = "30s"
   forward_to      = [prometheus.remote_write.central.receiver]
 }
+
+// Only when `argus-mirror` runs (docs/runbook-opensearch.md). It listens on an internal network
+// only: relay it to host loopback as for serve (README.md), and set the same site label as above.
+prometheus.scrape "argus_mirror" {
+  job_name        = "argus-mirror"
+  targets         = [{ "__address__" = "127.0.0.1:19192" }]
+  scrape_interval = "30s"
+  scrape_timeout  = "5s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}

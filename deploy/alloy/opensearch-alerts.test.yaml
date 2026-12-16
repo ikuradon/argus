@@ -1,0 +1,100 @@
+rule_files:
+  - opensearch-alerts.yaml
+evaluation_interval: 1m
+tests:
+  # A healthy mirror raises nothing.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-mirror"}'
+        values: '1x20'
+      - series: 'argus_mirror_opensearch_up{job="argus-mirror"}'
+        values: '1x20'
+      - series: 'argus_mirror_lag_seconds{job="argus-mirror"}'
+        values: '3x20'
+      - series: 'argus_mirror_rejected_total{job="argus-mirror"}'
+        values: '0x20'
+      - series: 'argus_mirror_bulk_errors_total{job="argus-mirror"}'
+        values: '0x20'
+      - series: 'argus_serve_os_errors_total{job="argus-serve",kind="timeout"}'
+        values: '0x20'
+      - series: 'argus_serve_mirror_behind{job="argus-serve"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgusOpenSearchDown
+      - eval_time: 15m
+        alertname: ArgusMirrorDown
+      - eval_time: 15m
+        alertname: ArgusMirrorLag
+      - eval_time: 15m
+        alertname: ArgusMirrorRejected
+      - eval_time: 15m
+        alertname: ArgusMirrorBulkErrors
+      - eval_time: 15m
+        alertname: ArgusSearchBackendErrors
+      - eval_time: 15m
+        alertname: ArgusSearchIndexBehind
+  # OpenSearch goes away: the mirror stays up and falls behind, serve answers errors.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-mirror"}'
+        values: '1x20'
+      - series: 'argus_mirror_opensearch_up{job="argus-mirror"}'
+        values: '0x20'
+      - series: 'argus_mirror_lag_seconds{job="argus-mirror"}'
+        values: '0+60x20'
+      - series: 'argus_mirror_rejected_total{job="argus-mirror"}'
+        values: '0x5 3x15'
+      - series: 'argus_mirror_bulk_errors_total{job="argus-mirror"}'
+        values: '0+1x20'
+      - series: 'argus_serve_os_errors_total{job="argus-serve",kind="timeout"}'
+        values: '0+3x20'
+      - series: 'argus_serve_mirror_behind{job="argus-serve"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgusOpenSearchDown
+        exp_alerts:
+          - exp_labels: { job: argus-mirror }
+            exp_annotations:
+              summary: The mirror cannot reach OpenSearch; check the container and its memory limit
+      - eval_time: 15m
+        alertname: ArgusMirrorLag
+        exp_alerts:
+          - exp_labels: { job: argus-mirror }
+            exp_annotations:
+              summary: The OpenSearch mirror is more than 60 seconds behind publication
+      - eval_time: 15m
+        alertname: ArgusMirrorRejected
+        exp_alerts:
+          - exp_labels: { job: argus-mirror }
+            exp_annotations:
+              summary: OpenSearch refused events that are now missing from search; see the mirror log
+      - eval_time: 15m
+        alertname: ArgusMirrorBulkErrors
+        exp_alerts:
+          - exp_labels: { job: argus-mirror }
+            exp_annotations:
+              summary: Bulk writes to OpenSearch have been failing for ten minutes
+      - eval_time: 15m
+        alertname: ArgusSearchBackendErrors
+        exp_alerts:
+          - exp_labels: {}
+            exp_annotations:
+              summary: serve is getting OpenSearch errors; searches answer 503
+      - eval_time: 15m
+        alertname: ArgusSearchIndexBehind
+        exp_alerts:
+          - exp_labels: { job: argus-serve }
+            exp_annotations:
+              summary: serve sees the OpenSearch index behind its snapshot
+  # A mirror that is not scraped at all.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArgusMirrorDown
+        exp_alerts:
+          - exp_labels: { job: argus-mirror }
+            exp_annotations:
+              summary: The OpenSearch mirror is not being scraped, so search results may be going stale

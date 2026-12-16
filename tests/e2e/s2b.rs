@@ -5,6 +5,8 @@ mod bootstrap_throughput;
 mod durability;
 mod fixture;
 mod invalid;
+mod large_deletion;
+mod large_event;
 mod malformed;
 mod persist;
 mod proxy;

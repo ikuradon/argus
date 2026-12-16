@@ -62,6 +62,15 @@ pub fn recv(socket: &mut Socket) -> Value {
   }
 }
 
+/// strfry's event, tag-count and WebSocket message limits. The default config of the image has
+/// smaller ones.
+#[derive(Clone, Copy)]
+pub struct RelaySizes {
+  pub max_event_bytes: usize,
+  pub max_tags: usize,
+  pub max_payload_bytes: usize,
+}
+
 pub struct Relay {
   name: String,
   pub probe: PathBuf,
@@ -101,7 +110,17 @@ impl Relay {
     count_limit: usize,
     neg_limit: usize,
     req_limit: usize,
+    sizes: Option<RelaySizes>,
   ) -> Self {
+    let (event_size, payload_size) = sizes.map_or_else(Default::default, |sizes| {
+      (
+        format!(
+          "maxEventSize = {}\n    maxNumTags = {}",
+          sizes.max_event_bytes, sizes.max_tags
+        ),
+        format!("maxWebsocketPayloadSize = {}", sizes.max_payload_bytes),
+      )
+    });
     let name = format!(
       "argus-e2e-{}-{slot}",
       root.file_name().unwrap().to_string_lossy()
@@ -116,11 +135,13 @@ dbParams {{
 }}
 events {{
     rejectEventsNewerThanSeconds = 86400
+    {event_size}
 }}
 relay {{
     bind = "0.0.0.0"
     nofiles = 4096
     autoPingSeconds = 0
+    {payload_size}
     auth {{
         enabled = false
     }}
@@ -299,6 +320,18 @@ relay {{
   }
 
   pub fn import(&self, events: &[Event], verify: bool) {
+    let lines = events
+      .iter()
+      .map(|event| serde_json::to_string(event).unwrap());
+    self.import_lines(lines, verify);
+  }
+
+  /// Import one event as written, so a test can store one that does not decode as an `Event`.
+  pub fn import_raw(&self, event: &Value, verify: bool) {
+    self.import_lines([event.to_string()], verify);
+  }
+
+  fn import_lines(&self, lines: impl IntoIterator<Item = String>, verify: bool) {
     let mut cmd = docker();
     cmd.args(["exec", "-i", &self.name, "/app/strfry", "import"]);
     if !verify {
@@ -312,8 +345,8 @@ relay {{
       .unwrap();
     let write = (|| {
       let mut input = cmd.stdin.take().unwrap();
-      for event in events {
-        serde_json::to_writer(&mut input, event)?;
+      for line in lines {
+        input.write_all(line.as_bytes())?;
         input.write_all(b"\n")?;
       }
       Ok::<_, anyhow::Error>(())

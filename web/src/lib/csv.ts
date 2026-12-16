@@ -57,7 +57,7 @@ export function toCsv(hits: Hit[], bom: boolean): { text: string; included: numb
       isoJst(e.created_at),
       e.created_at,
       e.kind,
-      h.score,
+      h.score ?? '',
       e.tags
         .filter((t) => t[0] === 't')
         .map((t) => t[1] ?? '')

@@ -62,6 +62,11 @@ check-maintenance:
   bash tests/maintenance-units.sh
   bash tests/r2-meta-export.sh
 
+# deploy/serve-firewall.sh applied twice and removed twice on iptables-nft 1.8.7 (Ubuntu 22.04),
+# in a throwaway container. Needs Docker; builds a small image once.
+check-firewall:
+  bash tests/serve-firewall.sh
+
 # deploy/measure/night.sh stops ingest gracefully and before the cutoff (stub docker, fake clock).
 check-night:
   bash tests/night-stop.sh

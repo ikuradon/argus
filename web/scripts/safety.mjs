@@ -8,6 +8,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Hosts that may appear in a URL literal: the page itself and the SVG namespace. */
 export const ALLOWED_HOSTS = new Set(['localhost', '127.0.0.1', 'www.w3.org']);
+/**
+ * Link targets the page navigates to but never fetches (CSP connect-src / img-src keep them out
+ * of every request), allowed only in the JS literals of the one file that builds such links.
+ */
+export const LINK_ONLY = { file: 'src/lib/content.ts', hosts: new Set(['njump.me']) };
 
 const REGEX_PRECEDERS = new Set([
   '(',
@@ -152,14 +157,14 @@ export function stringLiterals(src) {
 const URL_RE = /\b(?:https?|wss?):\/\/([^\s/?#'"`<>)\]}\\,;]*)/gi;
 
 /** URL hosts found in a piece of text that are not allowed. */
-export function externalHosts(text) {
+export function externalHosts(text, also = new Set()) {
   const bad = [];
   for (const m of text.matchAll(URL_RE)) {
     const host = (m[1] ?? '')
       .replace(/:\d+$/, '')
       .replace(/^\[|\]$/g, '')
       .toLowerCase();
-    if (!ALLOWED_HOSTS.has(host)) bad.push(`${m[0]}`);
+    if (!ALLOWED_HOSTS.has(host) && !also.has(host)) bad.push(`${m[0]}`);
   }
   return bad;
 }
@@ -261,8 +266,9 @@ export function scanSource(rel, text) {
   } else {
     literals = stringLiterals(text);
   }
+  const also = rel === LINK_ONLY.file ? LINK_ONLY.hosts : undefined;
   for (const literal of literals) {
-    for (const url of externalHosts(literal)) problems.push(`${rel}: external origin literal ${url}`);
+    for (const url of externalHosts(literal, also)) problems.push(`${rel}: external origin literal ${url}`);
   }
   return problems;
 }

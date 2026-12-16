@@ -1,5 +1,12 @@
 name: argus
 
+# The internal network of OpenSearch: any private range that overlaps nothing on the host. To move
+# it, set all three in .env.
+x-search-subnet: &search-subnet ${ARGUS_SEARCH_SUBNET:-10.88.2.0/24}
+# Dynamic addresses (serve, argus-mirror) come from here; OpenSearch's is fixed outside it.
+x-search-ip-range: &search-ip-range ${ARGUS_SEARCH_IP_RANGE:-10.88.2.128/25}
+x-opensearch-ip: &opensearch-ip ${ARGUS_OPENSEARCH_IP:-10.88.2.2}
+
 x-argus: &argus
   image: '${ARGUS_IMAGE:?Set ARGUS_IMAGE to the approved Argus image}'
   read_only: true
@@ -79,6 +86,15 @@ services:
     <<: *argus
     command: [serve]
     user: '23102:23102'
+    # Search on OpenSearch is opt-in: `tantivy` (the default) never contacts it. Flip the backend in
+    # .env and recreate serve (docs/runbook-opensearch.md).
+    environment:
+      ARGUS_CONFIG: /etc/argus.toml
+      ARGUS_SEARCH_BACKEND: ${ARGUS_SEARCH_BACKEND:-tantivy}
+      ARGUS_OPENSEARCH_URL: &opensearch-url ${ARGUS_OPENSEARCH_URL:-http://opensearch:9200}
+    # serve's resolv.conf points at the managed resolver, not at Docker's, so the name is in /etc/hosts.
+    extra_hosts:
+      opensearch: *opensearch-ip
     # Longer than the bounded serve shutdown (serve.shutdown_seconds, 20 s) so a stop is never a kill.
     stop_grace_period: 30s
     cpus: 4
@@ -104,6 +120,7 @@ services:
       edge:
         ipv4_address: ${ARGUS_SERVE_EDGE_IP:-10.88.1.3}
         gw_priority: 1
+      search: {}
     volumes:
       - *config
       - type: bind
@@ -130,6 +147,98 @@ services:
       retries: 3
       start_period: 30s
 
+  # Started only with `--profile search` (docs/runbook-opensearch.md).
+  opensearch:
+    profiles: [search]
+    build: ./opensearch
+    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.5.0-sudachi}
+    pull_policy: never
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ipc: private
+    init: true
+    stop_grace_period: 60s
+    environment:
+      # The heap. Keep mem_limit at heap + 1.5 GiB (off-heap and the page cache of the index).
+      OPENSEARCH_JAVA_OPTS: >-
+        -Xms${ARGUS_OPENSEARCH_HEAP:-1g}
+        -Xmx${ARGUS_OPENSEARCH_HEAP:-1g}
+        -XX:-HeapDumpOnOutOfMemoryError
+    cpus: ${ARGUS_OPENSEARCH_CPUS:-4}
+    mem_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-2560m}
+    memswap_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-2560m}
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    restart: 'on-failure:5'
+    networks:
+      search:
+        ipv4_address: *opensearch-ip
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS --max-time 5 http://127.0.0.1:9200/_cluster/health
+          | grep -Eq '"status":"(green|yellow)"'
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 3m
+    labels:
+      traefik.enable: 'false'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+  # Copies published generations into OpenSearch. Reads the snapshots; ingest does not know it.
+  argus-mirror:
+    <<: *argus
+    profiles: [search]
+    command: [mirror]
+    user: '23103:23103'
+    environment:
+      ARGUS_CONFIG: /etc/argus.toml
+      ARGUS_OPENSEARCH_URL: *opensearch-url
+      ARGUS_MIRROR_METRICS_ADDR: 0.0.0.0:19191
+      # Write load of a backfill, a rebuild or a repair; set in .env, empty means the default
+      # (docs/runbook-opensearch.md §4).
+      ARGUS_MIRROR_BULK_CONCURRENCY: ${ARGUS_MIRROR_BULK_CONCURRENCY:-} # default 8 requests
+      ARGUS_MIRROR_BUILDERS: ${ARGUS_MIRROR_BUILDERS:-} # default 4 threads
+      ARGUS_MIRROR_BULK_BYTES: ${ARGUS_MIRROR_BULK_BYTES:-} # default 6291456
+      ARGUS_MIRROR_MAX_DOCS_PER_SEC: ${ARGUS_MIRROR_MAX_DOCS_PER_SEC:-} # default 0 = unlimited
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    restart: 'on-failure:5'
+    tmpfs:
+      - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23103,gid=23103
+    networks: [search]
+    depends_on:
+      opensearch: { condition: service_healthy }
+    volumes:
+      - *config
+      - type: bind
+        source: ./state/snapshots
+        target: /var/lib/argus/snapshots
+        read_only: true
+        bind: { create_host_path: false }
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/19191;
+          printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3;
+          grep -qx 'argus_mirror_opensearch_up 1' <&3
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
   backfill:
     <<: *argus
     profiles: [night]
@@ -149,7 +258,6 @@ services:
         target: /var/lib/argus/spool
         bind: { create_host_path: false }
 
-# The relay and edge network names are examples; set the names of the site networks.
 networks:
   relay:
     external: true
@@ -160,3 +268,16 @@ networks:
   backend:
     external: true
     name: ${ARGUS_BACKEND_NETWORK:?Set ARGUS_BACKEND_NETWORK to the site internal backend bridge}
+  # Serve and the mirror to OpenSearch, nothing else. `isolated` leaves no host address on the
+  # bridge, so serve gets no new way out (deploy/serve-firewall.sh does not cover this network).
+  search:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: *search-subnet
+          ip_range: *search-ip-range
+
+volumes:
+  opensearch-data:

@@ -1,0 +1,45 @@
+{"all": [{"w": "argus"}], "id": "rare_argus"}
+{"all": [{"w": "nostr"}], "id": "nostr"}
+{"all": [{"w": "です"}], "id": "desu"}
+{"all": [{"w": "の"}], "id": "no"}
+{"all": [{"w": "です"}, {"w": "nostr"}], "id": "and"}
+{"any": [{"w": "です"}, {"w": "nostr"}], "id": "or"}
+{"all": [{"w": "です"}], "not": [{"w": "nostr"}], "id": "not"}
+{"all": [{"w": "です"}], "kind": 1, "id": "kind1"}
+{"all": [{"p": "ずんだもん"}], "id": "p_zunda"}
+{"all": [{"p": "おはようございます"}], "id": "p_ohayo"}
+{"all": [{"p": "good morning"}], "id": "p_goodmorning"}
+{"all": [{"p": "yabu.me"}], "id": "p_yabume"}
+{"id": "q01", "all": [{"w": "草"}]}
+{"id": "q02", "all": [{"w": "ぬるぽ"}]}
+{"id": "q03", "all": [{"w": "おはのす"}]}
+{"id": "q04", "all": [{"w": "ノス廃"}]}
+{"id": "q05", "all": [{"w": "つらみ"}]}
+{"id": "q06", "all": [{"w": "それな"}]}
+{"id": "q07", "all": [{"w": "ぽわ"}]}
+{"id": "q08", "all": [{"w": "ざぶとん"}]}
+{"id": "q09", "all": [{"w": "リレー"}]}
+{"id": "q10", "all": [{"w": "ウォレット"}]}
+{"id": "q11", "all": [{"w": "ｻｰﾊﾞｰ"}]}
+{"id": "q12", "all": [{"w": "コーヒー"}]}
+{"id": "q13", "all": [{"w": "ラーメン"}]}
+{"id": "q14", "all": [{"w": "アップデート"}]}
+{"id": "q15", "all": [{"w": "やぶみ"}]}
+{"id": "q16", "all": [{"w": "nostter"}]}
+{"id": "q17", "all": [{"w": "Amethyst"}]}
+{"id": "q18", "all": [{"w": "東京"}]}
+{"id": "q19", "all": [{"w": "ビットコイン"}]}
+{"id": "q20", "all": [{"w": "zap"}]}
+{"id": "q21", "all": [{"w": "(´・ω・`)"}]}
+{"id": "q22", "all": [{"w": "⚡"}]}
+{"id": "q23", "all": [{"w": "🍣"}]}
+{"id": "q24", "all": [{"w": "NIP-50"}]}
+{"id": "q25", "all": [{"w": "Rust"}, {"w": "勉強"}]}
+{"id": "q26", "all": [{"w": "iPhone"}, {"w": "機種変"}]}
+{"id": "q27", "all": [{"w": "GitHub"}]}
+{"id": "q28", "all": [{"p": "おはようございます"}]}
+{"id": "q29", "all": [{"p": "お疲れさまでした"}]}
+{"id": "q30", "all": [{"p": "寝ます"}]}
+{"id": "q31", "all": [{"p": "雪が降"}]}
+{"id": "author", "author": "<most frequent author in the generation>", "all": []}
+{"id": "author_desu", "author": "<most frequent author in the generation>", "all": [{"w": "です"}]}

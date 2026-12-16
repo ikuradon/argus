@@ -1,0 +1,1192 @@
+//! A thin async OpenSearch client over hyper (HTTP/1.1, keep-alive pool).
+//!
+//! Only `http://` URLs are accepted now. TLS and basic auth hook in at [`Client::new`]: swap the
+//! `HttpConnector` for a rustls connector and add an `authorization` header in `Client::send`
+//! (one place, every request goes through it). Not implemented: OpenSearch runs on an internal
+//! network with the security plugin disabled (plan §2.5).
+
+use std::time::Duration;
+
+use argus_nostr::EventId;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, body::Bytes, header};
+use hyper_util::{
+  client::legacy::{Client as HttpClient, connect::HttpConnector},
+  rt::TokioExecutor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+  document::nfkc,
+  mapping::{
+    EVENTS_ALIAS, GRAM_QUERY_ANALYZER, LIVE_INDEX, SENTINEL, STATE_DOC, STATE_INDEX,
+    SYMBOL_ANALYZER, UNI_ANALYZER, events_index_body, live_index_body, state_index_body,
+  },
+  translate::{LeafId, Sort, SortKey, TextLeaf, leaf_query},
+};
+
+/// Client settings.
+#[derive(Clone, Debug)]
+pub struct Config {
+  /// Base URL, e.g. `http://opensearch:9200`. `https` is rejected (see the module docs).
+  pub url: String,
+  /// Whole-request timeout (connect, send, read the body).
+  pub timeout: Duration,
+  /// TCP connect timeout.
+  pub connect_timeout: Duration,
+}
+
+impl Default for Config {
+  fn default() -> Self {
+    Self {
+      url: "http://127.0.0.1:9200".into(),
+      timeout: Duration::from_secs(2),
+      connect_timeout: Duration::from_millis(500),
+    }
+  }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+  /// The configured URL is not an `http://` base URL.
+  #[error("invalid OpenSearch URL")]
+  Url,
+  /// Connect or I/O failure.
+  #[error("OpenSearch unreachable")]
+  Unreachable,
+  /// The request did not finish within the timeout.
+  #[error("OpenSearch timed out")]
+  Timeout,
+  /// A non-success status. `kind` is the first `error.root_cause[].type`, else `error.type`.
+  #[error("OpenSearch status {status}")]
+  Status {
+    status: u16,
+    kind: Option<String>,
+    reason: Option<String>,
+  },
+  /// A response that does not have the expected shape.
+  #[error("invalid OpenSearch response")]
+  Decode,
+  /// A search that timed out or lost shards (`allow_partial_search_results=false` should make
+  /// OpenSearch fail instead, this catches the rest).
+  #[error("incomplete OpenSearch result")]
+  Incomplete,
+  /// A percolate response without the sentinel: the stored leaves are gone.
+  #[error("percolator sentinel missing")]
+  SentinelMissing,
+}
+
+impl Error {
+  /// Worth retrying with backoff: unreachable, timeout, 429 and 5xx.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Unreachable | Self::Timeout | Self::Incomplete => true,
+      Self::Status { status, .. } => *status == 429 || *status >= 500,
+      Self::Url | Self::Decode | Self::SentinelMissing => false,
+    }
+  }
+
+  /// The percolator index is gone, replaced or not ours: our sentinel is missing, the index does
+  /// not exist, or it has no percolator `query` field. Re-create it and register the leaves again.
+  pub fn is_live_index_lost(&self) -> bool {
+    match self {
+      Self::SentinelMissing => true,
+      Self::Status {
+        kind: Some(kind),
+        reason,
+        ..
+      } => {
+        kind == "index_not_found_exception"
+          || (kind == "query_shard_exception"
+            && reason
+              .as_deref()
+              .is_some_and(|reason| reason.contains("field [query]")))
+      }
+      _ => false,
+    }
+  }
+
+  /// OpenSearch could not build the percolate query from the request's documents: a 400 that a
+  /// document causes (e.g. its analysis produced backwards offsets), not the index.
+  pub fn is_document_rejected(&self) -> bool {
+    !self.is_live_index_lost()
+      && matches!(self, Self::Status { status: 400, reason: Some(reason), .. }
+        if reason.starts_with("failed to create query"))
+  }
+
+  /// The PIT of a relevance cursor expired or was closed (map to 409 `cursor_expired`).
+  pub fn is_pit_missing(&self) -> bool {
+    matches!(self, Self::Status { kind: Some(kind), .. } if kind == "search_context_missing_exception")
+  }
+}
+
+/// One bulk action on the event index. `_id` is the hex event id.
+#[derive(Clone, Debug)]
+pub enum BulkOp {
+  /// Index `document` with external version `version` (the doc's `seq`). An existing equal or
+  /// newer version answers 409, reported as [`BulkOutcome::VersionConflict`].
+  Index {
+    id: EventId,
+    version: u64,
+    document: Value,
+  },
+  /// Delete with `version_type=external_gte` at `version`: removes a doc whose version is at most
+  /// `version`, so a pure-deletion generation (same `max_seq`) still deletes.
+  Delete { id: EventId, version: u64 },
+}
+
+/// The per-item result of a bulk request, in request order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BulkItem {
+  /// `_id` of the item.
+  pub id: String,
+  pub status: u16,
+  pub outcome: BulkOutcome,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BulkOutcome {
+  /// 200/201.
+  Done,
+  /// 409: an equal or newer version is already there (success for the mirror).
+  VersionConflict,
+  /// 404 on delete: already gone (success for the mirror).
+  NotFound,
+  /// 429/5xx: retry with backoff.
+  Retry,
+  /// Other 4xx: permanent; count and skip. Carries `error.type: error.reason`.
+  Rejected(String),
+}
+
+/// The percolator index after a reset: its uuid and the id of its sentinel, unique per reset, so
+/// a reset by anyone else is seen as a missing sentinel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveIndex {
+  pub uuid: String,
+  pub sentinel: String,
+}
+
+/// A sentinel id no other reset produces: `sentinel-` and 24 hex digits of a hash of the time,
+/// the process id and a per-process random key.
+fn new_sentinel() -> String {
+  use std::hash::{BuildHasher, Hasher};
+
+  use sha2::Digest;
+
+  let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+  random.write_u32(std::process::id());
+  let nanos = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_nanos();
+  let mut hash = sha2::Sha256::new();
+  hash.update(nanos.to_le_bytes());
+  hash.update(random.finish().to_le_bytes());
+  hash.update(std::process::id().to_le_bytes());
+  format!("{SENTINEL}-{}", hex::encode(&hash.finalize()[..12]))
+}
+
+/// A point in time for relevance paging.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Pit {
+  pub id: String,
+  pub keep_alive: Duration,
+}
+
+/// One hit: the event id and its sort key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+  pub id: EventId,
+  pub key: SortKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResponse {
+  pub hits: Vec<SearchHit>,
+  /// The PIT id to use for the next page (OpenSearch may renew it).
+  pub pit_id: Option<String>,
+  pub took_ms: u64,
+}
+
+/// The percolate result: for each matching leaf, the slots (indexes into the sent documents) it
+/// matches. The sentinel is checked and removed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Percolation {
+  pub matches: std::collections::BTreeMap<LeafId, Vec<usize>>,
+}
+
+/// The mirror state document (`argus-mirror-state/_doc/state`), written by the mirror only after
+/// a bulk succeeded and `_refresh` returned.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MirrorState {
+  /// The Argus store identity (`CommitPayload::store_id`) the mirror read from.
+  pub store_id: String,
+  /// The uuid of the concrete event index the alias pointed at.
+  pub index_uuid: String,
+  /// The last fully mirrored generation.
+  pub generation: u64,
+  /// Its `max_seq`. Serve bounds initial searches with `origin_seq <= min(this, own max_seq)`.
+  pub max_seq: u64,
+  /// When the mirror wrote this state (Unix seconds), on every write. 0 when absent (a state
+  /// written before the field existed), which serve treats as behind.
+  #[serde(default)]
+  pub updated_at: u64,
+}
+
+/// The client. Cheap to clone; clones share the connection pool.
+#[derive(Clone)]
+pub struct Client {
+  http: HttpClient<HttpConnector, Full<Bytes>>,
+  /// The base URL without a trailing slash.
+  base: String,
+  timeout: Duration,
+}
+
+impl std::fmt::Debug for Client {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Client")
+  }
+}
+
+impl Client {
+  pub fn new(config: Config) -> Result<Self, Error> {
+    let url = url::Url::parse(&config.url).map_err(|_| Error::Url)?;
+    if url.scheme() != "http"
+      || url.host_str().is_none()
+      || !url.username().is_empty()
+      || url.password().is_some()
+      || url.query().is_some()
+      || url.fragment().is_some()
+    {
+      return Err(Error::Url);
+    }
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(config.connect_timeout));
+    connector.set_nodelay(true);
+    let http = HttpClient::builder(TokioExecutor::new())
+      .pool_idle_timeout(Duration::from_secs(30))
+      .build(connector);
+    Ok(Self {
+      http,
+      base: url.as_str().trim_end_matches('/').to_owned(),
+      timeout: config.timeout,
+    })
+  }
+
+  /// Create `name` with [`crate::mapping::events_index_body`] unless it exists. Returns its uuid.
+  pub async fn ensure_events_index(&self, name: &str) -> Result<String, Error> {
+    self.create_index(name, events_index_body()).await?;
+    self.index_uuid(name).await?.ok_or(Error::Decode)
+  }
+
+  /// Create [`STATE_INDEX`] unless it exists (production runs with `auto_create_index=false`),
+  /// and add any field it lacks (the mapping is strict and only ever gains fields).
+  pub async fn ensure_state_index(&self) -> Result<(), Error> {
+    let body = state_index_body();
+    self.create_index(STATE_INDEX, body.clone()).await?;
+    self
+      .send(
+        Method::PUT,
+        &format!("/{STATE_INDEX}/_mapping"),
+        Some(Body::Json(body["mappings"].clone())),
+      )
+      .await
+      .map(drop)
+  }
+
+  /// `PUT /{name}` with `body`; an existing index is success (its settings are not compared).
+  async fn create_index(&self, name: &str, body: Value) -> Result<(), Error> {
+    match self
+      .send(Method::PUT, &format!("/{name}"), Some(Body::Json(body)))
+      .await
+    {
+      Err(Error::Status {
+        status: 400,
+        kind: Some(kind),
+        ..
+      }) if kind == "resource_already_exists_exception" => Ok(()),
+      other => other.map(drop),
+    }
+  }
+
+  /// The concrete index [`crate::mapping::EVENTS_ALIAS`] points at, if any.
+  pub async fn alias_target(&self) -> Result<Option<String>, Error> {
+    let response = match self
+      .send(Method::GET, &format!("/_alias/{EVENTS_ALIAS}"), None)
+      .await
+    {
+      Err(Error::Status { status: 404, .. }) => return Ok(None),
+      other => other?,
+    };
+    let indexes = response.as_object().ok_or(Error::Decode)?;
+    match indexes.len() {
+      0 => Ok(None),
+      1 => Ok(indexes.keys().next().cloned()),
+      _ => Err(Error::Decode),
+    }
+  }
+
+  /// Point the alias at `index` atomically (removing it from every other index).
+  pub async fn swap_alias(&self, index: &str) -> Result<(), Error> {
+    let mut actions = Vec::new();
+    if let Some(current) = self.alias_target().await? {
+      actions.push(json!({"remove": {"index": current, "alias": EVENTS_ALIAS}}));
+    }
+    actions.push(json!({"add": {"index": index, "alias": EVENTS_ALIAS}}));
+    self
+      .send(
+        Method::POST,
+        "/_aliases",
+        Some(Body::Json(json!({ "actions": actions }))),
+      )
+      .await
+      .map(drop)
+  }
+
+  /// The uuid of an index or alias target; None if it does not exist.
+  pub async fn index_uuid(&self, index: &str) -> Result<Option<String>, Error> {
+    let response = match self
+      .send(Method::GET, &format!("/{index}/_settings/index.uuid"), None)
+      .await
+    {
+      Err(Error::Status { status: 404, .. }) => return Ok(None),
+      other => other?,
+    };
+    let indexes = response.as_object().ok_or(Error::Decode)?;
+    if indexes.len() != 1 {
+      return Err(Error::Decode);
+    }
+    indexes
+      .values()
+      .next()
+      .and_then(|settings| settings.pointer("/settings/index/uuid"))
+      .and_then(Value::as_str)
+      .map(|uuid| Some(uuid.to_owned()))
+      .ok_or(Error::Decode)
+  }
+
+  /// The [`crate::mapping::MAPPING_VERSION`] an event index (or the one index behind an alias)
+  /// was created with; None for an index without it (made before versioning, or not an event
+  /// index). A missing index is an error (`index_not_found_exception`).
+  pub async fn mapping_version(&self, index: &str) -> Result<Option<u32>, Error> {
+    let response = self
+      .send(Method::GET, &format!("/{index}/_mapping"), None)
+      .await?;
+    let indexes = response.as_object().ok_or(Error::Decode)?;
+    let [mapping] = indexes.values().collect::<Vec<_>>()[..] else {
+      return Err(Error::Decode);
+    };
+    match mapping.pointer(&format!(
+      "/mappings/_meta/{}",
+      crate::mapping::MAPPING_VERSION_KEY
+    )) {
+      None => Ok(None),
+      Some(version) => version
+        .as_u64()
+        .and_then(|version| u32::try_from(version).ok())
+        .map(Some)
+        .ok_or(Error::Decode),
+    }
+  }
+
+  /// Delete an index; absent is success.
+  pub async fn delete_index(&self, index: &str) -> Result<(), Error> {
+    match self.send(Method::DELETE, &format!("/{index}"), None).await {
+      Err(Error::Status { status: 404, .. }) => Ok(()),
+      other => other.map(drop),
+    }
+  }
+
+  /// Set `index.refresh_interval` of `index` (`"-1"` turns refresh off, e.g. during a backfill;
+  /// `"1s"` is the event index default).
+  pub async fn set_refresh_interval(&self, index: &str, interval: &str) -> Result<(), Error> {
+    self
+      .send(
+        Method::PUT,
+        &format!("/{index}/_settings"),
+        Some(Body::Json(json!({"index": {"refresh_interval": interval}}))),
+      )
+      .await
+      .map(drop)
+  }
+
+  /// `POST /{index}/_refresh`.
+  pub async fn refresh(&self, index: &str) -> Result<(), Error> {
+    self
+      .send(Method::POST, &format!("/{index}/_refresh"), None)
+      .await
+      .map(drop)
+  }
+
+  /// One `_bulk` request on `index` (the alias for the mirror). Per-item results in order;
+  /// `Err` only when the request as a whole failed.
+  pub async fn bulk(&self, index: &str, ops: &[BulkOp]) -> Result<Vec<BulkItem>, Error> {
+    if ops.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut body = Vec::new();
+    for op in ops {
+      let (action, document) = match op {
+        BulkOp::Index {
+          id,
+          version,
+          document,
+        } => (
+          serde_json::json!({"index": {
+            "_id": id.to_hex(), "version": version, "version_type": "external"
+          }}),
+          Some(document),
+        ),
+        BulkOp::Delete { id, version } => (
+          serde_json::json!({"delete": {
+            "_id": id.to_hex(), "version": version, "version_type": "external_gte"
+          }}),
+          None,
+        ),
+      };
+      serde_json::to_writer(&mut body, &action).map_err(|_| Error::Decode)?;
+      body.push(b'\n');
+      if let Some(document) = document {
+        serde_json::to_writer(&mut body, document).map_err(|_| Error::Decode)?;
+        body.push(b'\n');
+      }
+    }
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_bulk"),
+        Some(Body::NdJson(body)),
+      )
+      .await?;
+    let items = response
+      .get("items")
+      .and_then(Value::as_array)
+      .ok_or(Error::Decode)?;
+    if items.len() != ops.len() {
+      return Err(Error::Decode);
+    }
+    items.iter().map(bulk_item).collect()
+  }
+
+  /// `_search` with `allow_partial_search_results=false`. `index` is None for a PIT body.
+  /// `timed_out` or failed shards are [`Error::Incomplete`].
+  pub async fn search(&self, index: Option<&str>, body: &Value) -> Result<SearchResponse, Error> {
+    let path = match index {
+      Some(index) => format!("/{index}/_search?allow_partial_search_results=false"),
+      None => "/_search?allow_partial_search_results=false".to_owned(),
+    };
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body.clone())))
+      .await?;
+    complete(&response)?;
+    let hits = hits(&response)?
+      .iter()
+      .map(|hit| {
+        let id = hit
+          .get("_id")
+          .and_then(Value::as_str)
+          .and_then(|id| id.parse().ok())
+          .ok_or(Error::Decode)?;
+        let sort = hit
+          .get("sort")
+          .and_then(Value::as_array)
+          .ok_or(Error::Decode)?;
+        let mode = if sort.len() == 3 {
+          Sort::Relevance
+        } else {
+          Sort::Newest
+        };
+        let key = SortKey::from_sort_values(mode, sort).ok_or(Error::Decode)?;
+        Ok(SearchHit { id, key })
+      })
+      .collect::<Result<_, Error>>()?;
+    Ok(SearchResponse {
+      hits,
+      pit_id: response
+        .get("pit_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned),
+      took_ms: response.get("took").and_then(Value::as_u64).unwrap_or(0),
+    })
+  }
+
+  /// Up to `size` ids of `index` in ascending id order after `after` (the mirror's id
+  /// reconcile scan). Pass the last id of a page to get the next; an empty page is the end.
+  pub async fn scan_ids(
+    &self,
+    index: &str,
+    after: Option<&EventId>,
+    size: usize,
+  ) -> Result<Vec<EventId>, Error> {
+    let mut body = json!({
+      "query": {"match_all": {}},
+      "size": size,
+      "sort": [{"id": {"order": "asc"}}],
+      "track_total_hits": false,
+      "_source": false,
+      // The id comes from the sort value: loading no stored fields is ~10x faster per page.
+      "stored_fields": "_none_",
+    });
+    if let Some(after) = after {
+      body["search_after"] = json!([after.to_hex()]);
+    }
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_search?allow_partial_search_results=false"),
+        Some(Body::Json(body)),
+      )
+      .await?;
+    complete(&response)?;
+    hits(&response)?
+      .iter()
+      .map(|hit| {
+        hit
+          .pointer("/sort/0")
+          .and_then(Value::as_str)
+          .and_then(|id| id.parse().ok())
+          .ok_or(Error::Decode)
+      })
+      .collect()
+  }
+
+  /// Open a PIT on `index`.
+  pub async fn open_pit(&self, index: &str, keep_alive: Duration) -> Result<Pit, Error> {
+    let response = self
+      .send(
+        Method::POST,
+        &format!(
+          "/{index}/_search/point_in_time?keep_alive={}s",
+          keep_alive.as_secs().max(1)
+        ),
+        None,
+      )
+      .await?;
+    Ok(Pit {
+      id: response
+        .get("pit_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::Decode)?
+        .to_owned(),
+      keep_alive,
+    })
+  }
+
+  /// Close a PIT; an unknown PIT is success.
+  pub async fn close_pit(&self, pit: &Pit) -> Result<(), Error> {
+    match self
+      .send(
+        Method::DELETE,
+        "/_search/point_in_time",
+        Some(Body::Json(json!({"pit_id": [pit.id]}))),
+      )
+      .await
+    {
+      Err(Error::Status { status: 404, .. }) => Ok(()),
+      other => other.map(drop),
+    }
+  }
+
+  /// `_analyze` `text` with `analyzer` of `index`; the token strings.
+  pub async fn analyze(
+    &self,
+    index: &str,
+    analyzer: &str,
+    text: &str,
+  ) -> Result<Vec<String>, Error> {
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_analyze"),
+        Some(Body::Json(
+          serde_json::json!({"analyzer": analyzer, "text": text}),
+        )),
+      )
+      .await?;
+    response
+      .get("tokens")
+      .and_then(Value::as_array)
+      .ok_or(Error::Decode)?
+      .iter()
+      .map(|token| {
+        token
+          .get("token")
+          .and_then(Value::as_str)
+          .map(str::to_owned)
+          .ok_or(Error::Decode)
+      })
+      .collect()
+  }
+
+  /// The first leaf with no tokens under `gram`, `sym` and `uni` (the empty-word error), if any,
+  /// analysed by the event index behind the alias.
+  pub async fn find_empty_leaf<'a>(
+    &self,
+    leaves: &'a [TextLeaf],
+  ) -> Result<Option<&'a TextLeaf>, Error> {
+    self.find_empty_leaf_in(EVENTS_ALIAS, leaves).await
+  }
+
+  /// [`Self::find_empty_leaf`] with the analyzers of `index`.
+  pub async fn find_empty_leaf_in<'a>(
+    &self,
+    index: &str,
+    leaves: &'a [TextLeaf],
+  ) -> Result<Option<&'a TextLeaf>, Error> {
+    for leaf in leaves {
+      let mut empty = true;
+      for analyzer in [GRAM_QUERY_ANALYZER, SYMBOL_ANALYZER, UNI_ANALYZER] {
+        if !self
+          .analyze(index, analyzer, &nfkc(&leaf.text))
+          .await?
+          .is_empty()
+        {
+          empty = false;
+          break;
+        }
+      }
+      if empty {
+        return Ok(Some(leaf));
+      }
+    }
+    Ok(None)
+  }
+
+  /// Delete and recreate [`crate::mapping::LIVE_INDEX`] with a new sentinel registered (serve
+  /// start, or after the index was lost). Pass the returned sentinel to [`Self::percolate`].
+  pub async fn reset_live(&self) -> Result<LiveIndex, Error> {
+    self.delete_index(LIVE_INDEX).await?;
+    self.create_index(LIVE_INDEX, live_index_body()).await?;
+    let sentinel = new_sentinel();
+    // `leaf` is the paging sort key; the sentinel's own id keeps it unique.
+    self
+      .send(
+        Method::PUT,
+        &format!("/{LIVE_INDEX}/_doc/{sentinel}?refresh=true"),
+        Some(Body::Json(
+          json!({"leaf": sentinel, "query": {"match_all": {}}}),
+        )),
+      )
+      .await?;
+    Ok(LiveIndex {
+      uuid: self.index_uuid(LIVE_INDEX).await?.ok_or(Error::Decode)?,
+      sentinel,
+    })
+  }
+
+  /// Register leaves (id, text) with `refresh=true`: visible to the next percolate on return.
+  pub async fn put_leaves(&self, leaves: &[(LeafId, String)]) -> Result<(), Error> {
+    let mut body = Vec::new();
+    for (id, text) in leaves {
+      ndjson(&mut body, &json!({"index": {"_id": id.as_str()}}))?;
+      ndjson(
+        &mut body,
+        &json!({"leaf": id.as_str(), "query": leaf_query(text, false)}),
+      )?;
+    }
+    self.live_bulk(body, leaves.len()).await
+  }
+
+  /// Remove leaves (`refresh=true`). Absent ids are success.
+  pub async fn delete_leaves(&self, ids: &[LeafId]) -> Result<(), Error> {
+    let mut body = Vec::new();
+    for id in ids {
+      ndjson(&mut body, &json!({"delete": {"_id": id.as_str()}}))?;
+    }
+    self.live_bulk(body, ids.len()).await
+  }
+
+  /// A `refresh=true` bulk on [`LIVE_INDEX`]; any failed item fails the call.
+  async fn live_bulk(&self, body: Vec<u8>, count: usize) -> Result<(), Error> {
+    if count == 0 {
+      return Ok(());
+    }
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{LIVE_INDEX}/_bulk?refresh=true"),
+        Some(Body::NdJson(body)),
+      )
+      .await?;
+    let items = response
+      .get("items")
+      .and_then(Value::as_array)
+      .ok_or(Error::Decode)?;
+    if items.len() != count {
+      return Err(Error::Decode);
+    }
+    for item in items {
+      let item = bulk_item(item)?;
+      match item.outcome {
+        BulkOutcome::Done | BulkOutcome::NotFound => (),
+        outcome => {
+          // `Rejected` carries "type: reason"; keep the type as the kind (a lost index is
+          // `index_not_found_exception`).
+          let (kind, reason) = match outcome {
+            BulkOutcome::Rejected(text) => match text.split_once(": ") {
+              Some((kind, reason)) => (Some(kind.to_owned()), Some(reason.to_owned())),
+              None => (None, Some(text)),
+            },
+            _ => (None, None),
+          };
+          return Err(Error::Status {
+            status: item.status,
+            kind,
+            reason,
+          });
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Percolate `documents` (from [`crate::document`]) against the stored leaves. `registered` is
+  /// the number of leaves stored; the request asks for `registered + 1` hits (one hit per matching
+  /// query, slots in `_percolator_document_slot`), paging above 10,000. No hit of `sentinel` (the
+  /// id [`Self::reset_live`] returned) is [`Error::SentinelMissing`]; other sentinels are skipped.
+  pub async fn percolate(
+    &self,
+    documents: &[Value],
+    registered: usize,
+    sentinel: &str,
+  ) -> Result<Percolation, Error> {
+    let mut result = Percolation::default();
+    if documents.is_empty() {
+      return Ok(result);
+    }
+    let total = registered + 1;
+    let mut after: Option<String> = None;
+    let mut seen = 0;
+    let mut found = false;
+    loop {
+      let size = total.saturating_sub(seen).clamp(1, PERCOLATE_PAGE);
+      let mut body = json!({
+        "query": {"percolate": {"field": "query", "documents": documents}},
+        "size": size,
+        "sort": [{"leaf": {"order": "asc"}}],
+        "track_total_hits": false,
+        "_source": false,
+      });
+      if let Some(after) = &after {
+        body["search_after"] = json!([after]);
+      }
+      let response = self
+        .send_as(
+          Method::POST,
+          &format!("/{LIVE_INDEX}/_search?allow_partial_search_results=false"),
+          Some(Body::Json(body)),
+          Some(PERCOLATE_OPAQUE_ID),
+        )
+        .await?;
+      complete(&response)?;
+      let hits = hits(&response)?;
+      for hit in hits {
+        let id = hit
+          .get("_id")
+          .and_then(Value::as_str)
+          .ok_or(Error::Decode)?;
+        let slots = match hit.pointer("/fields/_percolator_document_slot") {
+          Some(Value::Array(slots)) => slots
+            .iter()
+            .map(|slot| {
+              slot
+                .as_u64()
+                .and_then(|slot| usize::try_from(slot).ok())
+                .filter(|&slot| slot < documents.len())
+                .ok_or(Error::Decode)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+          _ => return Err(Error::Decode),
+        };
+        if id == sentinel {
+          found = true;
+          if slots.len() != documents.len() {
+            return Err(Error::SentinelMissing);
+          }
+        } else if id.starts_with(SENTINEL) {
+          // Another reset's sentinel (the index is shared; not ours to count).
+        } else {
+          result.matches.insert(LeafId(id.to_owned()), slots);
+        }
+      }
+      seen += hits.len();
+      if hits.len() < size {
+        break;
+      }
+      after = Some(
+        hits
+          .last()
+          .and_then(|hit| hit.pointer("/sort/0"))
+          .and_then(Value::as_str)
+          .ok_or(Error::Decode)?
+          .to_owned(),
+      );
+    }
+    if !found {
+      return Err(Error::SentinelMissing);
+    }
+    Ok(result)
+  }
+
+  /// Percolate requests ([`Self::percolate`], from any client) still running in the cluster,
+  /// abandoned ones included: OpenSearch cancels a search whose connection closed, but a cancelled
+  /// percolate still analyzes its documents to the end (`cancel_after_time_interval` marks it the
+  /// same way), so requests a client gave up on keep the search pool busy until they finish.
+  pub async fn percolates_running(&self) -> Result<usize, Error> {
+    let response = self
+      .send(
+        Method::GET,
+        "/_tasks?actions=indices:data/read/search&group_by=none",
+        None,
+      )
+      .await?;
+    let tasks = response
+      .get("tasks")
+      .and_then(Value::as_array)
+      .ok_or(Error::Decode)?;
+    Ok(
+      tasks
+        .iter()
+        .filter(|task| {
+          task.pointer("/headers/X-Opaque-Id").and_then(Value::as_str) == Some(PERCOLATE_OPAQUE_ID)
+        })
+        .count(),
+    )
+  }
+
+  /// Read the mirror state; None before the first write.
+  pub async fn get_state(&self) -> Result<Option<MirrorState>, Error> {
+    let path = format!("/{STATE_INDEX}/_doc/{STATE_DOC}");
+    let response = match self.send(Method::GET, &path, None).await {
+      Err(Error::Status { status: 404, .. }) => return Ok(None),
+      other => other?,
+    };
+    if response.get("found").and_then(Value::as_bool) != Some(true) {
+      return Ok(None);
+    }
+    serde_json::from_value(response.get("_source").cloned().ok_or(Error::Decode)?)
+      .map(Some)
+      .map_err(|_| Error::Decode)
+  }
+
+  /// Write the mirror state (creates the state index on first use).
+  pub async fn put_state(&self, state: &MirrorState) -> Result<(), Error> {
+    let value = serde_json::to_value(state).map_err(|_| Error::Decode)?;
+    let path = format!("/{STATE_INDEX}/_doc/{STATE_DOC}");
+    match self
+      .send(Method::PUT, &path, Some(Body::Json(value.clone())))
+      .await
+    {
+      Err(Error::Status { status: 404, .. }) => {
+        self.ensure_state_index().await?;
+        self
+          .send(Method::PUT, &path, Some(Body::Json(value)))
+          .await
+          .map(drop)
+      }
+      other => other.map(drop),
+    }
+  }
+
+  /// Every request goes through here (the TLS/basic-auth hook point). Returns the parsed JSON
+  /// body of a 2xx response; other statuses become [`Error::Status`].
+  pub(crate) async fn send(
+    &self,
+    method: Method,
+    path: &str,
+    body: Option<Body>,
+  ) -> Result<Value, Error> {
+    self.send_as(method, path, body, None).await
+  }
+
+  /// [`Self::send`] with an `X-Opaque-Id`, which OpenSearch shows on the request's tasks.
+  async fn send_as(
+    &self,
+    method: Method,
+    path: &str,
+    body: Option<Body>,
+    opaque_id: Option<&str>,
+  ) -> Result<Value, Error> {
+    let (content_type, bytes) = match body {
+      Some(Body::Json(value)) => (
+        "application/json",
+        serde_json::to_vec(&value).map_err(|_| Error::Decode)?,
+      ),
+      Some(Body::NdJson(bytes)) => ("application/x-ndjson", bytes),
+      None => ("application/json", Vec::new()),
+    };
+    let mut request = Request::builder()
+      .method(method)
+      .uri(format!("{}{path}", self.base))
+      .header(header::CONTENT_TYPE, content_type);
+    if let Some(opaque_id) = opaque_id {
+      request = request.header("x-opaque-id", opaque_id);
+    }
+    let request = request
+      .body(Full::new(Bytes::from(bytes)))
+      .map_err(|_| Error::Url)?;
+    let exchange = async {
+      let response = self
+        .http
+        .request(request)
+        .await
+        .map_err(|_| Error::Unreachable)?;
+      let status = response.status();
+      let body = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map_err(|_| Error::Unreachable)?
+        .to_bytes();
+      Ok::<_, Error>((status, body))
+    };
+    let (status, body) = tokio::time::timeout(self.timeout, exchange)
+      .await
+      .map_err(|_| Error::Timeout)??;
+    let value: Value = if body.is_empty() {
+      Value::Null
+    } else {
+      serde_json::from_slice(&body).map_err(|_| Error::Decode)?
+    };
+    if !status.is_success() {
+      let error = value.get("error");
+      let text = |key| {
+        error
+          .and_then(|e| e.get(key))
+          .and_then(Value::as_str)
+          .map(str::to_owned)
+      };
+      // A search phase failure wraps the cause (e.g. `search_context_missing_exception` for an
+      // expired PIT); report the root cause's type.
+      let root = error
+        .and_then(|e| e.pointer("/root_cause/0/type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+      let root_reason = error
+        .and_then(|e| e.pointer("/root_cause/0/reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+      return Err(Error::Status {
+        status: status.as_u16(),
+        kind: root.or_else(|| text("type")),
+        reason: root_reason.or_else(|| text("reason")),
+      });
+    }
+    Ok(value)
+  }
+}
+
+fn bulk_item(item: &Value) -> Result<BulkItem, Error> {
+  let (action, result) = item
+    .as_object()
+    .and_then(|object| object.iter().next())
+    .ok_or(Error::Decode)?;
+  let id = result
+    .get("_id")
+    .and_then(Value::as_str)
+    .ok_or(Error::Decode)?
+    .to_owned();
+  let status = result
+    .get("status")
+    .and_then(Value::as_u64)
+    .and_then(|status| u16::try_from(status).ok())
+    .ok_or(Error::Decode)?;
+  let outcome = match status {
+    200..=299 => BulkOutcome::Done,
+    409 => BulkOutcome::VersionConflict,
+    404 if action == "delete" => BulkOutcome::NotFound,
+    429 | 500.. => BulkOutcome::Retry,
+    _ => {
+      let error = result.get("error");
+      let text = |key| {
+        error
+          .and_then(|e| e.get(key))
+          .and_then(Value::as_str)
+          .unwrap_or_default()
+      };
+      BulkOutcome::Rejected(format!("{}: {}", text("type"), text("reason")))
+    }
+  };
+  Ok(BulkItem {
+    id,
+    status,
+    outcome,
+  })
+}
+
+/// `timed_out` or failed shards.
+pub(crate) fn complete(response: &Value) -> Result<(), Error> {
+  let failed = response
+    .pointer("/_shards/failed")
+    .and_then(Value::as_u64)
+    .unwrap_or(0);
+  if response.get("timed_out").and_then(Value::as_bool) != Some(false) || failed > 0 {
+    return Err(Error::Incomplete);
+  }
+  Ok(())
+}
+
+pub(crate) fn hits(response: &Value) -> Result<&Vec<Value>, Error> {
+  response
+    .pointer("/hits/hits")
+    .and_then(Value::as_array)
+    .ok_or(Error::Decode)
+}
+
+fn ndjson(body: &mut Vec<u8>, value: &Value) -> Result<(), Error> {
+  serde_json::to_writer(&mut *body, value).map_err(|_| Error::Decode)?;
+  body.push(b'\n');
+  Ok(())
+}
+
+/// The `X-Opaque-Id` of percolate requests ([`Client::percolates_running`] counts them).
+const PERCOLATE_OPAQUE_ID: &str = "argus-live-percolate";
+
+/// The largest percolate page (OpenSearch's default `max_result_window`).
+const PERCOLATE_PAGE: usize = 10_000;
+
+/// A request body.
+pub(crate) enum Body {
+  Json(Value),
+  NdJson(Vec<u8>),
+}
+
+/// Largest response read (a percolate or search page of ids stays far below).
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_a_query_built_from_the_documents_is_a_document_rejection() {
+    let status = |status, kind: &str, reason: &str| Error::Status {
+      status,
+      kind: Some(kind.into()),
+      reason: Some(reason.into()),
+    };
+    let offsets = "failed to create query: startOffset must be non-negative, and endOffset must \
+                   be >= startOffset, and offsets must not go backwards startOffset=1,endOffset=3";
+    assert!(status(400, "query_shard_exception", offsets).is_document_rejected());
+    // The index lost its percolator field: re-create it, do not skip documents.
+    let lost = status(
+      400,
+      "query_shard_exception",
+      "failed to create query: field [query] does not exist",
+    );
+    assert!(lost.is_live_index_lost() && !lost.is_document_rejected());
+    for other in [
+      status(500, "query_shard_exception", offsets),
+      status(400, "parsing_exception", "unknown query [percolat]"),
+      status(
+        400,
+        "mapper_parsing_exception",
+        "failed to parse field [content]",
+      ),
+      Error::Timeout,
+    ] {
+      assert!(!other.is_document_rejected(), "{other:?}");
+    }
+  }
+
+  #[test]
+  fn accepts_only_plain_http_base_urls() {
+    for url in [
+      "http://opensearch:9200",
+      "http://127.0.0.1:9200/",
+      "http://example.org",
+    ] {
+      assert!(
+        Client::new(Config {
+          url: url.into(),
+          ..Config::default()
+        })
+        .is_ok(),
+        "{url}"
+      );
+    }
+    for url in [
+      "https://opensearch:9200",
+      "http://user:pass@opensearch:9200",
+      "http://opensearch:9200/?x=1",
+      "opensearch:9200",
+      "",
+    ] {
+      assert!(
+        matches!(
+          Client::new(Config {
+            url: url.into(),
+            ..Config::default()
+          }),
+          Err(Error::Url)
+        ),
+        "{url}"
+      );
+    }
+  }
+
+  #[test]
+  fn a_state_without_updated_at_reads_as_zero() {
+    let state: MirrorState = serde_json::from_value(json!({
+      "store_id": "s", "index_uuid": "u", "generation": 2, "max_seq": 9
+    }))
+    .unwrap();
+    assert_eq!(state.updated_at, 0);
+    assert_eq!(
+      serde_json::to_value(MirrorState {
+        updated_at: 1_768_446_000,
+        ..state
+      })
+      .unwrap()["updated_at"],
+      1_768_446_000
+    );
+  }
+
+  #[test]
+  fn bulk_items_map_statuses_to_outcomes() {
+    let item = |action: &str, status: u64| {
+      bulk_item(&json!({action: {
+        "_id": "x", "status": status,
+        "error": {"type": "mapper_parsing_exception", "reason": "bad"}
+      }}))
+      .unwrap()
+      .outcome
+    };
+    assert_eq!(item("index", 201), BulkOutcome::Done);
+    assert_eq!(item("delete", 200), BulkOutcome::Done);
+    assert_eq!(item("index", 409), BulkOutcome::VersionConflict);
+    assert_eq!(item("delete", 409), BulkOutcome::VersionConflict);
+    assert_eq!(item("delete", 404), BulkOutcome::NotFound);
+    assert_eq!(item("index", 429), BulkOutcome::Retry);
+    assert_eq!(item("index", 503), BulkOutcome::Retry);
+    assert_eq!(
+      item("index", 400),
+      BulkOutcome::Rejected("mapper_parsing_exception: bad".into())
+    );
+    assert_eq!(
+      item("index", 404),
+      BulkOutcome::Rejected("mapper_parsing_exception: bad".into())
+    );
+    assert!(bulk_item(&json!({})).is_err());
+  }
+
+  #[test]
+  fn incomplete_results_and_retryable_errors() {
+    assert!(complete(&json!({"timed_out": false, "_shards": {"failed": 0}})).is_ok());
+    assert!(complete(&json!({"timed_out": true, "_shards": {"failed": 0}})).is_err());
+    assert!(complete(&json!({"timed_out": false, "_shards": {"failed": 1}})).is_err());
+    assert!(complete(&json!({})).is_err());
+    let status = |status, kind: &str| Error::Status {
+      status,
+      kind: Some(kind.into()),
+      reason: None,
+    };
+    assert!(status(429, "x").is_retryable());
+    assert!(status(503, "x").is_retryable());
+    assert!(!status(400, "x").is_retryable());
+    assert!(Error::Timeout.is_retryable());
+    assert!(!Error::SentinelMissing.is_retryable());
+    assert!(status(404, "search_context_missing_exception").is_pit_missing());
+    assert!(!status(404, "index_not_found_exception").is_pit_missing());
+  }
+}

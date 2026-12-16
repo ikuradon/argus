@@ -311,6 +311,44 @@ relay の進捗率は kind の完了を基にするため、件数比率では�
 `monthly_night_utc = [17, 20]` は翌日 02:00–05:00 JST に当たる。
 配備する release と実効設定で窓終端の打ち切りと残りの窓の翌夜への持ち越しを確認する。
 
+### The receive limit and the relay's event size
+
+`absolute_input_bytes` (default 512 KiB) must be at least the source relay's
+`maxWebsocketPayloadSize` (or its `maxEventSize` plus the frame overhead). Otherwise one large
+event blocks every window that holds it: backfill fails with
+`relay control message reached its byte limit`, reconcile stays incomplete (`ids_limit`) and
+the live connection drops when such an event arrives. Set it to at least the relay's
+`maxWebsocketPayloadSize`. The shipped configs use `absolute_input_bytes = 1310720`, an example for
+a relay with `maxEventSize = 1024000` and `maxWebsocketPayloadSize = 1310720`. Raising it does not widen what is indexed: `[size_limits]`
+still rejects the event (`rejected_size`). Check it again whenever the relay's limits change.
+Ingest and backfill read the setting at start.
+
+Deletion requests (kind 5) are the exception: `[size_limits]` does not apply to them, so
+`absolute_input_bytes` is their only size limit and every deletion that can be read is applied.
+(The backfill spool counts its record around the event too, a few hundred bytes.)
+
+#### Deletion requests an earlier release rejected for their size
+
+A release whose size policy covered kind 5 recorded such a request as `rejected_size` and did
+not apply it. After the upgrade the record no longer holds, and the request is fetched and
+applied by the next reconciliation that covers its `created_at`:
+
+- the last 30 days (`window_seconds`): by the reconciliation of the first start;
+- older ones: by the monthly whole-history reconciliation;
+- a source whose kind 5 history walk is not finished yet: by the walk.
+
+There is no date by which this is sure to have happened. The monthly pass becomes due every 30
+days, but it runs only inside `monthly_night_utc`, it may take several nights, and a night on
+which the relay cannot be reached adds to that. A request is applied when a pass gets to its
+`created_at` and the relay still holds it.
+
+To make the monthly pass due earlier, create the file `reconcile-schedule-reset` in the data
+directory while ingest is stopped (`touch state/reconcile-schedule-reset`). The next start
+makes the monthly pass of every source due at once, so it can begin in the next
+`monthly_night_utc` window. It starts from the beginning: progress of a monthly pass that was
+under way is dropped. It also drops the monthly re-check windows waiting for removal approval; the
+new pass defers them again. Do not reset while an approval under `state/reconcile-approvals/` is outstanding.
+
 ### Stopping, upgrading and starting ingest
 
 Stop ingest with a grace period, never with a kill. `deploy/compose.yaml` and
@@ -1045,6 +1083,11 @@ fi
   当時の版 には旧系列の redb または export の墓標を空の新系列へ移植する入口がない。
   上流に残っていない削除記録がある場合は、保持した墓標の引き継ぎ方法を確定するまで
   公開を止める。実測の再構築時間と復旧した世代、除外の対照を記録する。
+- **Unicode 表の更新**。`unicode-normalization`・`unicode-segmentation`・`unicode-script` の固定版と
+  `rust-toolchain.toml` の Rust（`char::to_lowercase`）が正規化・分割・引用の畳み込みを決める。
+  どれかを上げて `argus-text` の `unicode_tables_are_pinned` が落ちたら、`argus_index::SCHEMA_VERSION`
+  を上げて索引を作り直す（上の「索引の喪失」の全件 backfill）。古い世代のままだと、表が変わった字を含む
+  引用と語が既存の文書を取りこぼす。
 - **serve のみ喪失**。read-only の snapshots を整合したディレクトリ単位で別環境へ写し、
   同じ retention と配備設定で起動する。ネットワーク上には索引や redb を公開しない。
 - **バックアップ**。`ARGUS_BACKUP_DIR` には圧縮した日次の書き出しと manifest が残る

@@ -31,9 +31,16 @@ describe('display safety (T25, T47)', () => {
   });
   it('profile text only takes bounded strings', () => {
     expect(profileText('not json')).toEqual({});
-    expect(profileText(JSON.stringify({ name: 'n', about: `a${RLO}`, picture: 'http://x' }))).toEqual({
+    // pictures are upgraded to https; other schemes are dropped
+    expect(profileText(JSON.stringify({ name: 'n', about: `a${RLO}`, picture: 'http://x.example' }))).toEqual({
       name: 'n',
-      about: 'a⟨U+202E⟩'
+      about: 'a⟨U+202E⟩',
+      picture: 'https://x.example/'
+    });
+    expect(
+      profileText(JSON.stringify({ name: 'n', picture: 'javascript:alert(1)', banner: 'data:image/png;base64,AA' }))
+    ).toEqual({
+      name: 'n'
     });
     expect(profileText('[1]')).toEqual({});
   });
@@ -87,5 +94,22 @@ describe('CSV injection (T13)', () => {
     );
     expect(r.truncated).toBe(true);
     expect(r.included).toBeLessThan(20);
+  });
+  it('writes an empty score cell for a hit without a score', () => {
+    const hit = {
+      score: null,
+      event: {
+        id: 'a'.repeat(64),
+        pubkey: 'b'.repeat(64),
+        created_at: 1700000000,
+        kind: 1,
+        tags: [],
+        content: 'x',
+        sig: 'c'.repeat(128)
+      }
+    };
+    const row = toCsv([hit], false).text.split('\r\n')[1] ?? '';
+    expect(row.split(',')[6]).toBe('""');
+    expect(row).not.toContain('null');
   });
 });

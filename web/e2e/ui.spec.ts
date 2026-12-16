@@ -36,6 +36,32 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
     }
   });
 
+  test('every inline logo paints its tile with a gradient that exists in the page', async ({ page, app }) => {
+    await app.goto(page);
+    const logos = page.locator('svg.logo');
+    await expect(logos).toHaveCount(2); // header and intro
+    const fills = await logos.evaluateAll((svgs) =>
+      svgs.map((svg) => {
+        const fill = svg.querySelector('rect')?.getAttribute('fill') ?? '';
+        const id = /^url\(#([^)]+)\)$/.exec(fill)?.[1];
+        return { fill, found: id ? document.getElementById(id) instanceof SVGLinearGradientElement : false };
+      })
+    );
+    for (const f of fills) expect(f.found, f.fill).toBe(true);
+    // mark B everywhere: a central eye ringed by six (8 circles: six eyes, the ring, the pupil; the
+    // 16 px favicon merges ring and pupil into one circle)
+    const shapes = (svg: string) => ({
+      circles: svg.match(/<circle/g)?.length ?? 0,
+      paths: svg.match(/<path/g)?.length ?? 0
+    });
+    for (const svg of await logos.evaluateAll((all) => all.map((s) => s.outerHTML)))
+      expect(shapes(svg)).toEqual({ circles: 8, paths: 0 });
+    expect(shapes(await (await page.request.get(`${app.origin}/favicon.svg`)).text())).toEqual({
+      circles: 7,
+      paths: 0
+    });
+  });
+
   test('keyboard only: search, move through results, open and close the detail with focus restored', async ({
     page,
     app
@@ -125,7 +151,8 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
           .map((e) => e.getAttribute('data-testid') ?? e.textContent)
       );
       expect(small.filter((s) => s !== '×')).toEqual([]);
-      await page.getByTestId('result-item').first().click();
+      // a card's text can hold links (they open the link): use the card's own button
+      await page.getByTestId('result-item').first().getByRole('button', { name: '詳細' }).click();
       const box = await page.getByTestId('detail').boundingBox();
       expect((box?.width ?? 0) <= w).toBe(true);
       await page.getByRole('button', { name: '閉じる' }).click();
@@ -141,7 +168,8 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
     await run(page, 'bidi');
     const body = page.getByTestId('result-item').first();
     await expect(body).toContainText('⟨U+202E⟩');
-    await expect(body).toContainText('JST');
+    // relative time on the card, the absolute JST time in its title
+    await expect(body.locator('time')).toHaveAttribute('title', /JST$/);
     await run(page, 'xss猫');
     await page.getByTestId('result-item').first().click();
     const links = await page
@@ -173,7 +201,7 @@ test.describe('shared rate budget (T39)', () => {
 
 test.describe('saved searches, export, hash (T12 T13)', () => {
   test('save, reuse, rename, delete; only the saved data is stored locally', async ({ page, app }) => {
-    await app.goto(page);
+    await app.goto(page, '', { names: true, images: true }); // no preference seeded by the fixture
     await run(page, '猫 OR 犬');
     await page.getByTestId('saved-button').click();
     await page.getByLabel('保存する名前').fill('動物');

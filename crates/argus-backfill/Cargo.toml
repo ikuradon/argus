@@ -18,3 +18,7 @@ tracing.workspace = true
 rayon.workspace = true
 argus-obs.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+negentropy.workspace = true
+tungstenite.workspace = true

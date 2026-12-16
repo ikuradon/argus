@@ -1,0 +1,188 @@
+{
+ "settings": {
+  "number_of_shards": 1,
+  "number_of_replicas": 0,
+  "refresh_interval": "-1",
+  "index.codec": "best_compression",
+  "index.sort.field": "created_at",
+  "index.sort.order": "desc",
+  "analysis": {
+   "char_filter": {
+    "nfkc": {
+     "type": "icu_normalizer",
+     "name": "nfkc_cf"
+    },
+    "kana": {
+     "type": "mapping",
+     "mappings": [
+      "ァ=>ぁ",
+      "ア=>あ",
+      "ィ=>ぃ",
+      "イ=>い",
+      "ゥ=>ぅ",
+      "ウ=>う",
+      "ェ=>ぇ",
+      "エ=>え",
+      "ォ=>ぉ",
+      "オ=>お",
+      "カ=>か",
+      "ガ=>が",
+      "キ=>き",
+      "ギ=>ぎ",
+      "ク=>く",
+      "グ=>ぐ",
+      "ケ=>け",
+      "ゲ=>げ",
+      "コ=>こ",
+      "ゴ=>ご",
+      "サ=>さ",
+      "ザ=>ざ",
+      "シ=>し",
+      "ジ=>じ",
+      "ス=>す",
+      "ズ=>ず",
+      "セ=>せ",
+      "ゼ=>ぜ",
+      "ソ=>そ",
+      "ゾ=>ぞ",
+      "タ=>た",
+      "ダ=>だ",
+      "チ=>ち",
+      "ヂ=>ぢ",
+      "ッ=>っ",
+      "ツ=>つ",
+      "ヅ=>づ",
+      "テ=>て",
+      "デ=>で",
+      "ト=>と",
+      "ド=>ど",
+      "ナ=>な",
+      "ニ=>に",
+      "ヌ=>ぬ",
+      "ネ=>ね",
+      "ノ=>の",
+      "ハ=>は",
+      "バ=>ば",
+      "パ=>ぱ",
+      "ヒ=>ひ",
+      "ビ=>び",
+      "ピ=>ぴ",
+      "フ=>ふ",
+      "ブ=>ぶ",
+      "プ=>ぷ",
+      "ヘ=>へ",
+      "ベ=>べ",
+      "ペ=>ぺ",
+      "ホ=>ほ",
+      "ボ=>ぼ",
+      "ポ=>ぽ",
+      "マ=>ま",
+      "ミ=>み",
+      "ム=>む",
+      "メ=>め",
+      "モ=>も",
+      "ャ=>ゃ",
+      "ヤ=>や",
+      "ュ=>ゅ",
+      "ユ=>ゆ",
+      "ョ=>ょ",
+      "ヨ=>よ",
+      "ラ=>ら",
+      "リ=>り",
+      "ル=>る",
+      "レ=>れ",
+      "ロ=>ろ",
+      "ヮ=>ゎ",
+      "ワ=>わ",
+      "ヰ=>ゐ",
+      "ヱ=>ゑ",
+      "ヲ=>を",
+      "ン=>ん",
+      "ヴ=>ゔ",
+      "ヵ=>ゕ",
+      "ヶ=>ゖ",
+      "ヽ=>ゝ",
+      "ヾ=>ゞ",
+      "ヷ=>わ゙",
+      "ヸ=>ゐ゙",
+      "ヹ=>ゑ゙",
+      "ヺ=>を゙"
+     ]
+    }
+   },
+   "filter": {
+    "bi": {
+     "type": "cjk_bigram",
+     "output_unigrams": true
+    },
+    "bi_q": {
+     "type": "cjk_bigram",
+     "output_unigrams": false
+    }
+   },
+   "analyzer": {
+    "ja": {
+     "type": "custom",
+     "char_filter": [
+      "nfkc"
+     ],
+     "tokenizer": "kuromoji_tokenizer",
+     "filter": []
+    },
+    "bigram": {
+     "type": "custom",
+     "char_filter": [
+      "nfkc",
+      "kana"
+     ],
+     "tokenizer": "standard",
+     "filter": [
+      "bi"
+     ]
+    },
+    "bigram_q": {
+     "type": "custom",
+     "char_filter": [
+      "nfkc",
+      "kana"
+     ],
+     "tokenizer": "standard",
+     "filter": [
+      "bi_q"
+     ]
+    }
+   }
+  }
+ },
+ "mappings": {
+  "dynamic": "strict",
+  "properties": {
+   "pubkey": {
+    "type": "keyword"
+   },
+   "kind": {
+    "type": "integer"
+   },
+   "created_at": {
+    "type": "long"
+   },
+   "expiration": {
+    "type": "long"
+   },
+   "t": {
+    "type": "keyword"
+   },
+   "content": {
+    "type": "text",
+    "analyzer": "ja",
+    "fields": {
+     "bigram": {
+      "type": "text",
+      "analyzer": "bigram",
+      "search_analyzer": "bigram_q"
+     }
+    }
+   }
+  }
+ }
+}

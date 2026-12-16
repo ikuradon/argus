@@ -25,6 +25,12 @@ describe('safety scan finds URL literals where the old regexes missed them (6)',
     expect(scan('const re = /https?:\\/\\/[^\\s]+/g;')).toEqual([]);
     expect(scan("const a = 'http://localhost:8080/'; const b = 'http://127.0.0.1/';")).toEqual([]);
   });
+  it('allows the link-only client host in its one file, and nowhere else', () => {
+    expect(scan("export const C = 'https://njump.me/';", 'src/lib/content.ts')).toEqual([]);
+    expect(scan("export const C = 'https://njump.me/';")).toHaveLength(1);
+    expect(scan("export const C = 'https://evil.example/';", 'src/lib/content.ts')).toHaveLength(1);
+    expect(scan('<a href="https://njump.me/x">x</a>', 'src/a.svelte')).toHaveLength(1);
+  });
   it('reads the script and the markup of a .svelte file, and ignores HTML comments', () => {
     expect(scan('<a href="https://example.test/">x</a>', 'src/a.svelte')).toHaveLength(1);
     expect(scan('<script>const u = "https://example.test";</script>', 'src/a.svelte')).toHaveLength(1);

@@ -1,6 +1,7 @@
 // Search controller: one "search version" binds search, paging, retries, export and live frames
 // (docs/s5-design.md §10.2, §10.3). Every await re-checks the version before touching state.
 
+import { showable } from './kinds';
 import { ApiError, loadLimitation, parseQuery, search } from './api';
 import { applyForm, toForm, type FormModel } from './form';
 import { LiveClient, type SocketFactory, type State, type StopReason } from './relay';
@@ -342,7 +343,7 @@ export class Controller {
   private applyPage(page: SearchPage, first: boolean): void {
     // an id is owned by exactly one list inside a search version: HTTP pages skip ids the live
     // list already holds, and the live list skips ids HTTP already shows
-    const add = page.hits.filter((h) => first || !this.known(h.event.id));
+    const add = page.hits.filter((h) => showable(h.event.kind) && (first || !this.known(h.event.id)));
     this.hits = (first ? add : [...this.hits, ...add]).slice(0, MAX_HITS);
     this.nextCursor = page.next_cursor;
     if (first) this.cursorAt = Date.now(); // the 120 s clock starts at the first page and is never extended
@@ -519,7 +520,7 @@ export class Controller {
 
   /** Adds a live post to the not-yet-shown list within a count and byte budget; drops are reported. */
   private addFresh(e: Nostr): void {
-    if (this.known(e.id)) return;
+    if (!showable(e.kind) || this.known(e.id)) return;
     const size = (x: Nostr): number => x.content.length * 3 + JSON.stringify(x.tags).length * 3 + 400;
     const next = [...this.fresh, e];
     let bytes = this.freshBytes + size(e);

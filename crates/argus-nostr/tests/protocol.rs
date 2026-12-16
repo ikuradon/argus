@@ -429,7 +429,9 @@ fn peek_event_frame_reads_only_the_subscription_and_a_valid_id() {
   for event in [
     json!({"content": null}),
     json!({"id": 7}),
-    json!({"id": "AB".repeat(32)}),
+    json!({"id": "GH".repeat(32)}),
+    json!({"id": "AB".repeat(31)}),
+    json!({"id": "AB".repeat(33)}),
     json!({"id": "ab"}),
     json!([1]),
     json!(null),
@@ -535,4 +537,83 @@ fn peek_event_frame_reads_a_valid_created_at() {
   assert_eq!(peek(frame(json!([1]))).unwrap().created_at, None);
   let extra = format!(r#"["EVENT","sub",{{"id":"{id}","created_at":1}},1]"#);
   assert_eq!(peek(extra).unwrap().created_at, None);
+}
+
+#[test]
+// A relay can store an event whose `id` and `sig` are uppercase hex: its hash is right, so the
+// relay accepts it and lists the ID in NEG, but NIP-01 requires lowercase and the strict decoder
+// rejects the frame. The peek still has to name the event, so it can be isolated on its own.
+fn peek_event_frame_reads_an_id_in_any_hex_case_as_the_lowercase_id() {
+  use argus_nostr::{EventId, peek_event_frame};
+  let event = signed_event(42, IdForm::Tao);
+  let lower = event.id.to_hex();
+  let upper = lower.to_ascii_uppercase();
+  let mixed: String = lower
+    .chars()
+    .enumerate()
+    .map(|(i, c)| {
+      if i % 2 == 0 {
+        c.to_ascii_uppercase()
+      } else {
+        c
+      }
+    })
+    .collect();
+  let fixed = "aB".repeat(32);
+  for (id, expected) in [
+    (upper, event.id),
+    (mixed, event.id),
+    (fixed, EventId::from_bytes([0xab; 32])),
+  ] {
+    assert!(id != id.to_ascii_lowercase(), "no uppercase digit");
+    // The strict ID type and the strict decoder keep rejecting it.
+    assert!(id.parse::<EventId>().is_err());
+    // The signature in uppercase too, as the relay stored it, and in lowercase: the uppercase
+    // `id` alone is enough for the strict decoder to reject the event.
+    for sig in [event.sig.to_hex().to_ascii_uppercase(), event.sig.to_hex()] {
+      let mut raw = serde_json::to_value(&event).unwrap();
+      raw["id"] = json!(id);
+      raw["sig"] = json!(sig);
+      assert!(Event::from_json(raw.to_string().as_bytes(), 4096).is_err());
+      let frame = json!(["EVENT", "sub", raw]).to_string();
+      assert!(RelayMessage::from_wire(frame.as_bytes(), 4096).is_err());
+      let head = peek_event_frame(frame.as_bytes(), 4096).unwrap();
+      assert_eq!(head.subscription.expose(), "sub");
+      assert!(head.id == Some(expected), "peek did not read the id");
+      assert_eq!(head.created_at, Some(event.created_at));
+    }
+  }
+}
+
+#[test]
+// Two `id` keys are ambiguous whatever their case spelling, and an escaped digit is decoded before
+// the case is folded, as the strict parser would read it.
+fn peek_event_frame_keeps_its_rules_for_duplicate_and_escaped_ids() {
+  use argus_nostr::{EventId, peek_event_frame};
+  let lower = "ab".repeat(32);
+  let upper = lower.to_ascii_uppercase();
+  let mixed = "aB".repeat(32);
+  let peek = |text: String| peek_event_frame(text.as_bytes(), 4096);
+
+  for (first, second) in [
+    (&upper, &lower),
+    (&lower, &upper),
+    (&upper, &mixed),
+    (&mixed, &mixed),
+  ] {
+    let text = format!(r#"["EVENT","sub",{{"id":"{first}","id":"{second}"}}]"#);
+    assert!(RelayMessage::from_wire(text.as_bytes(), 4096).is_err());
+    assert!(peek(text).unwrap().id.is_none(), "duplicate id keys");
+  }
+
+  // `\u0041` is `A`: the digit is uppercase once decoded, so the strict decoder rejects it, and the
+  // peek reads the lowercase ID.
+  let escaped = format!(r#"{}{}"#, r"\u0041", &lower[1..]);
+  let text = format!(r#"["EVENT","sub",{{"id":"{escaped}","content":null}}]"#);
+  assert!(RelayMessage::from_wire(text.as_bytes(), 4096).is_err());
+  let id = format!("a{}", &lower[1..]).parse::<EventId>().unwrap();
+  assert!(peek(text).unwrap().id == Some(id), "escaped digit");
+  // An escape that does not decode to a hex digit is still no ID.
+  let text = format!(r#"["EVENT","sub",{{"id":"\u0047{}"}}]"#, &lower[1..]);
+  assert!(peek(text).unwrap().id.is_none());
 }

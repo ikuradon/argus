@@ -18,6 +18,30 @@ fn null_content(event: &Event) -> Value {
   raw
 }
 
+/// A valid event whose `id` and `sig` are written in uppercase hex, as a relay
+/// can hold. Its hash is right, so strfry accepts it and lists the binary ID in NEG, and
+/// it serves the text as stored. NIP-01 requires lowercase, so the strict decoder rejects it.
+fn uppercase_hex(event: &Event) -> Value {
+  let mut raw = serde_json::to_value(event).unwrap();
+  raw["id"] = json!(event.id.to_hex().to_ascii_uppercase());
+  raw["sig"] = json!(event.sig.to_hex().to_ascii_uppercase());
+  raw
+}
+
+/// Import `event` in uppercase hex, with strfry's verification, and check that the exact-ID
+/// request for its lowercase ID is answered with the uppercase text.
+fn import_uppercase_hex(env: &Fixture, event: &Event) {
+  let raw = uppercase_hex(event);
+  env.a.relay.import_raw(&raw, true);
+  let mut socket = env.a.relay.socket();
+  send(&mut socket, json!(["REQ", "stored", {"ids": [event.id]}]));
+  let reply = recv(&mut socket);
+  assert!(
+    reply[0] == "EVENT" && reply[2] == raw,
+    "strfry does not serve the event as stored"
+  );
+}
+
 fn sample(stage: &str) -> String {
   format!(r#"{MALFORMED}{{source="{A}",stage="{stage}"}}"#)
 }
@@ -490,4 +514,75 @@ fn startup_lane_decode_failure_does_not_skip_the_history_deletion() {
   );
   assert!(holds_kind5(&meta, A, &deletion));
   assert!(recorded(&env, deletion.id).is_none());
+}
+
+#[test]
+// One stored event with uppercase hex failed its whole backfill window with "relay
+// protocol error". Only that event is skipped: the backfill succeeds, and the reconcile of the
+// window completes and records it as Invalid. It is never indexed.
+fn a_window_with_an_uppercase_hex_event_backfills_and_records_it_invalid() {
+  let env = Fixture::new(1, 10_000, 10_000);
+  let mut ingest = env.relay_ingest();
+  ready(&mut ingest, A);
+  env.a.proxy.drop_live(true);
+  let signer = Signer::new(7);
+  // Older than the reconcile window of a start, so only the operations below acquire them.
+  let since = env.now - 45 * DAY;
+  let until = since + 1;
+  let first = signer.event(1, since, 0, vec![]);
+  let bad = Signer::new(8).event(0, since, 1, vec![]);
+  let last = signer.event(1, until, 2, vec![]);
+  env.a.relay.import(&[first.clone(), last.clone()], true);
+  import_uppercase_hex(&env, &bad);
+
+  let output = ingest.backfill(A, since, until);
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(output.status.success(), "{stdout}");
+  let published = stdout
+    .lines()
+    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    .find(|line| line["fields"]["message"] == "backfill spool published")
+    .unwrap_or_else(|| panic!("no backfill report in {stdout}"));
+  assert_eq!(published["fields"]["written"], 2);
+  assert_eq!(published["fields"]["malformed"], 1);
+  assert_eq!(published["fields"]["rejected"], 0);
+  for event in [&first, &last] {
+    env.has(event, A);
+  }
+  // The backfill only skips it; the exact-ID reply of a reconcile writes the record.
+  assert!(recorded(&env, bad.id).is_none());
+
+  let run = ingest.sync(A, since, until);
+  assert_complete(&mut ingest, &run);
+  assert_recorded(&env, bad.id, 0);
+  counted(&env, "reconcile", 1);
+  assert_eq!(env.snapshot().unwrap().ids(A), ids(&[first, last]));
+  assert!(env.snapshot().unwrap().document(bad.id).is_none());
+}
+
+#[test]
+// The same event in the kind 5 history of a start. The page names it, its exact-ID fetch
+// isolates it, and the startup fence opens without applying the deletion.
+fn startup_kind5_history_with_an_uppercase_hex_event_finishes() {
+  let env = Fixture::new(1, 10_000, 10_000);
+  let signer = Signer::new(7);
+  let time = env.now - 40 * DAY;
+  let kept = EventId::from_bytes([0; 32]);
+  let skipped = EventId::from_bytes([0x11; 32]);
+  let valid = signer.event(5, time, 1, vec![vec!["e".into(), kept.to_hex()]]);
+  let bad = signer.event(5, time, 2, vec![vec!["e".into(), skipped.to_hex()]]);
+  env.a.relay.import(std::slice::from_ref(&valid), true);
+  import_uppercase_hex(&env, &bad);
+
+  let mut ingest = env.relay_ingest();
+  ingest.logged(0, "kind5_bootstrap_finished", |f| f["source"] == A);
+  ready(&mut ingest, A);
+  assert_recorded(&env, bad.id, 0);
+  counted(&env, "reconcile", 1);
+  let db = env.meta_copy();
+  let meta = db.read().unwrap();
+  assert!(meta.id_tombstone(kept, valid.pubkey).unwrap().is_some());
+  assert!(meta.id_tombstone(skipped, bad.pubkey).unwrap().is_none());
+  assert!(kind5_sources(&meta, bad.id).is_empty());
+  assert!(holds_kind5(&meta, A, &valid));
 }

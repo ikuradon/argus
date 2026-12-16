@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 
 use crate::{
   Failure, Result, Server,
-  generation::{Snapshot, WORK, unix_now},
+  generation::{Snapshot, WORK},
   input::preflight,
   live::{FilterQuery, LiveHub, QuerySet},
   resources::{
@@ -155,7 +155,12 @@ async fn encode_event(
       if let Some(event) = shared.delivery.get(generation, admission) {
         return Ok(Some(event));
       }
-      let Some(event) = worker.event(&shared.generations.fields, admission, unix_now(), budget)?
+      let Some(event) = worker.event(
+        &shared.generations.fields,
+        admission,
+        shared.generations.now(),
+        budget,
+      )?
       else {
         return Ok(None);
       };
@@ -1166,8 +1171,22 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
   let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
     .await
     .map_err(|_| Failure::EXPENSIVE)??;
+  if let Some(os) = &server.os {
+    return os_initial_search(OsInitial {
+      server,
+      os,
+      parsed,
+      keys,
+      intent,
+      memory,
+      _slots: slots,
+      _pending: searching_pending,
+      end,
+    })
+    .await;
+  }
   let snapshot = server.generations.selected(end)?;
-  let now = unix_now();
+  let now = server.generations.now();
   let position = snapshot.max_seq;
   let manager = Arc::clone(&server.generations);
   #[cfg(test)]
@@ -1224,12 +1243,173 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         SearchIntent::Live => InitialPlan::Live(Arc::new(QuerySet {
           filters,
           _memory: Some(memory),
+          _leaves: None,
         })),
         SearchIntent::Once => InitialPlan::Once(memory),
       };
       Ok((plan, initial))
     })
     .await?;
+  Ok(InitialOutcome {
+    plan,
+    results,
+    position,
+    end,
+  })
+}
+
+struct OsInitial<'a> {
+  server: &'a Arc<crate::Server>,
+  os: &'a Arc<crate::os::OsBackend>,
+  parsed: Vec<(argus_query::ParsedQuery, Filter)>,
+  keys: crate::search::Keys,
+  intent: SearchIntent,
+  memory: SubscriptionMemory,
+  _slots: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+  _pending: Arc<InitialRequest>,
+  end: Instant,
+}
+
+/// The initial search of a REQ on OpenSearch: each filter is searched with its wire filter pushed
+/// down and bounded to P, every hit is rechecked in the selected generation, and a live REQ
+/// registers its text leaves in the percolator before EOSE and continues from P.
+async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
+  use crate::os::{INDEX_BEHIND, MAX_EXTRA_PAGES, page_size, recheck, resolve, select, within};
+
+  let OsInitial {
+    server,
+    os,
+    parsed,
+    keys,
+    intent,
+    mut memory,
+    _slots,
+    _pending,
+    end,
+  } = request;
+  let live = intent == SearchIntent::Live;
+  let snapshot = server.generations.selected(end)?;
+  let now = server.generations.now();
+  let bound = os.bound(&snapshot, now);
+  if live && bound.behind {
+    return Err(INDEX_BEHIND);
+  }
+  let position = bound.p.unwrap_or(snapshot.max_seq);
+  let options = server.limits.config.clone();
+  let context = argus_os::Context {
+    now,
+    evaluated: now,
+    keys: &keys,
+  };
+  let mut searches = Vec::with_capacity(parsed.len());
+  let mut leaves = Vec::new();
+  for (query, wire) in &parsed {
+    let limit = wire
+      .limit
+      .unwrap_or(options.default_limit)
+      .min(options.max_limit);
+    let mut pushed = wire.clone();
+    pushed.search = None;
+    pushed.limit = None;
+    let translation = argus_os::translate(query, &pushed, &context, bound.p).map_err(
+      |argus_os::TranslateError::Invalid { span }| match span {
+        Some(span) => Failure::INVALID.at(span),
+        None => Failure::INVALID,
+      },
+    )?;
+    within(end, os.check_leaves(&translation.leaves)).await??;
+    leaves.extend(translation.leaves.iter().cloned());
+    let sort = if query.sort == Some(argus_query::Sort::Relevance) {
+      argus_os::Sort::Relevance
+    } else {
+      argus_os::Sort::Newest
+    };
+    searches.push((translation, sort, Arc::new(pushed), limit));
+  }
+  let mut dedup = HashSet::new();
+  let mut results = Vec::new();
+  for (translation, sort, wire, limit) in &searches {
+    if *limit == 0 {
+      continue;
+    }
+    let mut hits = Vec::new();
+    let mut extra = 0;
+    let accepted = loop {
+      let after = hits.last().map(|hit: &argus_os::SearchHit| hit.key);
+      let page = within(end, async {
+        os.page(translation, *sort, page_size(*limit), after.as_ref(), None)
+          .await
+          .map_err(|error| os.os_failure(&error))
+      })
+      .await??;
+      hits.extend(page.hits);
+      let exhausted = page.exhausted;
+      let fields = server.generations.fields.clone();
+      let pinned = Arc::clone(&snapshot);
+      let wire = Arc::clone(wire);
+      let limit = *limit;
+      #[cfg(test)]
+      {
+        let gate = server.before_os_recheck.lock().unwrap().take();
+        if let Some(gate) = gate {
+          gate.stop().await;
+        }
+      }
+      let (returned, selection) = server
+        .limits
+        .background_queries
+        .run(end, move |budget| {
+          let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
+          let found = resolve(&fields, &pinned, &ids, budget)?;
+          let selection = select(&hits, exhausted, limit, |i, hit| {
+            Ok(recheck(&fields, &pinned, hit.id, found[i], &wire, now, budget)?.map(|(a, _)| a))
+          })?;
+          Ok((hits, selection))
+        })
+        .await
+        .map_err(crate::os::unavailable_when_spent)?;
+      hits = returned;
+      if !selection.short || exhausted || extra == MAX_EXTRA_PAGES {
+        os.dropped(selection.dropped);
+        break selection.accepted;
+      }
+      extra += 1;
+      os.overfetched();
+    };
+    results.extend(
+      accepted
+        .into_iter()
+        .filter(|admission: &Admission| dedup.insert(admission.id)),
+    );
+  }
+  let plan = if live {
+    let guard = within(end, os.acquire(&leaves)).await??;
+    let fields = server.generations.fields.clone();
+    let metrics = Arc::clone(&server.metrics);
+    let filters = server
+      .limits
+      .background_queries
+      .run(end, move |budget| {
+        let _work = QueryWorkScope::enter(&metrics, QueryPath::Registration);
+        let context = QueryContext { now, keys: &keys };
+        let mut filters = Vec::with_capacity(parsed.len());
+        for (query, wire) in parsed {
+          budget.check()?;
+          let filter = FilterQuery::percolated(&fields, &query, wire, &context)?;
+          memory.grow(filter.bytes)?;
+          filters.push(filter);
+        }
+        Ok((filters, memory))
+      })
+      .await?;
+    InitialPlan::Live(Arc::new(QuerySet {
+      filters: filters.0,
+      _memory: Some(filters.1),
+      _leaves: Some(guard),
+    }))
+  } else {
+    InitialPlan::Once(memory)
+  };
   Ok(InitialOutcome {
     plan,
     results,

@@ -113,7 +113,14 @@ def hold(port, origin, count, method, path, headers=None):
 
 def static_routes(port, origin):
   html = {"Accept": "text/html,application/xhtml+xml"}
-  for path in ("/assets/app.js", "/assets/app.css", "/favicon.svg", "/THIRD_PARTY.txt"):
+  for path in (
+    "/assets/app.js",
+    "/assets/app.css",
+    "/favicon.svg",
+    "/apple-touch-icon.png",
+    "/og.jpg",
+    "/THIRD_PARTY.txt",
+  ):
     assert request(port, HOST, path=path) == (200, b"http"), path
   assert request(port, HOST, path="/", headers=html) == (200, b"http")
   assert request(port, HOST, "OPTIONS", "/")[0] == 200
@@ -123,6 +130,7 @@ def static_routes(port, origin):
   assert request(port, HOST, "POST", "/assets/app.js")[0] == 418
   assert request(port, HOST, "GET", "/api/search")[0] == 418
   assert request(port, HOST, "GET", "/nope")[0] == 418
+  assert request(port, HOST, "GET", "/og.png")[0] == 418
   assert request(port, "other.example", path="/assets/app.js")[0] == 404
   # slow static responses fill the static budget (8) but leave the API budget (16) alone
   threads, results = hold(port, origin, 8, "GET", "/assets/slow{}.js")
@@ -203,7 +211,7 @@ def main():
 
       (root / "traefik-http.public.yaml").unlink()
       eventually(lambda: request(port, HOST)[0] == 418)
-      for path in ("/assets/app.js", "/favicon.svg", "/THIRD_PARTY.txt"):
+      for path in ("/assets/app.js", "/favicon.svg", "/og.jpg", "/THIRD_PARTY.txt"):
         assert request(port, HOST, path=path)[0] == 418, "withdrawing the public file must close the static routes too"
       with ExitStack() as closed:
         assert websocket(port, closed)[0] == 418

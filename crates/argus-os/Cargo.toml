@@ -1,0 +1,29 @@
+[package]
+name = "argus-os"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+argus-index.workspace = true
+argus-nostr.workspace = true
+argus-query.workspace = true
+argus-rules.workspace = true
+argus-text.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+secp256k1.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }

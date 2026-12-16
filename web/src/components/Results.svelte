@@ -1,28 +1,34 @@
 <script lang="ts">
-  import { hexToNpub } from '../lib/bech32';
-  import { jst, sanitize, shortKey } from '../lib/text';
   import type { Controller } from '../lib/controller.svelte';
+  import type { ProfileText } from '../lib/text';
   import type { Nostr } from '../lib/types';
+  import Note from './Note.svelte';
 
-  let { c, showScore, onopen }: { c: Controller; showScore: boolean; onopen: (e: Nostr) => void } = $props();
+  let {
+    c,
+    showScore,
+    images,
+    terms,
+    who,
+    now,
+    onopen
+  }: {
+    c: Controller;
+    showScore: boolean;
+    images: boolean;
+    terms: string[];
+    who: (pubkey: string) => ProfileText | undefined;
+    now: number;
+    onopen: (e: Nostr) => void;
+  } = $props();
 </script>
 
 {#snippet row(e: Nostr, score: number | null)}
-  <li>
-    <button type="button" class="item" data-testid="result-item" data-id={e.id} onclick={() => onopen(e)}>
-      <span class="meta">
-        <span>{shortKey(hexToNpub(e.pubkey) ?? e.pubkey)}</span><span>{jst(e.created_at)}</span><span>
-          kind {e.kind}
-        </span>
-        {#if showScore && score !== null}<span>score {score}</span>{/if}
-      </span>
-      <span class="body">{sanitize(e.content, 2000)}</span>
-    </button>
-  </li>
+  <li><Note {e} {score} {showScore} {images} {terms} profile={who(e.pubkey)} {now} {onopen} /></li>
 {/snippet}
 
 {#if c.fresh.length > 0}
-  <div class="banner" role="status">
+  <div class="more">
     <button type="button" class="primary" data-testid="fresh-button" onclick={() => c.showFresh()}>
       新着 {c.fresh.length} 件を表示
     </button>
@@ -41,18 +47,18 @@
   </div>
 {/if}
 {#if c.shownFresh.length > 0}
-  <h2 class="group-title">新着</h2>
-  <ol class="results" data-testid="fresh-list">
+  <h2 class="group-title mt12">新着</h2>
+  <ol class="results mt8" data-testid="fresh-list">
     {#each c.shownFresh as e (e.id)}{@render row(e, null)}{/each}
   </ol>
 {/if}
 {#if c.status === 'ready' && c.hits.length === 0}
-  <div class="banner" data-testid="empty">
-    該当する投稿がありません。条件を減らす・OR を足す・期間を広げるなどをお試しください。
+  <div class="panel hero" data-testid="empty">
+    <p><strong>該当する投稿がありません</strong></p>
+    <p class="state">条件を減らす・OR を足す・期間を広げるなどをお試しください。</p>
   </div>
 {/if}
 {#if c.hits.length > 0}
-  <h2 class="group-title">結果 {c.hits.length} 件</h2>
   <ol class="results" data-testid="results" aria-label="検索結果">
     {#each c.hits as h (h.event.id)}{@render row(h.event, h.score)}{/each}
   </ol>
@@ -63,15 +69,17 @@
     </div>
   {/if}
   {#if c.nextCursor}
-    <button
-      type="button"
-      data-testid="more-button"
-      disabled={c.busyMore || c.retrying !== null}
-      onclick={() => void c.more()}
-    >
-      {c.busyMore ? '読み込み中…' : 'もっと見る'}
-    </button>
+    <div class="more">
+      <button
+        type="button"
+        data-testid="more-button"
+        disabled={c.busyMore || c.retrying !== null}
+        onclick={() => void c.more()}
+      >
+        {c.busyMore ? '読み込み中…' : 'もっと見る'}
+      </button>
+    </div>
   {:else if c.ended}
-    <p class="state" data-testid="end">これ以上の結果はありません。</p>
+    <p class="state end-note" data-testid="end">これ以上の結果はありません。</p>
   {/if}
 {/if}

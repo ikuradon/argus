@@ -11,7 +11,9 @@ const MIME = {
   js: 'text/javascript; charset=utf-8',
   css: 'text/css; charset=utf-8',
   svg: 'image/svg+xml',
-  txt: 'text/plain; charset=utf-8'
+  txt: 'text/plain; charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg'
 };
 
 function walk(dir) {
@@ -29,7 +31,11 @@ for (const path of files.sort()) {
   const ext = path.split('.').pop();
   if (ext === 'map') throw new Error(`source map in output: ${path}`);
   if (!MIME[ext]) throw new Error(`unexpected file type in dist: ${path}`);
-  if (!/^(index\.html|favicon\.svg|THIRD_PARTY\.txt|assets\/[A-Za-z0-9._-]+\.(js|css))$/.test(path))
+  if (
+    !/^(index\.html|favicon\.svg|apple-touch-icon\.png|og\.jpg|THIRD_PARTY\.txt|assets\/[A-Za-z0-9._-]+\.(js|css))$/.test(
+      path
+    )
+  )
     throw new Error(`unexpected path in dist: ${path}`);
   const bytes = readFileSync(join(dist, path));
   const br = brotliCompressSync(bytes, {

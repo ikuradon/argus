@@ -68,6 +68,7 @@ describe('shared query vectors (T1, T2)', () => {
         'invalid_live_placement',
         'invalid_live_value',
         'invalid_mode_placement',
+        'invalid_sort_placement',
         'invalid_value',
         'positive_required',
         'syntax',

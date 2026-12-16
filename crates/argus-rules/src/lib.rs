@@ -131,6 +131,32 @@ pub struct IndexedEvent {
   pub annotations: Annotations,
 }
 
+/// What the rules read of a document that they may remove but never rewrite: a target of a
+/// deletion request, or the version an address holds. A deletion request may name thousands of
+/// large documents, so this is all a caller has to load of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DocumentSummary {
+  pub author: Pubkey,
+  pub judge_version: u64,
+  pub expiration: Option<u64>,
+}
+
+impl From<&IndexedEvent> for DocumentSummary {
+  fn from(doc: &IndexedEvent) -> Self {
+    Self {
+      author: doc.event.pubkey,
+      judge_version: doc.judge_version,
+      expiration: expiration(&doc.event),
+    }
+  }
+}
+
+impl DocumentSummary {
+  fn is_expired(self, now: u64) -> bool {
+    self.expiration.is_some_and(|expiration| expiration <= now)
+  }
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IndexOp {
   Put(Box<IndexedEvent>),
@@ -220,7 +246,11 @@ pub enum Operation {
 /// for the batch (including previous replacements and deletion targets).
 #[derive(Default)]
 pub struct State {
+  /// Whole documents: needed for the ID of every judged event and for what maintenance and
+  /// source removal rewrite.
   pub documents: BTreeMap<EventId, IndexedEvent>,
+  /// Documents of which a summary is enough. One that is in `documents` need not be here.
+  pub summaries: BTreeMap<EventId, DocumentSummary>,
   /// Kind 5 events recorded per source: `(source, id) -> created_at`.
   pub kind5: BTreeMap<(SourceId, EventId), u64>,
   pub replacements: BTreeMap<Address, Replacement>,
@@ -337,6 +367,18 @@ impl<'a> Batch<'a> {
       .documents
       .get(&id)
       .map_or_else(|| self.committed.documents.get(&id), |doc| doc.as_ref())
+  }
+
+  fn summary(&self, id: EventId) -> Option<DocumentSummary> {
+    match self.documents.get(&id) {
+      Some(doc) => doc.as_ref().map(DocumentSummary::from),
+      None => self
+        .committed
+        .documents
+        .get(&id)
+        .map(DocumentSummary::from)
+        .or_else(|| self.committed.summaries.get(&id).copied()),
+    }
   }
 
   fn exclusion(&self, id: EventId) -> Option<&Exclusion> {
@@ -623,7 +665,7 @@ impl<'a> Batch<'a> {
         self.exclude(candidate.id, ExclusionReason::Replaced, version, None);
         return false;
       }
-      if let Some(doc) = self.document(previous.id) {
+      if let Some(doc) = self.summary(previous.id) {
         self.remove(previous.id, ExclusionReason::Replaced, doc.judge_version);
       } else {
         let version = self
@@ -666,10 +708,10 @@ impl<'a> Batch<'a> {
         signer,
         created_at,
       });
-      if let Some(doc) = self.document(id)
-        && doc.event.pubkey == signer
+      if let Some(doc) = self.summary(id)
+        && doc.author == signer
       {
-        self.remove_for_deletion(doc.event.id, doc.judge_version, is_expired(&doc.event, now));
+        self.remove_for_deletion(id, doc.judge_version, doc.is_expired(now));
       }
     }
     for address in event
@@ -681,14 +723,10 @@ impl<'a> Batch<'a> {
       }
       if let Some(replacement) = self.replacement(&address)
         && replacement.created_at <= created_at
-        && let Some(doc) = self.document(replacement.id)
-        && doc.event.pubkey == signer
+        && let Some(doc) = self.summary(replacement.id)
+        && doc.author == signer
       {
-        self.remove_for_deletion(
-          replacement.id,
-          doc.judge_version,
-          is_expired(&doc.event, now),
-        );
+        self.remove_for_deletion(replacement.id, doc.judge_version, doc.is_expired(now));
       }
       self.meta(MetaOp::AddressTombstone {
         address,

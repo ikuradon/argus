@@ -16,7 +16,8 @@ export type FieldName =
   | 'since'
   | 'until'
   | 'has'
-  | 'site';
+  | 'site'
+  | 'sort';
 
 export interface Item {
   text: string;
@@ -30,7 +31,9 @@ export interface Item {
 
 export type FormModel = Record<FieldName, Item[]>;
 
-export const SINGLE: FieldName[] = ['since', 'until', 'site'];
+export const SINGLE: FieldName[] = ['since', 'until', 'site', 'sort'];
+/** Fields whose items are the branches of one OR group (several kinds AND-ed would match nothing). */
+export const GROUPED: FieldName[] = ['anyOf', 'kinds'];
 export const ORDER: FieldName[] = [
   'all',
   'anyOf',
@@ -44,7 +47,8 @@ export const ORDER: FieldName[] = [
   'since',
   'until',
   'has',
-  'site'
+  'site',
+  'sort'
 ];
 
 export function emptyForm(): FormModel {
@@ -53,6 +57,8 @@ export function emptyForm(): FormModel {
 
 const word = (e: Expr): string | null =>
   e.type === 'predicate' && e.predicate.type === 'word' ? e.predicate.value : null;
+const kindOf = (e: Expr): string | null =>
+  e.type === 'predicate' && e.predicate.type === 'kind' ? String(e.predicate.value) : null;
 
 function refText(p: Extract<Predicate, { type: 'mention' | 'reply' }>): string {
   const r = p.value;
@@ -66,8 +72,8 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
   const taken = new Set<string>();
   const kids = ast ? topChildren(ast) : [];
   kids.forEach((node, slot) => {
-    const put = (field: FieldName, text: string): boolean => {
-      if (SINGLE.includes(field) && taken.has(field)) return false;
+    const put = (field: FieldName, text: string, single = SINGLE.includes(field)): boolean => {
+      if (single && taken.has(field)) return false;
       taken.add(field);
       form[field].push({ text, original: text, slot, node });
       return true;
@@ -97,7 +103,7 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
           owned = put('reply', refText(p));
           break;
         case 'kind':
-          owned = put('kinds', String(p.value));
+          owned = put('kinds', String(p.value), true);
           break;
         case 'tag':
           owned = put('tags', p.value);
@@ -114,6 +120,9 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
         case 'site':
           owned = put('site', p.value);
           break;
+        case 'sort':
+          owned = put('sort', p.value);
+          break;
         default:
           break;
       }
@@ -123,11 +132,19 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
         form.exclude.push({ text: w, original: w, slot, node });
         owned = true;
       }
-    } else if (node.type === 'or' && !taken.has('anyOf') && node.children.every((c) => word(c) !== null)) {
-      taken.add('anyOf');
-      for (const c of node.children)
-        form.anyOf.push({ text: word(c) as string, original: word(c) as string, slot, node: c });
-      owned = true;
+    } else if (node.type === 'or') {
+      for (const [field, read] of [
+        ['anyOf', word],
+        ['kinds', kindOf]
+      ] as const) {
+        if (owned || taken.has(field) || !node.children.every((c) => read(c) !== null)) continue;
+        taken.add(field);
+        for (const c of node.children) {
+          const text = read(c) as string;
+          form[field].push({ text, original: text, slot, node: c });
+        }
+        owned = true;
+      }
     }
     if (!owned) opaque += 1;
   });
@@ -155,7 +172,8 @@ function fragmentFor(field: FieldName, text: string): Expr | null {
     case 'kinds':
       return rawFragment(keyed('kind', t));
     case 'tags':
-      return rawFragment(keyed('t', t));
+      // `#nostr` typed in the hashtag field means the tag `nostr`
+      return t.replace(/^#+/, '') ? rawFragment(keyed('t', t.replace(/^#+/, ''))) : null;
     case 'since':
       return rawFragment(keyed('since', t));
     case 'until':
@@ -164,6 +182,8 @@ function fragmentFor(field: FieldName, text: string): Expr | null {
       return rawFragment(keyed('has', t));
     case 'site':
       return rawFragment(keyed('site', t));
+    case 'sort':
+      return rawFragment(keyed('sort', t));
   }
 }
 
@@ -180,8 +200,9 @@ function pick(field: FieldName, item: Item): Expr | null {
  */
 export function applyForm(ast: Expr | null, form: FormModel): Expr | null {
   const kids = ast ? topChildren(ast) : [];
+  const before = toForm(ast).form;
   const owned = new Set<number>();
-  for (const f of ORDER) for (const i of toForm(ast).form[f]) if (i.slot !== undefined) owned.add(i.slot);
+  for (const f of ORDER) for (const i of before[f]) if (i.slot !== undefined) owned.add(i.slot);
   const bySlot = new Map<number, { field: FieldName; item: Item }[]>();
   const added: { field: FieldName; item: Item }[] = [];
   for (const field of ORDER) {
@@ -192,40 +213,49 @@ export function applyForm(ast: Expr | null, form: FormModel): Expr | null {
   }
   const out: Expr[] = [];
   let lastOwned = -1;
-  // New "any of" words join the existing OR group when there is one.
-  const anyOfAdded: Expr[] = [];
-  const extra: Expr[] = [];
+  // New items of a grouped field join its existing OR group when there is one.
+  const groupAdded = new Map<FieldName, Expr[]>(GROUPED.map((f) => [f, []]));
+  const groupSlot = new Map<number, FieldName>();
+  for (const f of GROUPED) {
+    const slot = before[f][0]?.slot;
+    if (slot !== undefined) groupSlot.set(slot, f);
+  }
+  const joined = (branches: Expr[]): Expr | null =>
+    branches.length === 0 ? null : branches.length === 1 ? (branches[0] as Expr) : { type: 'or', children: branches };
+  // additions in field order; a new group (no existing slot) takes the place of its field
+  const extraBy = new Map<FieldName, Expr[]>(ORDER.map((f) => [f, []]));
   for (const { field, item } of added) {
     const f = fragmentFor(field, item.text);
     if (!f) continue;
-    (field === 'anyOf' ? anyOfAdded : extra).push(f);
+    (groupAdded.get(field) ?? extraBy.get(field))?.push(f);
   }
-  const anyOfSlot = toForm(ast).form.anyOf[0]?.slot;
   kids.forEach((node, slot) => {
     if (!owned.has(slot)) {
       out.push(node);
       return;
     }
     const entries = bySlot.get(slot);
-    const before = out.length;
-    if (slot === anyOfSlot) {
-      const branches = [
-        ...(entries ?? []).map((e) => pick('anyOf', e.item)).filter((e): e is Expr => e !== null),
-        ...anyOfAdded
-      ];
-      if (branches.length === 1) out.push(branches[0] as Expr);
-      else if (branches.length > 1) out.push({ type: 'or', children: branches });
+    const start = out.length;
+    const group = groupSlot.get(slot);
+    if (group) {
+      const next = joined([
+        ...(entries ?? []).map((e) => pick(group, e.item)).filter((e): e is Expr => e !== null),
+        ...(groupAdded.get(group) ?? [])
+      ]);
+      if (next) out.push(next);
     } else if (entries) {
       const e = entries[0] as { field: FieldName; item: Item };
       const next = pick(e.field, e.item);
       if (next) out.push(next);
     }
-    lastOwned = out.length > before ? out.length - 1 : lastOwned === -1 ? before - 1 : lastOwned;
+    lastOwned = out.length > start ? out.length - 1 : lastOwned === -1 ? start - 1 : lastOwned;
   });
-  if (anyOfSlot === undefined) {
-    if (anyOfAdded.length === 1) extra.push(anyOfAdded[0] as Expr);
-    else if (anyOfAdded.length > 1) extra.push({ type: 'or', children: anyOfAdded });
+  for (const f of GROUPED) {
+    if (before[f][0]?.slot !== undefined) continue;
+    const next = joined(groupAdded.get(f) ?? []);
+    if (next) extraBy.get(f)?.push(next);
   }
+  const extra = ORDER.flatMap((f) => extraBy.get(f) ?? []);
   const at = lastOwned >= 0 ? lastOwned + 1 : out.length;
   out.splice(at, 0, ...extra);
   return fromChildren(out);

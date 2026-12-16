@@ -64,7 +64,8 @@ pub type WireError = JsonInputError;
 pub struct EventFrameHead {
   pub subscription: Sensitive<String>,
   /// Set only when the frame is exactly `["EVENT", subscription, {..}]` and
-  /// the object has one `id` that is a valid event ID.
+  /// the object has one `id` of 64 hex digits, in any case. It names the event
+  /// for isolation only: an uppercase digit still fails the strict decode.
   pub id: Option<EventId>,
   /// Set under the same frame condition when the object has one `created_at` that is a `u64`.
   /// The kind 5 history walk moves its cursor by it.
@@ -79,7 +80,7 @@ pub struct EventFrameHead {
 pub fn peek_event_frame(input: &[u8], max_bytes: usize) -> Option<EventFrameHead> {
   #[derive(Deserialize)]
   struct Head {
-    id: EventId,
+    id: String,
   }
   #[derive(Deserialize)]
   struct Time {
@@ -100,9 +101,14 @@ pub fn peek_event_frame(input: &[u8], max_bytes: usize) -> Option<EventFrameHead
     .filter(|_| fields.len() == 0)
     // Serde reads a sequence as a one-field struct; only an object is an event.
     .filter(|event| event.get().starts_with('{'));
+  // A relay can store an event with an uppercase hex `id`, list it in NEG and
+  // serve it for the lowercase ID asked for, so the case is folded here.
   let id = event
     .and_then(|event| serde_json::from_str::<Head>(event.get()).ok())
-    .map(|head| head.id);
+    .map(|head| head.id)
+    // An ID is 64 bytes: do not copy a longer string just to fold its case.
+    .filter(|id| id.len() == 64)
+    .and_then(|id| id.to_ascii_lowercase().parse().ok());
   let created_at = event
     .and_then(|event| serde_json::from_str::<Time>(event.get()).ok())
     .map(|time| time.created_at);

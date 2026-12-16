@@ -1,6 +1,8 @@
 mod links;
+mod quote;
 
 pub use links::{Features, Media, extract_features};
+pub use quote::{QuoteTerms, fold_quote, quote_matches, quote_terms};
 
 use lindera::{mode::Mode, segmenter::Segmenter};
 use std::{borrow::Cow, sync::OnceLock};
@@ -25,19 +27,24 @@ pub const UNIDIC_NOTICE: &str = include_str!(concat!(
 pub fn normalize(text: &str) -> String {
   let mut normalized = String::with_capacity(text.len());
   for c in text.nfkc() {
-    match c {
-      '\u{fe0e}' | '\u{fe0f}' => (),
-      '\u{30f7}'..='\u{30fa}' => {
-        normalized.push(char::from_u32(u32::from(c) - 0x30f7 + 0x308f).expect("hiragana"));
-        normalized.push('\u{3099}');
-      }
-      '\u{30a1}'..='\u{30f6}' | '\u{30fd}'..='\u{30fe}' => {
-        normalized.push(char::from_u32(u32::from(c) - 0x60).expect("hiragana"));
-      }
-      c => normalized.extend(c.to_lowercase()),
-    }
+    push_normalized(c, &mut normalized);
   }
   normalized
+}
+
+/// The context-free map `normalize` applies to each NFKC character.
+fn push_normalized(c: char, normalized: &mut String) {
+  match c {
+    '\u{fe0e}' | '\u{fe0f}' => (),
+    '\u{30f7}'..='\u{30fa}' => {
+      normalized.push(char::from_u32(u32::from(c) - 0x30f7 + 0x308f).expect("hiragana"));
+      normalized.push('\u{3099}');
+    }
+    '\u{30a1}'..='\u{30f6}' | '\u{30fd}'..='\u{30fe}' => {
+      normalized.push(char::from_u32(u32::from(c) - 0x60).expect("hiragana"));
+    }
+    c => normalized.extend(c.to_lowercase()),
+  }
 }
 
 pub fn is_cjk(c: char) -> bool {

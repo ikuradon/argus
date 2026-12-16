@@ -15,6 +15,10 @@ export interface Prefs {
   bom: boolean;
   hiddenPause: boolean;
   shortcuts: boolean;
+  /** Read author names (kind 0) over the page's WebSocket. */
+  names: boolean;
+  /** Load avatars, banners and image previews from the authors' image hosts. */
+  images: boolean;
 }
 
 export const GRAMMAR = 2;
@@ -24,7 +28,15 @@ export const MAX_SAVED = 100;
 export const MAX_IMPORT_BYTES = 256 * 1024;
 const SAVED_KEY = 'argus.v2.saved';
 const PREFS_KEY = 'argus.v2.prefs';
-export const DEFAULT_PREFS: Prefs = { limit: 20, score: false, bom: true, hiddenPause: true, shortcuts: true };
+export const DEFAULT_PREFS: Prefs = {
+  limit: 20,
+  score: false,
+  bom: true,
+  hiddenPause: true,
+  shortcuts: true,
+  names: true,
+  images: true
+};
 
 const enc = new TextEncoder();
 
@@ -110,7 +122,9 @@ export class Persist {
         score: o.score === true,
         bom: o.bom !== false,
         hiddenPause: o.hiddenPause !== false,
-        shortcuts: o.shortcuts !== false
+        shortcuts: o.shortcuts !== false,
+        names: o.names !== false,
+        images: o.images !== false
       };
     } catch {
       return DEFAULT_PREFS;

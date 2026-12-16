@@ -34,6 +34,14 @@ fn null_content(n: u8) -> Value {
   raw
 }
 
+/// An event whose `id` and `sig` are uppercase hex, as a relay can store it.
+fn uppercase(n: u8) -> Value {
+  let mut raw = event(n);
+  raw["id"] = json!(id(n).to_hex().to_ascii_uppercase());
+  raw["sig"] = json!("AB".repeat(64));
+  raw
+}
+
 /// Answers every REQ with these EVENT frames (`"SUB"` stands for the request's
 /// subscription ID) followed by EOSE. Returns the relay and the REQ filters.
 fn serve(frames: Vec<Value>, req_limit: Option<usize>) -> (Relay, Arc<Mutex<Vec<Value>>>) {
@@ -126,12 +134,14 @@ fn malformed_event_without_a_requested_id_still_fails_the_query() {
   no_id.as_object_mut().unwrap().remove("id");
   let mut odd_id = null_content(2);
   odd_id["id"] = json!("not hex");
+  // An uppercase ID is readable, but this one (`0a..`) was not asked for.
   let mut upper = null_content(2);
   upper["id"] = json!(id(2).to_hex().replace("02", "0A"));
   for frame in [
     no_id,
     odd_id,
     upper,
+    uppercase(0xcd),
     null_content(9),
     json!(null),
     json!([null_content(2)]),
@@ -229,4 +239,61 @@ fn an_escaped_event_verb_is_isolated_like_a_plain_one() {
   let (relay, _) = serve(vec![Value::String(raw)], None);
   let fetched = relay.fetch_positive(&[id(2)]).unwrap();
   assert_eq!(fetched.malformed.into_iter().collect::<Vec<_>>(), [id(2)]);
+}
+
+#[test]
+fn a_requested_event_with_an_uppercase_id_is_isolated_beside_decoded_ones() {
+  let (relay, seen) = serve(events([event(1), uppercase(0xab), event(3)]), None);
+  let fetched = relay.fetch_positive(&[id(1), id(0xab), id(3)]).unwrap();
+  let delivered: Vec<_> = fetched.events.iter().map(|event| event.id).collect();
+  assert_eq!(delivered, [id(1), id(3)]);
+  assert_eq!(fetched.malformed.iter().collect::<Vec<_>>(), [&id(0xab)]);
+  assert_eq!(fetched.malformed_at.get(&id(0xab)), Some(&1_700_000_000));
+  // It counts as delivered: it is not asked for again.
+  assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn another_case_of_a_delivered_id_hits_the_result_limit() {
+  let mut mixed = uppercase(0xab);
+  mixed["id"] = json!("aB".repeat(32));
+  for frames in [
+    [uppercase(0xab), mixed],
+    [uppercase(0xab), event(0xab)],
+    [event(0xab), uppercase(0xab)],
+  ] {
+    let (relay, _) = serve(events(frames), Some(2));
+    assert!(matches!(
+      relay.fetch_positive(&[id(0xab), id(3)]),
+      Err(QueryError::Limit)
+    ));
+  }
+}
+
+#[test]
+fn absence_checks_do_not_isolate_an_uppercase_id() {
+  let (relay, _) = serve(events([uppercase(0xab)]), None);
+  assert!(matches!(
+    relay.fetch(vec![id(0xab)]),
+    Err(QueryError::Protocol(ProtocolDetail::WireDecode))
+  ));
+}
+
+#[test]
+fn a_history_page_names_an_event_with_an_uppercase_id() {
+  let mut deletion = uppercase(0xab);
+  deletion["kind"] = json!(5);
+  let (relay, _) = serve(events([deletion.clone()]), None);
+  let page = relay.history_page(None, 10).unwrap();
+  assert_eq!(page.frames, 1);
+  assert_eq!(page.malformed.iter().collect::<Vec<_>>(), [&id(0xab)]);
+  assert_eq!((page.anonymous, page.untimed), (0, 0));
+  // The same ID twice in a page, in any case, is a protocol failure.
+  let mut valid = event(0xab);
+  valid["kind"] = json!(5);
+  let (relay, _) = serve(events([valid, deletion]), None);
+  assert!(matches!(
+    relay.history_page(None, 10),
+    Err(QueryError::Limit)
+  ));
 }

@@ -1,4 +1,4 @@
-use argus_proto::ServeConfig;
+use argus_proto::{OpenSearchConfig, ServeConfig};
 use std::{
   collections::BTreeSet,
   env, fs,
@@ -26,6 +26,9 @@ pub struct Config {
   pub spool_batch_events: NonZeroUsize,
   pub snapshot_retention_seconds: u64,
   pub serve: ServeConfig,
+  /// The OpenSearch cluster (`[opensearch]`), used by serve with `search_backend = "opensearch"`
+  /// and by `argus mirror`. Env: `ARGUS_OPENSEARCH_URL`.
+  pub opensearch: OpenSearchConfig,
   pub maintenance_seconds: NonZeroU64,
   /// Upper bound for a graceful ingest shutdown. A shutdown that takes longer exits non-zero.
   pub shutdown_seconds: NonZeroU64,
@@ -53,6 +56,7 @@ impl Default for Config {
       spool_batch_events: NonZeroUsize::new(250).unwrap(),
       snapshot_retention_seconds: 600,
       serve: ServeConfig::default(),
+      opensearch: OpenSearchConfig::default(),
       maintenance_seconds: NonZeroU64::new(60).unwrap(),
       shutdown_seconds: NonZeroU64::new(45).unwrap(),
       monthly_night_utc: [17, 20],
@@ -90,6 +94,8 @@ pub enum ConfigError {
   DenylistRead,
   #[error("invalid denylist JSON")]
   Denylist,
+  #[error("opensearch.url must be an http:// base URL and opensearch.timeout_ms positive")]
+  OpenSearch,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +156,19 @@ impl SourceConfig {
       .history_events_per_second
       .map_or(DEFAULT_HISTORY_EVENTS_PER_SECOND, NonZeroU32::get)
   }
+}
+
+/// `http://host[:port]` with an optional path, no credentials, query or fragment (the client has
+/// no TLS or authentication).
+fn opensearch_url_valid(value: &str) -> bool {
+  url::Url::parse(value).is_ok_and(|url| {
+    url.scheme() == "http"
+      && url.has_host()
+      && url.username().is_empty()
+      && url.password().is_none()
+      && url.query().is_none()
+      && url.fragment().is_none()
+  })
 }
 
 impl Config {
@@ -217,6 +236,27 @@ impl Config {
     }
     if config.neg_control_bytes.get() < 128 {
       return Err(ConfigError::NegControlBytes);
+    }
+    const OPENSEARCH_URL: &str = "ARGUS_OPENSEARCH_URL";
+    let url_env = env(OPENSEARCH_URL)?;
+    if let Some(value) = &url_env {
+      config.opensearch.url = value.clone();
+    }
+    if !opensearch_url_valid(&config.opensearch.url) {
+      return Err(if url_env.is_some() {
+        ConfigError::Environment(OPENSEARCH_URL)
+      } else {
+        ConfigError::OpenSearch
+      });
+    }
+    if config.opensearch.timeout_ms == 0 {
+      return Err(ConfigError::OpenSearch);
+    }
+    const SEARCH_BACKEND: &str = "ARGUS_SEARCH_BACKEND";
+    if let Some(value) = env(SEARCH_BACKEND)? {
+      config.serve.search_backend = value
+        .parse()
+        .map_err(|()| ConfigError::Environment(SEARCH_BACKEND))?;
     }
     for (name, capacity) in [
       ("ARGUS_ARTEMIS_CAPACITY", &mut config.artemis_capacity),

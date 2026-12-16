@@ -28,7 +28,7 @@ http:
     # (`Accept: application/nostr+json`) stays on argus-http. HEAD and any other method or path
     # match no Argus router and fall through to the closed route.
     argus-static:
-      rule: 'Host(`search.yabu.me`) && Method(`GET`) && (PathPrefix(`/assets/`) || Path(`/favicon.svg`) || Path(`/THIRD_PARTY.txt`) || (Path(`/`) && !HeaderRegexp(`Accept`, `nostr\+json`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
+      rule: 'Host(`search.yabu.me`) && Method(`GET`) && (PathPrefix(`/assets/`) || Path(`/favicon.svg`) || Path(`/apple-touch-icon.png`) || Path(`/og.jpg`) || Path(`/THIRD_PARTY.txt`) || (Path(`/`) && !HeaderRegexp(`Accept`, `nostr\+json`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
       priority: 10015
       entryPoints: [websecure]
       tls: {}

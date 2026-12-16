@@ -1,8 +1,8 @@
 {
   "name": "argus-web",
   "version": "0.1.0",
-  "license": "MIT OR Apache-2.0",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "vite build && node scripts/pack.mjs",
@@ -12,7 +12,8 @@
     "e2e": "playwright test",
     "fmt": "oxfmt --ignore-path=../.gitignore --write src e2e scripts test vite.config.ts playwright.config.ts eslint.config.js package.json tsconfig.json .oxfmtrc.json .oxlintrc.json .prettierrc.json && prettier --write 'src/**/*.svelte'",
     "fmt:check": "oxfmt --ignore-path=../.gitignore --check src e2e scripts test vite.config.ts playwright.config.ts eslint.config.js package.json tsconfig.json .oxfmtrc.json .oxlintrc.json .prettierrc.json && prettier --check 'src/**/*.svelte'",
-    "lint": "oxlint --deny-warnings . && eslint --max-warnings 0 ."
+    "lint": "oxlint --deny-warnings . && eslint --max-warnings 0 .",
+    "brand": "node scripts/brand.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

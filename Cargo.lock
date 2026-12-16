@@ -87,6 +87,7 @@ dependencies = [
  "argus-ingest",
  "argus-meta",
  "argus-minos",
+ "argus-mirror",
  "argus-nostr",
  "argus-obs",
  "argus-panoptes",
@@ -135,10 +136,12 @@ dependencies = [
  "argus-obs",
  "argus-proto",
  "argus-rules",
+ "negentropy",
  "rayon",
  "serde_json",
  "tempfile",
  "tracing",
+ "tungstenite",
  "url",
 ]
 
@@ -211,6 +214,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "argus-mirror"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argus-index",
+ "argus-nostr",
+ "argus-obs",
+ "argus-os",
+ "argus-panoptes",
+ "argus-proto",
+ "argus-rules",
+ "prometheus",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "argus-nostr"
 version = "0.1.0"
 dependencies = [
@@ -243,6 +266,29 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "argus-os"
+version = "0.1.0"
+dependencies = [
+ "argus-index",
+ "argus-nostr",
+ "argus-query",
+ "argus-rules",
+ "argus-text",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-normalization",
  "url",
 ]
 
@@ -311,6 +357,7 @@ dependencies = [
  "anyhow",
  "argus-index",
  "argus-nostr",
+ "argus-os",
  "argus-proto",
  "argus-query",
  "argus-rules",
@@ -337,8 +384,10 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "unicode-normalization",
  "url",
  "webpki-roots 1.0.12",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -349,6 +398,7 @@ dependencies = [
  "hex",
  "lindera",
  "lindera-dictionary",
+ "proptest",
  "serde_json",
  "sha2",
  "tantivy-tokenizer-api",
@@ -977,6 +1027,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures-channel"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+dependencies = [
+ "futures-core",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1186,11 +1245,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
  "bytes",
+ "futures-channel",
+ "futures-util",
  "http",
  "http-body",
+ "httparse",
  "hyper",
+ "libc",
  "pin-project-lite",
+ "socket2",
  "tokio",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -2710,6 +2776,12 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tower-service"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"

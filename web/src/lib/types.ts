@@ -22,6 +22,7 @@ export type Predicate =
   | { type: 'since' | 'until'; value: RelativeDate }
   | { type: 'has'; value: 'image' | 'video' | 'url' }
   | { type: 'mode'; value: 'keyword' | 'hybrid' | 'semantic' }
+  | { type: 'sort'; value: 'newest' | 'relevance' }
   | { type: 'live'; value: boolean };
 
 export type Expr =
@@ -51,7 +52,8 @@ export interface Nostr {
 
 export interface Hit {
   event: Nostr;
-  score: number;
+  // null in the newest order of the OpenSearch backend.
+  score: number | null;
 }
 
 export interface Coverage {
@@ -78,6 +80,8 @@ export interface SearchRequest {
   limit?: number;
   cursor?: string;
   weight?: number;
+  // The same as `sort:` in q; both and different is 400 sort_conflict.
+  sort?: 'newest' | 'relevance';
 }
 export interface SimilarRequest {
   id: string;

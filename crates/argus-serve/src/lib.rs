@@ -9,6 +9,9 @@ mod live;
 mod measurements;
 mod metrics;
 mod nip05;
+mod os;
+#[cfg(test)]
+mod quote_oracle;
 mod resources;
 mod search;
 #[cfg(test)]
@@ -22,7 +25,7 @@ use std::{
   time::Duration,
 };
 
-use argus_proto::ServeConfig;
+use argus_proto::{OpenSearchConfig, SearchBackend, ServeConfig};
 use argus_query::{QueryError, Span};
 use serde::Serialize;
 
@@ -78,6 +81,8 @@ type Result<T> = std::result::Result<T, Failure>;
 
 struct Server {
   generations: Arc<generation::GenerationManager>,
+  /// The OpenSearch backend, when `search_backend = "opensearch"`.
+  os: Option<Arc<os::OsBackend>>,
   live: live::LiveHub,
   resolver: nip05::Nip05Resolver,
   limits: Arc<resources::Limits>,
@@ -88,6 +93,9 @@ struct Server {
   drain: Arc<drain::Drain>,
   #[cfg(test)]
   before_initial_fifo: std::sync::Mutex<Option<test_fixture::Gate>>,
+  /// Stops the NIP-50 initial search on OpenSearch between its page and the page's recheck.
+  #[cfg(test)]
+  before_os_recheck: std::sync::Mutex<Option<test_fixture::Gate>>,
   #[cfg(test)]
   before_page_confirm: std::sync::Mutex<Option<test_fixture::BlockingGate>>,
   #[cfg(test)]
@@ -104,6 +112,7 @@ struct Server {
 
 pub fn run(
   config: &ServeConfig,
+  opensearch: &OpenSearchConfig,
   data_dir: &Path,
   signal: Option<&Path>,
   retention_seconds: u64,
@@ -113,10 +122,51 @@ pub fn run(
     .max_blocking_threads(24)
     .enable_all()
     .build()?;
-  let result = runtime.block_on(run_server(config, data_dir, signal, retention_seconds));
+  let result = runtime.block_on(run_server(
+    config,
+    opensearch,
+    data_dir,
+    signal,
+    retention_seconds,
+  ));
   // Do not wait for blocking work that may never end: the shutdown bound has already been applied.
   runtime.shutdown_timeout(Duration::from_secs(1));
   result
+}
+
+/// The OpenSearch backend of `config`, and the backend info metric.
+fn os_backend(
+  config: &ServeConfig,
+  opensearch: &OpenSearchConfig,
+  metrics: &Arc<metrics::Metrics>,
+) -> anyhow::Result<Option<Arc<os::OsBackend>>> {
+  for (backend, name) in [
+    (SearchBackend::Tantivy, "tantivy"),
+    (SearchBackend::Opensearch, "opensearch"),
+  ] {
+    metrics
+      .search_backend
+      .with_label_values(&[name])
+      .set(i64::from(config.search_backend == backend));
+  }
+  if config.search_backend != SearchBackend::Opensearch {
+    return Ok(None);
+  }
+  let client = argus_os::Client::new(argus_os::Config {
+    url: opensearch.url.clone(),
+    timeout: Duration::from_millis(opensearch.timeout_ms),
+    ..argus_os::Config::default()
+  })
+  .map_err(|_| anyhow::anyhow!("invalid OpenSearch URL"))?;
+  tracing::info!(backend = "opensearch", "search backend");
+  Ok(Some(Arc::new(os::OsBackend::new(
+    client,
+    os::Lag {
+      seconds: config.mirror_lag_limit_seconds,
+      seq: config.mirror_lag_limit_seq,
+    },
+    Arc::clone(metrics),
+  ))))
 }
 
 /// Begin a graceful shutdown and wait for it to complete within `bound`: stop accepting, let
@@ -168,6 +218,7 @@ impl Signals {
 
 async fn run_server(
   config: &ServeConfig,
+  opensearch: &OpenSearchConfig,
   data_dir: &Path,
   signal: Option<&Path>,
   retention_seconds: u64,
@@ -200,13 +251,16 @@ async fn run_server(
   ));
   let limits = resources::Limits::new(config.clone())?;
   let metrics = Arc::new(metrics::Metrics::new()?);
+  let os = os_backend(config, opensearch, &metrics)?;
   let server = Arc::new(Server {
     live: live::LiveHub::new(
       Arc::clone(&generations),
       Arc::clone(&limits),
       Arc::clone(&metrics),
+      os.clone(),
     ),
     generations,
+    os,
     limits,
     metrics,
     resolver: nip05::Nip05Resolver::new(),
@@ -216,6 +270,8 @@ async fn run_server(
     drain: Arc::default(),
     #[cfg(test)]
     before_initial_fifo: std::sync::Mutex::default(),
+    #[cfg(test)]
+    before_os_recheck: std::sync::Mutex::default(),
     #[cfg(test)]
     before_page_confirm: std::sync::Mutex::default(),
     #[cfg(test)]
@@ -265,6 +321,7 @@ async fn run_server(
         result = http::metrics(metrics, Arc::clone(&server)) => result,
         _ = server.generations.run(hint) => Ok(()),
         _ = server.live.run() => Ok(()),
+        _ = os::run(server.os.as_deref()) => Ok(()),
     }
   };
   tokio::pin!(serving);

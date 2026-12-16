@@ -17,6 +17,10 @@ const BY_CODE: Record<string, Shown> = {
   },
   invalid_live_value: { title: 'リアルタイムの値は true か false です。', retry: 'none' },
   invalid_mode_placement: { title: 'mode の指定は、式の直下に1つだけ置けます。', retry: 'none' },
+  invalid_sort_placement: {
+    title: '並び順（sort:）の指定は、式の直下に1つだけ置けます（OR の枝や否定の中は不可）。',
+    retry: 'none'
+  },
   unsupported_has_zap: { title: 'has:zap はまだ使えません。', retry: 'none' },
   unsupported_mode: { title: 'この検索モード（意味検索・ハイブリッド）はまだ使えません。', retry: 'none' },
   invalid_request: { title: 'リクエストを処理できませんでした。', retry: 'none' },

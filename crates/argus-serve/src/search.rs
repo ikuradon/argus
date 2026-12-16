@@ -12,9 +12,13 @@ use std::{
 
 use argus_index::Fields;
 use argus_nostr::{Event, EventId, Filter, Pubkey};
+use std::collections::HashSet;
+
+use crate::os::LeafTruth;
 use argus_query::{Author, Expr, ExprKind, Nip05, ParsedQuery, Predicate, RelativeDate, Span};
 use argus_text::{
-  CjkQueryTokenizer, JapaneseTokenizer, StandardTokenizer, contains_cjk, normalize,
+  CjkQueryTokenizer, JapaneseTokenizer, StandardTokenizer, contains_cjk, fold_quote, normalize,
+  quote_matches, quote_terms,
 };
 use tantivy::{
   DocAddress, DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term,
@@ -161,6 +165,7 @@ pub(crate) struct Budget {
   pub deadline: Instant,
   pub candidates: usize,
   pub raw_bytes: usize,
+  pub stored_reads: usize,
   max_candidates: usize,
   max_bytes: usize,
   pub cancelled: Option<Arc<AtomicBool>>,
@@ -173,6 +178,7 @@ impl Budget {
       deadline,
       candidates: 0,
       raw_bytes: 0,
+      stored_reads: 0,
       max_candidates: 250_000,
       max_bytes: 256 * 1024 * 1024,
       cancelled: None,
@@ -190,6 +196,7 @@ impl Budget {
       deadline: self.deadline.min(Instant::now() + duration),
       candidates: 0,
       raw_bytes: 0,
+      stored_reads: 0,
       max_candidates,
       max_bytes,
       cancelled: self.cancelled.clone(),
@@ -218,6 +225,7 @@ impl Budget {
 
   pub fn stored(&mut self, fields: &Fields, searcher: &Searcher, doc: DocAddress) -> Result<Event> {
     self.check()?;
+    self.stored_reads += 1;
     let (event, size) = read(fields.stored_event_with_size(searcher, doc))?;
     self.raw_bytes = self.raw_bytes.saturating_add(size);
     self.check()?;
@@ -273,8 +281,13 @@ enum Leaf {
   Index(IndexQuery),
   RelativeDate(DateConstraint),
   Word(Vec<(IndexQuery, f32)>),
-  Quote(String),
+  /// The quote's `fold_quote`, and a query every matching document
+  /// matches. None when no index term is provably required.
+  Quote(String, Option<IndexQuery>),
   Tag(String, IndexQuery),
+  /// A word or quote leaf matched by the OpenSearch percolator: true for the step documents in
+  /// the leaf's entry of the step's [`LeafTruth`].
+  Text(argus_os::LeafId),
 }
 
 struct DateConstraint {
@@ -310,6 +323,8 @@ struct CompileFootprint {
   nodes: usize,
   leaves: usize,
   literals: usize,
+  /// Candidate terms kept for all quotes; see `MAX_QUERY_QUOTE_TERMS`.
+  quote_terms: usize,
   has_relative_date: bool,
 }
 
@@ -318,6 +333,7 @@ enum Weighted<'a> {
   Word(Vec<(Box<dyn Weight>, f32)>),
   Quote(&'a str),
   Tag(&'a str),
+  Text(Option<&'a HashSet<EventId>>),
 }
 
 enum Matcher<'a> {
@@ -325,6 +341,7 @@ enum Matcher<'a> {
   Word(Vec<(Box<dyn Scorer>, f32)>),
   Quote(&'a str),
   Tag(&'a str),
+  Text(Option<&'a HashSet<EventId>>),
 }
 
 pub(crate) struct CompiledQuery {
@@ -333,8 +350,13 @@ pub(crate) struct CompiledQuery {
   retained_bytes: usize,
   filter: Filter,
   needs_raw: bool,
+  /// The tree has percolated text leaves, so a live match evaluates it per document.
+  percolated: bool,
   shared_scorers: bool,
   ranking: Ranking,
+  /// Skip the stored read of a candidate whose best possible score cannot
+  /// enter the result. Tests turn it off to compare with every read.
+  skip_hopeless: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -361,7 +383,7 @@ impl CompiledQuery {
     context: &QueryContext<'_>,
     ranking: Ranking,
   ) -> Result<Self> {
-    Self::build(fields, query, filter, context, ranking, false)
+    Self::build(fields, query, filter, context, ranking, false, true)
   }
 
   pub fn subscription(
@@ -370,7 +392,55 @@ impl CompiledQuery {
     filter: Filter,
     context: &QueryContext<'_>,
   ) -> Result<Self> {
-    Self::build(fields, query, filter, context, Ranking::default(), true)
+    Self::build(
+      fields,
+      query,
+      filter,
+      context,
+      Ranking::default(),
+      true,
+      true,
+    )
+  }
+
+  /// A live subscription of the OpenSearch backend: word and quote leaves take their truth from
+  /// the percolator ([`LeafTruth`]); the rest of the tree is evaluated here as for
+  /// [`Self::subscription`].
+  pub fn percolated_subscription(
+    fields: &Fields,
+    query: &ParsedQuery,
+    filter: Filter,
+    context: &QueryContext<'_>,
+  ) -> Result<Self> {
+    Self::build_with(
+      fields,
+      query,
+      filter,
+      context,
+      CompileOptions {
+        ranking: Ranking::default(),
+        keep_relative_dates: true,
+        quote_candidates: true,
+        text_leaves: true,
+      },
+      true,
+    )
+  }
+
+  /// The path before quote candidates: every document is a candidate of a
+  /// quote and every candidate is read. Kept as the oracle for tests.
+  #[cfg(test)]
+  pub fn all_candidates(
+    fields: &Fields,
+    query: &ParsedQuery,
+    filter: Filter,
+    context: &QueryContext<'_>,
+    ranking: Ranking,
+    subscription: bool,
+  ) -> Result<Self> {
+    let mut compiled = Self::build(fields, query, filter, context, ranking, subscription, false)?;
+    compiled.skip_hopeless = false;
+    Ok(compiled)
   }
 
   fn build(
@@ -380,38 +450,60 @@ impl CompiledQuery {
     context: &QueryContext<'_>,
     ranking: Ranking,
     subscription: bool,
+    quote_candidates: bool,
+  ) -> Result<Self> {
+    let options = CompileOptions {
+      ranking,
+      keep_relative_dates: subscription,
+      quote_candidates,
+      text_leaves: false,
+    };
+    Self::build_with(fields, query, filter, context, options, subscription)
+  }
+
+  fn build_with(
+    fields: &Fields,
+    query: &ParsedQuery,
+    filter: Filter,
+    context: &QueryContext<'_>,
+    options: CompileOptions,
+    subscription: bool,
   ) -> Result<Self> {
     let _timer = QueryTimer::start(false);
     let mut size = CompileFootprint::default();
-    let tree = compile(
-      fields,
-      &query.ast,
-      context,
-      &mut size,
-      ranking,
-      subscription,
-    )?
-    .ok_or(Failure::INVALID)?;
+    let ranking = options.ranking;
+    let tree = compile(fields, &query.ast, context, &mut size, options)?.ok_or(Failure::INVALID)?;
     let needs_raw = tree.needs_raw() || filter.tags().next().is_some();
+    let percolated = tree.has_text();
     let shared_scorers =
       !subscription && !needs_raw && tree.is_positive() && filter == Filter::default();
     let wire = filter_candidates(fields, &filter);
     let upper = if size.has_relative_date {
       CandidateQuery::RelativeDate(wire)
     } else {
-      CandidateQuery::Fixed(intersection(vec![tree.bound(true, context.now)?, wire]))
+      CandidateQuery::Fixed(intersection(vec![
+        tree.bound(true, true, context.now)?,
+        wire,
+      ]))
     };
     // The tree and candidate query can each retain a copy of the terms.
     // Include boxed nodes, vector backing and space for allocator rounding.
-    let retained_bytes = 512 + size.nodes * 256 + size.leaves * 256 + size.literals * 4;
+    // Quote candidate terms are not leaves, so they are charged apart.
+    let retained_bytes = 512
+      + size.nodes * 256
+      + size.leaves * 256
+      + size.literals * 4
+      + size.quote_terms * 2 * QUOTE_TERM_BYTES;
     Ok(Self {
       tree,
       upper,
       retained_bytes,
       filter,
       needs_raw,
+      percolated,
       shared_scorers,
       ranking,
+      skip_hopeless: true,
     })
   }
 
@@ -426,7 +518,7 @@ impl CompiledQuery {
       CandidateQuery::RelativeDate(wire) => {
         let candidate = {
           let _timer = QueryTimer::start(true);
-          intersection(vec![self.tree.bound(true, now)?, wire.box_clone()])
+          intersection(vec![self.tree.bound(true, true, now)?, wire.box_clone()])
         };
         read(candidate.weight(mode))
       }
@@ -477,7 +569,7 @@ impl CompiledQuery {
     let weight = (!shared)
       .then(|| self.candidate_weight(searcher, context.now))
       .transpose()?;
-    let weighted = self.tree.weights(searcher, ranked, context.now)?;
+    let weighted = self.tree.weights(searcher, ranked, context.now, None)?;
     for (ord, segment) in searcher.segment_readers().iter().enumerate() {
       budget.check()?;
       let restricted = allowed.map(|segments| segments[ord].as_slice());
@@ -534,33 +626,28 @@ impl CompiledQuery {
         {
           continue;
         }
-        let event = if self.needs_raw {
-          let event = budget.stored(fields, searcher, DocAddress::new(ord as u32, doc))?;
-          if !self.filter.matches(&event) || !visible(&event, context.now) {
-            continue;
-          }
-          Some(event)
-        } else {
-          None
+        let fresh = |score: f32| -> Result<f32> {
+          Ok(match &created {
+            Some(created) => {
+              let created_at = created.first(doc).ok_or(Failure::UNAVAILABLE)?;
+              let age = context.now.saturating_sub(created_at) as f32;
+              score + self.ranking.freshness * (-age / (30.0 * 86_400.0)).exp2()
+            }
+            None => score,
+          })
         };
-        let Some(mut score) = tree.score(doc, event.as_ref(), true) else {
-          continue;
-        };
-        if let Some(created) = &created {
-          let created_at = created.first(doc).ok_or(Failure::UNAVAILABLE)?;
-          let age = context.now.saturating_sub(created_at) as f32;
-          score += self.ranking.freshness * (-age / (30.0 * 86_400.0)).exp2();
-        }
-        if !score.is_finite() {
-          return Err(Failure::UNAVAILABLE);
-        }
-        let score = (f64::from(score) * 1_000_000.0).round() as i64;
+        let fixed = |score: f32| (f64::from(score) * 1_000_000.0).round() as i64;
         let worst = best.peek().filter(|_| best.len() == limit).map(|hit| hit.0);
-        if worst.is_some_and(|hit| score < hit.score) {
-          continue;
-        }
-        let key_ord = keys.term_ords(doc).next().ok_or(Failure::UNAVAILABLE)?;
-        if let Some(worst) = worst.filter(|hit| score == hit.score) {
+        let key_ord = || keys.term_ords(doc).next().ok_or(Failure::UNAVAILABLE);
+        // Whether a hit with this score would be dropped at the heap
+        // minimum. Ties go to the lower ID, as in `Hit::cmp`.
+        let mut below = |score: i64| -> Result<bool> {
+          let Some(worst) = worst else {
+            return Ok(false);
+          };
+          if score != worst.score {
+            return Ok(score < worst.score);
+          }
           // The dictionary orders IDs lexically. Convert the tie breaker
           // to its segment ordinal once per change of the heap minimum.
           if tie_cutoff
@@ -573,13 +660,48 @@ impl CompiledQuery {
             ))?;
             tie_cutoff = Some((worst.admission.id, bounds));
           }
-          if let Some((_, bounds)) = &tie_cutoff
-            && !bounds.contains(&key_ord)
-          {
+          let key_ord = key_ord()?;
+          Ok(
+            tie_cutoff
+              .as_ref()
+              .is_some_and(|(_, bounds)| !bounds.contains(&key_ord)),
+          )
+        };
+        let event = if self.needs_raw {
+          if self.skip_hopeless && worst.is_some() {
+            // Once the heap is full, read the stored event only when the
+            // document could still enter the result. Raw leaves take their
+            // best case; the bound is at least the score `score` gives
+            // after the read, and rounding to the fixed scale keeps that
+            // order.
+            let Some(bound) = tree.score_bound(doc, true) else {
+              continue;
+            };
+            let bound = fresh(bound)?;
+            if bound.is_finite() && below(fixed(bound))? {
+              continue;
+            }
+          }
+          let event = budget.stored(fields, searcher, DocAddress::new(ord as u32, doc))?;
+          if !self.filter.matches(&event) || !visible(&event, context.now) {
             continue;
           }
+          Some(event)
+        } else {
+          None
+        };
+        let Some(score) = tree.score(doc, event.as_ref(), true) else {
+          continue;
+        };
+        let score = fresh(score)?;
+        if !score.is_finite() {
+          return Err(Failure::UNAVAILABLE);
         }
-        if !read(keys.ord_to_bytes(key_ord, &mut key))? {
+        let score = fixed(score);
+        if below(score)? {
+          continue;
+        }
+        if !read(keys.ord_to_bytes(key_ord()?, &mut key))? {
           return Err(Failure::UNAVAILABLE);
         }
         let id = EventId::from_bytes(
@@ -621,12 +743,12 @@ impl CompiledQuery {
     docs: &[Vec<Option<Admission>>],
     events: &crate::live::LiveEvents,
     now: u64,
+    texts: Option<&LeafTruth>,
     budget: &mut Budget,
   ) -> Result<Vec<Admission>> {
     let weight = self.candidate_weight(searcher, now)?;
-    let weighted = self
-      .needs_raw
-      .then(|| self.tree.weights(searcher, false, now))
+    let weighted = (self.needs_raw || self.percolated)
+      .then(|| self.tree.weights(searcher, false, now, texts))
       .transpose()?;
     let mut matched = Vec::new();
     let tag_checks = self.live_tag_checks();
@@ -663,6 +785,7 @@ impl CompiledQuery {
   }
 
   /// Match one prepared document using the publication's own postings.
+  #[allow(clippy::too_many_arguments)]
   pub fn live_match_at(
     &self,
     searcher: &Searcher,
@@ -670,6 +793,7 @@ impl CompiledQuery {
     event: &Event,
     size: usize,
     now: u64,
+    texts: Option<&LeafTruth>,
     budget: &mut Budget,
   ) -> Result<bool> {
     budget.check()?;
@@ -681,12 +805,12 @@ impl CompiledQuery {
     }
     budget.candidates += 1;
     budget.check()?;
-    if !self.needs_raw {
+    if !self.needs_raw && !self.percolated {
       return Ok(true);
     }
     let mut tree = self
       .tree
-      .weights(searcher, false, now)?
+      .weights(searcher, false, now, texts)?
       .for_segment(segment)?;
     self.live_raw_matches(
       &mut tree,
@@ -716,10 +840,13 @@ impl CompiledQuery {
     tag_checks: usize,
     budget: &mut Budget,
   ) -> Result<bool> {
-    // Account for both raw literals and the linear wire tag comparisons.
-    budget.raw_bytes = budget
-      .raw_bytes
-      .saturating_add(size.saturating_mul(tag_checks));
+    // Account for both raw literals and the linear wire tag comparisons. Percolated text leaves
+    // read no raw content.
+    if self.needs_raw {
+      budget.raw_bytes = budget
+        .raw_bytes
+        .saturating_add(size.saturating_mul(tag_checks));
+    }
     budget.check()?;
     Ok(self.filter.matches(event) && tree.score(doc, Some(event), true).is_some())
   }
@@ -749,15 +876,29 @@ impl Tree<Leaf> {
     match self {
       Self::And(nodes) | Self::Or(nodes) => nodes.iter().any(Self::needs_raw),
       Self::Not(child) => child.needs_raw(),
-      Self::Leaf(leaf) => matches!(leaf, Leaf::Quote(_) | Leaf::Tag(_, _)),
+      Self::Leaf(leaf) => matches!(leaf, Leaf::Quote(..) | Leaf::Tag(..)),
     }
   }
 
-  fn bound(&self, upper: bool, now: u64) -> Result<IndexQuery> {
+  fn has_text(&self) -> bool {
+    match self {
+      Self::And(nodes) | Self::Or(nodes) => nodes.iter().any(Self::has_text),
+      Self::Not(child) => child.has_text(),
+      Self::Leaf(leaf) => matches!(leaf, Leaf::Text(_)),
+    }
+  }
+
+  /// A query every matching document matches (`upper`) or that only
+  /// matching documents match (`!upper`). `narrow` is false below a NOT:
+  /// there a quote keeps the plain AllQuery bound, so every exclusion set
+  /// is the one the path before quote candidates built. Narrowed term
+  /// intersections inside Tantivy's Exclude trip a debug assertion in
+  /// RangeDocSet::seek_danger next to a date range.
+  fn bound(&self, upper: bool, narrow: bool, now: u64) -> Result<IndexQuery> {
     let bounds = |children: &[Self]| {
       children
         .iter()
-        .map(|child| child.bound(upper, now))
+        .map(|child| child.bound(upper, narrow, now))
         .collect::<Result<Vec<_>>>()
     };
     Ok(match self {
@@ -765,15 +906,19 @@ impl Tree<Leaf> {
       Self::Or(children) => union(bounds(children)?),
       Self::Not(child) => Box::new(BooleanQuery::new(vec![
         (Occur::Must, Box::new(AllQuery)),
-        (Occur::MustNot, child.bound(!upper, now)?),
+        (Occur::MustNot, child.bound(!upper, false, now)?),
       ])),
       Self::Leaf(Leaf::Word(terms)) => {
         union(terms.iter().map(|(query, _)| query.box_clone()).collect())
       }
       Self::Leaf(Leaf::Index(query)) => query.box_clone(),
       Self::Leaf(Leaf::RelativeDate(date)) => date.query(now)?,
-      Self::Leaf(Leaf::Quote(_)) if upper => Box::new(AllQuery),
+      Self::Leaf(Leaf::Quote(_, candidates)) if upper => match candidates {
+        Some(query) if narrow => query.box_clone(),
+        _ => Box::new(AllQuery),
+      },
       Self::Leaf(Leaf::Tag(_, query)) if upper => query.box_clone(),
+      Self::Leaf(Leaf::Text(_)) if upper => Box::new(AllQuery),
       Self::Leaf(_) => Box::new(EmptyQuery),
     })
   }
@@ -791,6 +936,7 @@ impl Tree<Leaf> {
     searcher: &Searcher,
     ranked: bool,
     now: u64,
+    texts: Option<&'a LeafTruth>,
   ) -> Result<Tree<Weighted<'a>>> {
     let weight = |query: &dyn Query, score| {
       let mode = if score {
@@ -803,13 +949,13 @@ impl Tree<Leaf> {
     let children = |nodes: &'a [Self]| -> Result<Vec<_>> {
       nodes
         .iter()
-        .map(|child| child.weights(searcher, ranked, now))
+        .map(|child| child.weights(searcher, ranked, now, texts))
         .collect()
     };
     Ok(match self {
       Self::And(nodes) => Tree::And(children(nodes)?),
       Self::Or(nodes) => Tree::Or(children(nodes)?),
-      Self::Not(child) => Tree::Not(Box::new(child.weights(searcher, ranked, now)?)),
+      Self::Not(child) => Tree::Not(Box::new(child.weights(searcher, ranked, now, texts)?)),
       Self::Leaf(leaf) => Tree::Leaf(match leaf {
         Leaf::Index(query) => Weighted::Index(weight(query.as_ref(), false)?),
         Leaf::RelativeDate(date) => Weighted::Index(weight(date.query(now)?.as_ref(), false)?),
@@ -819,8 +965,9 @@ impl Tree<Leaf> {
             .map(|(query, boost)| Ok((weight(query.as_ref(), ranked)?, *boost)))
             .collect::<Result<Vec<_>>>()?,
         ),
-        Leaf::Quote(value) => Weighted::Quote(value),
+        Leaf::Quote(value, _) => Weighted::Quote(value),
         Leaf::Tag(value, _) => Weighted::Tag(value),
+        Leaf::Text(id) => Weighted::Text(texts.and_then(|texts| texts.get(id))),
       }),
     })
   }
@@ -849,6 +996,7 @@ impl<'a> Tree<Weighted<'a>> {
         ),
         Weighted::Quote(value) => Matcher::Quote(value),
         Weighted::Tag(value) => Matcher::Tag(value),
+        Weighted::Text(matched) => Matcher::Text(*matched),
       }),
     })
   }
@@ -890,6 +1038,34 @@ impl Tree<Matcher<'_>> {
     }
   }
 
+  /// An upper bound of `score` for any stored event: a raw leaf counts as
+  /// matching when that helps the node, and as not matching under NOT.
+  /// Every score is non-negative, and rounded addition is monotone, so
+  /// adding a raw leaf's best case or an extra OR branch cannot lower the
+  /// sum. The bound is exact for trees without raw leaves.
+  fn score_bound(&mut self, doc: DocId, positive: bool) -> Option<f32> {
+    let is_and = matches!(self, Self::And(_));
+    match self {
+      Self::Not(child) => child.score_bound(doc, !positive),
+      Self::And(children) | Self::Or(children) => {
+        if is_and == positive {
+          children.iter_mut().try_fold(0.0, |sum, child| {
+            Some(sum + child.score_bound(doc, positive)?)
+          })
+        } else {
+          children
+            .iter_mut()
+            .filter_map(|child| child.score_bound(doc, positive))
+            .reduce(|a, b| a + b)
+        }
+      }
+      Self::Leaf(Matcher::Quote(_)) => Some(if positive { 1.0 } else { 0.0 }),
+      Self::Leaf(Matcher::Tag(_)) => Some(0.0),
+      Self::Leaf(Matcher::Text(_)) => Some(if positive { 1.0 } else { 0.0 }),
+      Self::Leaf(_) => self.score(doc, None, positive),
+    }
+  }
+
   fn score(&mut self, doc: DocId, event: Option<&Event>, positive: bool) -> Option<f32> {
     let is_and = matches!(self, Self::And(_));
     match self {
@@ -915,11 +1091,14 @@ impl Tree<Matcher<'_>> {
               matches_doc(scorer.as_mut(), doc).then(|| scorer.score() * *boost)
             })
             .reduce(f32::max),
-          Matcher::Quote(value) => event
-            .is_some_and(|e| e.content.expose().contains(*value))
+          Matcher::Quote(folded) => event
+            .is_some_and(|e| quote_matches(e.content.expose(), folded))
             .then_some(1.0),
           Matcher::Tag(value) => event
             .is_some_and(|e| e.tag_values("t").any(|tag| tag == *value))
+            .then_some(0.0),
+          Matcher::Text(matched) => event
+            .is_some_and(|e| matched.is_some_and(|ids| ids.contains(&e.id)))
             .then_some(0.0),
         };
         if positive {
@@ -947,27 +1126,34 @@ fn matches_doc(scorer: &mut dyn Scorer, doc: DocId) -> bool {
   seek(scorer, doc) == doc
 }
 
+#[derive(Clone, Copy)]
+struct CompileOptions {
+  ranking: Ranking,
+  keep_relative_dates: bool,
+  quote_candidates: bool,
+  /// Compile word and quote leaves to percolated [`Leaf::Text`].
+  text_leaves: bool,
+}
+
 fn compile(
   fields: &Fields,
   expr: &Expr,
   context: &QueryContext<'_>,
   size: &mut CompileFootprint,
-  ranking: Ranking,
-  keep_relative_dates: bool,
+  options: CompileOptions,
 ) -> Result<Option<Tree<Leaf>>> {
+  let CompileOptions {
+    ranking,
+    keep_relative_dates,
+    quote_candidates: narrow_quotes,
+    text_leaves,
+  } = options;
   size.nodes += 1;
   Ok(Some(match &expr.kind {
     ExprKind::And { children } | ExprKind::Or { children } => {
       let mut nodes = Vec::new();
       for child in children {
-        nodes.extend(compile(
-          fields,
-          child,
-          context,
-          size,
-          ranking,
-          keep_relative_dates,
-        )?);
+        nodes.extend(compile(fields, child, context, size, options)?);
       }
       match nodes.len() {
         0 => return Ok(None),
@@ -977,7 +1163,14 @@ fn compile(
       }
     }
     ExprKind::Not { child } => {
-      let Some(node) = compile(fields, child, context, size, ranking, keep_relative_dates)? else {
+      // `Tree::bound` never narrows below a NOT, so quotes there derive no
+      // terms: they would only take the query's quote-term budget and
+      // retained bytes from positive quotes.
+      let options = CompileOptions {
+        quote_candidates: false,
+        ..options
+      };
+      let Some(node) = compile(fields, child, context, size, options)? else {
         return Ok(None);
       };
       Tree::Not(Box::new(node))
@@ -989,6 +1182,10 @@ fn compile(
       let mut leaves = 1;
       let indexed = |term| Leaf::Index(term_query(term, false));
       let node = match predicate {
+        Predicate::Word(value) | Predicate::Quote(value) if text_leaves => {
+          size.literals += value.len();
+          Leaf::Text(argus_os::leaf_id(value))
+        }
         Predicate::Word(value) => {
           let (terms, count, bytes) = word(fields, value, expr.span, ranking)?;
           leaves = count;
@@ -996,8 +1193,12 @@ fn compile(
           Leaf::Word(terms)
         }
         Predicate::Quote(value) => {
-          size.literals += value.len();
-          Leaf::Quote(value.clone())
+          let folded = fold_quote(value);
+          size.literals += folded.len();
+          let candidates = narrow_quotes
+            .then(|| quote_candidates(fields, value, size))
+            .flatten();
+          Leaf::Quote(folded, candidates)
         }
         Predicate::From(author) => {
           let key = match author {
@@ -1059,6 +1260,90 @@ fn compile(
 }
 
 type Variants = Vec<(IndexQuery, f32)>;
+
+/// The most terms one quote adds to the candidate query, and the most all
+/// quotes of a query add together. Any subset of the required terms is
+/// still a sound bound, so a quote keeps its most selective terms and a
+/// quote past the query cap keeps fewer or none. These terms are not
+/// leaves: MAX_LEAVES counts what a query asks for, and these are derived.
+const MAX_QUOTE_TERMS: usize = 16;
+const MAX_QUERY_QUOTE_TERMS: usize = 64;
+
+/// Retained bytes per copy of a quote candidate term, beyond its text
+/// (charged as a literal). A copy is a boxed TermQuery (a Term's Vec and
+/// its heap block, the record option, the Box allocation) plus its
+/// (Occur, Box<dyn Query>) slot in the intersection, with allocator size
+/// classes and Vec growth: about 100 bytes, rounded up. The leaf and the
+/// candidate query each hold a copy.
+const QUOTE_TERM_BYTES: usize = 128;
+
+/// A query every document that the quote `value` matches also matches.
+/// See `argus_text::quote_terms` for why each term is required. text_cjk
+/// is only filled for content with a CJK character after normalization; a
+/// required CJK gram is itself such a character in that content, so the
+/// field is filled wherever the gram is required.
+///
+/// The grams of a CJK run have consecutive positions, but the query ANDs
+/// them instead of using a phrase, so it ignores their order and spacing:
+/// Tantivy's phrase scorer asserts that it is never asked for an earlier
+/// document, which an exclusion set does. A document with all the bigrams
+/// of a quote apart or out of order is rare, and verification drops it.
+///
+/// The index gives no document frequencies at compile time, so terms are
+/// ranked by a fixed heuristic: words and grams with a kanji, hangul or
+/// other non-kana character first, then kana-only grams (kana are few
+/// and common); within each, longer first, by characters.
+fn quote_candidates(
+  fields: &Fields,
+  value: &str,
+  size: &mut CompileFootprint,
+) -> Option<IndexQuery> {
+  let terms = quote_terms(value);
+  let kana_only = |text: &str| {
+    text
+      .chars()
+      .all(|c| matches!(c, '\u{3041}'..='\u{309f}' | '\u{30fc}'))
+  };
+  let mut chosen: Vec<(Field, String)> = terms
+    .cjk
+    .into_iter()
+    .flatten()
+    .map(|text| (fields.text_cjk, text))
+    .chain(terms.words.into_iter().map(|text| (fields.text_std, text)))
+    .collect();
+  if chosen.is_empty() {
+    // Symbols are frequent; use them only when nothing else is required.
+    chosen = terms
+      .symbols
+      .into_iter()
+      .map(|text| (fields.text_std, text))
+      .collect();
+  }
+  // Tantivy drops longer tokens at indexing time.
+  chosen.retain(|(_, text)| text.len() <= tantivy::tokenizer::MAX_TOKEN_LEN);
+  chosen.sort_unstable_by_key(|(field, text)| {
+    (
+      kana_only(text),
+      std::cmp::Reverse(text.chars().count()),
+      text.clone(),
+      *field == fields.text_std,
+    )
+  });
+  chosen.dedup();
+  let room = MAX_QUERY_QUOTE_TERMS - size.quote_terms;
+  chosen.truncate(MAX_QUOTE_TERMS.min(room));
+  size.quote_terms += chosen.len();
+  // The leaf and the candidate query each keep the terms.
+  size.literals += 2 * chosen.iter().map(|(_, text)| text.len()).sum::<usize>();
+  (!chosen.is_empty()).then(|| {
+    intersection(
+      chosen
+        .into_iter()
+        .map(|(field, text)| term_query(Term::from_field_text(field, &text), false))
+        .collect(),
+    )
+  })
+}
 
 fn word(
   fields: &Fields,
@@ -1312,6 +1597,7 @@ mod tests {
               &event,
               10,
               now,
+              None,
               &mut budget
             )
             .unwrap(),
@@ -1320,6 +1606,86 @@ mod tests {
         );
       }
     }
+  }
+
+  /// Word and quote leaves of a percolated subscription take their truth from the percolator;
+  /// NOT, OR, attributes, dates and the wire filter are evaluated as in the tantivy path.
+  #[test]
+  fn percolated_leaves_feed_the_tree() {
+    let fields = Fields::default();
+    let cat = event("猫 だけ", 1, 100, &[&["t", "x"]]);
+    let both = event("猫 と 犬", 1, 100, &[]);
+    let other_kind = event("猫 kind 42", 42, 100, &[]);
+    let events = [cat.clone(), both.clone(), other_kind.clone()];
+    let searcher = searcher(&fields, &events);
+    let keys = Keys::new();
+    let context = QueryContext {
+      now: 200,
+      keys: &keys,
+    };
+    // The percolator says: 猫 matches all three, "犬" matches `both`, "missing" nothing.
+    let truth: LeafTruth = [
+      (
+        argus_os::leaf_id("猫"),
+        HashSet::from([cat.id, both.id, other_kind.id]),
+      ),
+      (argus_os::leaf_id("犬"), HashSet::from([both.id])),
+    ]
+    .into_iter()
+    .collect();
+    let matches = |query: &str, wire: Filter, texts: Option<&LeafTruth>| {
+      let query = argus_query::parse(query).unwrap();
+      let compiled =
+        CompiledQuery::percolated_subscription(&fields, &query, wire, &context).unwrap();
+      assert!(compiled.percolated);
+      (0..events.len())
+        .filter(|&doc| {
+          let mut budget = Budget::new(Instant::now() + Duration::from_secs(5));
+          let matched = compiled
+            .live_match_at(
+              &searcher,
+              DocAddress::new(0, doc as u32),
+              &events[doc],
+              1 << 30,
+              200,
+              texts,
+              &mut budget,
+            )
+            .unwrap();
+          // Percolated text reads no raw content.
+          assert_eq!(budget.raw_bytes, 0);
+          matched
+        })
+        .map(|doc| events[doc].id)
+        .collect::<BTreeSet<_>>()
+    };
+    let ids = |events: &[&Event]| events.iter().map(|e| e.id).collect::<BTreeSet<_>>();
+    let all = Filter::default();
+    assert_eq!(
+      matches("猫", all.clone(), Some(&truth)),
+      ids(&[&cat, &both, &other_kind])
+    );
+    assert_eq!(
+      matches("猫 -犬 kind:1", all.clone(), Some(&truth)),
+      ids(&[&cat])
+    );
+    assert_eq!(
+      matches("\"犬\" OR kind:42", all.clone(), Some(&truth)),
+      ids(&[&both, &other_kind])
+    );
+    assert_eq!(
+      matches("missing OR 犬", all.clone(), Some(&truth)),
+      ids(&[&both])
+    );
+    assert_eq!(
+      matches("猫 since:2026-12-05", all.clone(), Some(&truth)),
+      ids(&[])
+    );
+    let mut kinds = Filter::default();
+    kinds.kinds = Some(vec![42]);
+    assert_eq!(matches("猫", kinds, Some(&truth)), ids(&[&other_kind]));
+    // Without the percolate result nothing matches (the step fails instead, see live.rs).
+    assert_eq!(matches("猫", all, None), ids(&[]));
   }
 
   fn result(
@@ -1482,7 +1848,7 @@ mod tests {
     for (input, literal) in [("\"雪が降\"", "雪が降"), ("\"Rust\"", "Rust")] {
       let oracle: Vec<_> = events
         .iter()
-        .filter(|e| e.content.expose().contains(literal))
+        .filter(|e| argus_text::quote_matches(e.content.expose(), &argus_text::fold_quote(literal)))
         .collect();
       assert_ids(&searcher, input, &oracle);
     }

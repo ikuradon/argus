@@ -42,7 +42,12 @@ enum Coding {
 
 /// `Accept-Encoding` selection: q values, `*`, several header lines, `identity;q=0`.
 /// `None` means that no representation is acceptable (406).
+#[cfg(test)]
 fn choose(headers: &HeaderMap, asset: &Asset) -> Option<Coding> {
+  choose_from(headers, asset.br.is_some(), asset.gz.is_some())
+}
+
+fn choose_from(headers: &HeaderMap, has_br: bool, has_gz: bool) -> Option<Coding> {
   let mut br = None;
   let mut gzip = None;
   let mut identity = None;
@@ -77,12 +82,12 @@ fn choose(headers: &HeaderMap, asset: &Asset) -> Option<Coding> {
   if !present {
     return Some(Coding::Identity);
   }
-  let br_q = if asset.br.is_some() {
+  let br_q = if has_br {
     br.or(star).unwrap_or(0.0)
   } else {
     0.0
   };
-  let gz_q = if asset.gz.is_some() {
+  let gz_q = if has_gz {
     gzip.or(star).unwrap_or(0.0)
   } else {
     0.0
@@ -186,8 +191,10 @@ pub(crate) fn csp(public_origin: Option<&str>) -> Result<String, String> {
     connect.push_str(&ws_origin(origin)?);
     upgrade = origin.starts_with("https:");
   }
+  // `img-src https:`: avatars, banners and image previews load from the authors' own image hosts
+  // (the reader can turn them off). Nothing else is loaded from elsewhere.
   let mut policy = format!(
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; \
          font-src 'none'; connect-src {connect}; base-uri 'none'; form-action 'none'; \
          frame-ancestors 'none'; object-src 'none'; manifest-src 'none'; worker-src 'none'"
   );
@@ -195,6 +202,47 @@ pub(crate) fn csp(public_origin: Option<&str>) -> Result<String, String> {
     policy.push_str("; upgrade-insecure-requests");
   }
   Ok(policy)
+}
+
+/// Where `index.html` holds the link-preview tags that need the absolute public origin.
+const OG_MARKER: &str = "<!--argus:og-->";
+
+fn html_attribute(text: &str) -> String {
+  text
+    .replace('&', "&amp;")
+    .replace('"', "&quot;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;")
+}
+
+/// `index.html` with `og:url` and `og:image` filled from the public origin (already validated by
+/// `ws_origin`), and its ETag. `None` when the page has no marker (the stub). The page is small, so
+/// this one representation is sent uncompressed: nothing is compressed at run time.
+fn index_for_origin(html: &[u8], origin: &str) -> Option<(Bytes, String)> {
+  use sha2::{Digest, Sha256};
+  let text = std::str::from_utf8(html).ok()?;
+  if !text.contains(OG_MARKER) {
+    return None;
+  }
+  let origin = html_attribute(origin);
+  let tags = format!(
+    "<meta property=\"og:url\" content=\"{origin}/\" />\n    \
+     <meta property=\"og:image\" content=\"{origin}/og.jpg\" />\n    \
+     <meta property=\"og:image:width\" content=\"1200\" />\n    \
+     <meta property=\"og:image:height\" content=\"630\" />"
+  );
+  let page = text.replacen(OG_MARKER, &tags, 1);
+  let digest = Sha256::digest(page.as_bytes());
+  let etag = digest
+    .iter()
+    .take(8)
+    .fold(String::from("\"o"), |mut out, byte| {
+      use std::fmt::Write as _;
+      let _ = write!(out, "{byte:02x}");
+      out
+    })
+    + "\"";
+  Some((Bytes::from(page), etag))
 }
 
 pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>) -> Served {
@@ -205,16 +253,36 @@ pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>
   let Some(asset) = ASSETS.iter().find(|asset| asset.path == wanted) else {
     return Served::NotFound;
   };
-  let Some(coding) = choose(headers, asset) else {
-    return Served::NotAcceptable;
-  };
-  let rep = match coding {
-    Coding::Br => asset.br.as_ref().unwrap_or(&asset.identity),
-    Coding::Gzip => asset.gz.as_ref().unwrap_or(&asset.identity),
-    Coding::Identity => &asset.identity,
-  };
   let Ok(policy) = csp(public_origin) else {
     return Served::NotFound;
+  };
+  // The page with the absolute link-preview tags, when there is a public origin.
+  let page = public_origin
+    .filter(|_| wanted == "/index.html")
+    .and_then(|origin| index_for_origin(asset.identity.bytes, origin));
+  let compressed = page.is_none();
+  let Some(coding) = choose_from(
+    headers,
+    compressed && asset.br.is_some(),
+    compressed && asset.gz.is_some(),
+  ) else {
+    return Served::NotAcceptable;
+  };
+  let (etag, body, encoding): (&str, Bytes, Option<&'static str>) = match (&page, coding) {
+    (Some((body, etag)), _) => (etag.as_str(), body.clone(), None),
+    (None, Coding::Br) if asset.br.is_some() => {
+      let rep = asset.br.as_ref().unwrap_or(&asset.identity);
+      (rep.etag, Bytes::from_static(rep.bytes), Some("br"))
+    }
+    (None, Coding::Gzip) if asset.gz.is_some() => {
+      let rep = asset.gz.as_ref().unwrap_or(&asset.identity);
+      (rep.etag, Bytes::from_static(rep.bytes), Some("gzip"))
+    }
+    (None, _) => (
+      asset.identity.etag,
+      Bytes::from_static(asset.identity.bytes),
+      None,
+    ),
   };
   let vary = if path == "/" {
     "Accept, Accept-Encoding"
@@ -228,34 +296,36 @@ pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>
   };
   let mut builder = Response::builder()
     .header(header::CACHE_CONTROL, cache)
-    .header(header::ETAG, rep.etag)
+    .header(header::ETAG, etag)
     .header(header::VARY, vary)
     .header(header::CONTENT_SECURITY_POLICY, policy)
     .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
     .header(header::REFERRER_POLICY, "no-referrer")
     .header("cross-origin-opener-policy", "same-origin")
-    .header("cross-origin-resource-policy", "same-origin")
+    // The link preview image is loaded by other sites' pages (Nostr web clients show it from here).
+    .header(
+      "cross-origin-resource-policy",
+      if path == "/og.jpg" {
+        "cross-origin"
+      } else {
+        "same-origin"
+      },
+    )
     .header(
       "permissions-policy",
       "camera=(), microphone=(), geolocation=(), interest-cohort=()",
     );
-  let not_modified = matches_etag(headers, rep.etag);
+  let not_modified = matches_etag(headers, etag);
   if !not_modified {
     builder = builder.header(header::CONTENT_TYPE, asset.mime);
-    match coding {
-      Coding::Br if asset.br.is_some() => {
-        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
-      }
-      Coding::Gzip if asset.gz.is_some() => {
-        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-      }
-      _ => {}
+    if let Some(encoding) = encoding {
+      builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
     }
   }
   let (status, body) = if not_modified {
     (StatusCode::NOT_MODIFIED, Bytes::new())
   } else {
-    (StatusCode::OK, Bytes::from_static(rep.bytes))
+    (StatusCode::OK, body)
   };
   match builder.status(status).body(Full::new(body)) {
     Ok(reply) => Served::Reply(reply),
@@ -421,9 +491,37 @@ mod tests {
   }
 
   #[test]
+  fn index_gets_absolute_preview_tags_only_with_a_public_origin() {
+    let html = b"<head>\n    <!--argus:og-->\n</head>";
+    let (page, etag) = index_for_origin(html, "https://search.example").unwrap();
+    let page = std::str::from_utf8(&page).unwrap();
+    assert!(
+      page.contains("<meta property=\"og:image\" content=\"https://search.example/og.jpg\" />")
+    );
+    assert!(page.contains("<meta property=\"og:url\" content=\"https://search.example/\" />"));
+    assert!(!page.contains("argus:og"));
+    assert!(etag.starts_with("\"o") && etag.ends_with('"') && etag.len() == 19);
+    // another origin, another page and tag
+    let (_, other) = index_for_origin(html, "https://other.example").unwrap();
+    assert_ne!(etag, other);
+    // attribute text is escaped even though ws_origin never lets such an origin through
+    let (odd, _) = index_for_origin(html, "https://a.example\"><script>").unwrap();
+    assert!(
+      std::str::from_utf8(&odd)
+        .unwrap()
+        .contains("a.example&quot;&gt;&lt;script&gt;/og.jpg")
+    );
+    // no marker (the stub): nothing to fill
+    assert!(index_for_origin(b"<p>stub</p>", "https://search.example").is_none());
+  }
+
+  #[test]
   fn csp_has_no_inline_or_external_sources() {
     let local = csp(None).unwrap();
     assert!(local.contains("connect-src 'self';"));
+    // remote images over https only; scripts, styles, fonts and connections stay same-origin
+    assert!(local.contains("img-src 'self' data: https:;"));
+    assert!(!local.contains("http:") && !local.contains('*'));
     assert!(!local.contains("unsafe-"));
     assert!(!local.contains("upgrade-insecure-requests"));
     let public = csp(Some("https://search.example")).unwrap();

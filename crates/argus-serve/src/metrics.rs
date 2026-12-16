@@ -49,6 +49,12 @@ pub(crate) struct Metrics {
   pub candidate: Histogram,
   pub raw_bytes: Histogram,
   http_stage: HistogramVec,
+  pub search_backend: IntGaugeVec,
+  pub os_errors: IntCounterVec,
+  pub os_dropped_hits: IntCounter,
+  pub os_overfetch_pages: IntCounter,
+  pub os_rejected_documents: IntCounter,
+  pub mirror_behind: IntGauge,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -153,6 +159,7 @@ impl Metrics {
       "compile",
       "date_candidates",
       "enqueue",
+      "percolate",
     ] {
       live_stages.with_label_values(&[stage]);
     }
@@ -270,8 +277,52 @@ impl Metrics {
       ]),
       &["class", "generation", "stage"],
     )?;
+    let search_backend = IntGaugeVec::new(
+      opts(
+        "search_backend_info",
+        "The configured search backend (1 for the active one)",
+      ),
+      &["backend"],
+    )?;
+    let os_errors = IntCounterVec::new(
+      opts("os_errors_total", "Failed OpenSearch requests by kind"),
+      &["kind"],
+    )?;
+    for kind in [
+      "url",
+      "unreachable",
+      "timeout",
+      "status",
+      "decode",
+      "incomplete",
+      "sentinel",
+    ] {
+      os_errors.with_label_values(&[kind]);
+    }
+    let os_dropped_hits = IntCounter::with_opts(opts(
+      "os_dropped_hits_total",
+      "OpenSearch hits dropped by the recheck in the pinned generation",
+    ))?;
+    let os_overfetch_pages = IntCounter::with_opts(opts(
+      "os_overfetch_pages_total",
+      "Extra OpenSearch pages fetched because rechecks dropped hits",
+    ))?;
+    let os_rejected_documents = IntCounter::with_opts(opts(
+      "os_rejected_documents_total",
+      "Live documents OpenSearch could not percolate (taken as matching no leaves)",
+    ))?;
+    let mirror_behind = IntGauge::with_opts(opts(
+      "mirror_behind",
+      "1 while the OpenSearch mirror is unknown, of another store or behind the lag limit",
+    ))?;
     for collector in [
-      Box::new(queries.clone()) as Box<dyn prometheus::core::Collector>,
+      Box::new(search_backend.clone()) as Box<dyn prometheus::core::Collector>,
+      Box::new(os_errors.clone()),
+      Box::new(os_dropped_hits.clone()),
+      Box::new(os_overfetch_pages.clone()),
+      Box::new(os_rejected_documents.clone()),
+      Box::new(mirror_behind.clone()),
+      Box::new(queries.clone()),
       Box::new(query.clone()),
       Box::new(initial_wait.clone()),
       Box::new(initial_processing.clone()),
@@ -351,6 +402,12 @@ impl Metrics {
       candidate,
       raw_bytes,
       http_stage,
+      search_backend,
+      os_errors,
+      os_dropped_hits,
+      os_overfetch_pages,
+      os_rejected_documents,
+      mirror_behind,
     })
   }
 

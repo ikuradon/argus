@@ -9,7 +9,10 @@ const walk = (d) =>
     const p = join(d, n);
     return statSync(p).isDirectory() ? walk(p) : [p];
   });
-const files = walk(dist).filter((f) => !/\.(br|gz)$/.test(f) && !f.endsWith('manifest.tsv') && !f.endsWith('.gitkeep'));
+const all = walk(dist).filter((f) => !/\.(br|gz)$/.test(f) && !f.endsWith('manifest.tsv') && !f.endsWith('.gitkeep'));
+// The touch icon and the link-preview image are never loaded by the page itself: own budget.
+const IMAGE = /\.(png|jpg)$/;
+const files = all.filter((f) => !IMAGE.test(f));
 const gz = (f) => gzipSync(readFileSync(f), { level: 9 }).length;
 const html = readFileSync(join(dist, 'index.html'), 'utf8');
 const startup = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => join(dist, m[1]));
@@ -23,6 +26,7 @@ const report = {
   all_js_gzip: sum(files.filter((f) => f.endsWith('.js'))),
   css_gzip: sum(files.filter((f) => f.endsWith('.css'))),
   all_assets_gzip: sum(files),
+  images_bytes: all.filter((f) => IMAGE.test(f)).reduce((n, f) => n + statSync(f).size, 0),
   embedded_bytes_identity_br_gz: embedded
 };
 const BUDGET = {
@@ -31,6 +35,7 @@ const BUDGET = {
   all_js_gzip: 120 * 1024,
   css_gzip: 15 * 1024,
   all_assets_gzip: 140 * 1024,
+  images_bytes: 96 * 1024,
   embedded_bytes_identity_br_gz: 1.5 * 1024 * 1024
 };
 let failed = false;

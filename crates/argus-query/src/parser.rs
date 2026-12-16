@@ -3,7 +3,7 @@ use url::Host;
 
 use crate::{
   Author, Expr, ExprKind, MAX_BYTES, MAX_SCALARS, Media, Mode, Nip05, ParsedQuery, Predicate,
-  QueryError, Reference, Span,
+  QueryError, Reference, Sort, Span,
 };
 
 const MAX_OPERATORS: usize = 5;
@@ -17,6 +17,7 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
   let ast = parse_tree(input)?;
   let mut modes = 0;
   let mut live = None;
+  let mut sort = None;
   visit(&ast, true, &mut |predicate, span, mode_allowed| {
     if let Some(warning) = predicate.warning()
       && !warnings.contains(&warning)
@@ -42,6 +43,14 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
           span,
         });
       }
+    }
+    if let Predicate::Sort(value) = predicate
+      && (!mode_allowed || sort.replace(*value).is_some())
+    {
+      return Err(QueryError {
+        code: "invalid_sort_placement",
+        span,
+      });
     }
     if let Predicate::Live(value) = predicate
       && (!mode_allowed || live.replace(*value).is_some())
@@ -73,6 +82,7 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
     warnings,
     nip05,
     live,
+    sort,
   })
 }
 
@@ -449,6 +459,7 @@ fn known_key(key: &str) -> bool {
       | "sentiment"
       | "domain"
       | "mode"
+      | "sort"
       | "live"
   )
 }
@@ -481,6 +492,11 @@ fn field(key: &str, value: String) -> std::result::Result<Predicate, &'static st
     "mode" => Predicate::Mode(match value.as_str() {
       "keyword" => Mode::Keyword,
       "hybrid" | "semantic" => return Err("unsupported_mode"),
+      _ => return Err(INVALID),
+    }),
+    "sort" => Predicate::Sort(match value.as_str() {
+      "newest" => Sort::Newest,
+      "relevance" => Sort::Relevance,
       _ => return Err(INVALID),
     }),
     _ => return Err(INVALID),

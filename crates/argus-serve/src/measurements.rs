@@ -118,7 +118,12 @@ fn fixed_corpus_keyword_pool_and_exact_recall() {
         } else {
           q.q.trim_matches('"')
         };
-        if event.content.expose().contains(literal) {
+        let found = if exact(&q.id) {
+          argus_text::quote_matches(event.content.expose(), &argus_text::fold_quote(literal))
+        } else {
+          event.content.expose().contains(literal)
+        };
+        if found {
           oracle
             .entry(q.id.as_str())
             .or_insert_with(HashSet::new)
@@ -255,27 +260,26 @@ fn two_million_document_quote_budget() {
   }
   let fields = Fields::default();
   let source = open(&root.join("corpus/snapshots"), &fields);
-  let target = root.join("stress/snapshots");
-  fs::create_dir_all(target.join("1")).unwrap();
-  let index = Index::create_in_dir(target.join("1"), fields.schema.clone()).unwrap();
-  fields.register(&index).unwrap();
-  let mut writer = index
-    .writer_with_num_threads::<IndexDocument>(4, 192_000_000)
-    .unwrap();
-  writer.set_merge_policy(Box::new(NoMergePolicy));
+  let now = unix_now();
+  let corpus: Vec<_> = addresses(&source.searcher)
+    .map(|address| {
+      fields
+        .stored_indexed_event(&source.searcher, address)
+        .unwrap()
+    })
+    .filter(|indexed| visible(&indexed.event, now))
+    .collect();
   let secp = Secp256k1::new();
   let signing = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array([37; 32]).unwrap());
-  let mut count = 0;
-  let now = unix_now();
-  for copy in 0.. {
-    for address in addresses(&source.searcher) {
-      let mut indexed = fields
-        .stored_indexed_event(&source.searcher, address)
-        .unwrap();
-      let event = &mut indexed.event;
-      if !visible(event, now) {
-        continue;
-      }
+  let target = root.join("stress/snapshots");
+  let count = build_copies(
+    &fields,
+    &corpus,
+    &target,
+    2_000_000,
+    4,
+    192_000_000,
+    |event, copy| {
       // Preserve searchable text and raw tags. Distinguish copies with a
       // trailing tag and sign them in the synthetic series.
       event.tags.push(vec![
@@ -290,23 +294,64 @@ fn two_million_document_quote_budget() {
           .sign_schnorr_no_aux_rand(event.id.as_bytes(), &signing)
           .to_byte_array(),
       );
-      count += 1;
+    },
+  );
+  let snapshot = open(&target, &fields);
+  assert_eq!(snapshot.searcher.num_docs(), count);
+  let question = Question {
+    id: "wide".into(),
+    q: "\"の\"".into(),
+  };
+  let keys = Keys::new();
+  let (hits, sample) = evaluate(
+    &fields,
+    &snapshot,
+    &question,
+    Ranking::default(),
+    &QueryContext { now, keys: &keys },
+  );
+  fs::write(root.join("quotation-2m.json"), format!("{sample:#}\n")).unwrap();
+  assert!(hits.is_none());
+  assert_eq!(sample["result"], Failure::EXPENSIVE.code);
+}
+
+/// Write `count` documents, cycling through copies of `corpus`, into a new
+/// generation `target/1` and select it. `adapt` makes each copy distinct.
+fn build_copies(
+  fields: &Fields,
+  corpus: &[argus_rules::IndexedEvent],
+  target: &Path,
+  count: u64,
+  threads: usize,
+  heap: usize,
+  mut adapt: impl FnMut(&mut argus_nostr::Event, u64),
+) -> u64 {
+  assert!(!corpus.is_empty());
+  fs::create_dir_all(target.join("1")).unwrap();
+  let index = Index::create_in_dir(target.join("1"), fields.schema.clone()).unwrap();
+  fields.register(&index).unwrap();
+  let mut writer = index
+    .writer_with_num_threads::<IndexDocument>(threads, heap)
+    .unwrap();
+  writer.set_merge_policy(Box::new(NoMergePolicy));
+  let mut written = 0;
+  'copies: for copy in 0.. {
+    for source in corpus {
+      let mut indexed = source.clone();
+      adapt(&mut indexed.event, copy);
+      written += 1;
       writer
-        .add_document(fields.document(&indexed, count, count).unwrap())
+        .add_document(fields.document(&indexed, written, written).unwrap())
         .unwrap();
-      if count == 2_000_000 {
-        break;
+      if written == count {
+        break 'copies;
       }
     }
-    println!("stress index documents: {count}");
-    assert_ne!(count, 0);
-    if count == 2_000_000 {
-      break;
-    }
+    println!("stress index documents: {written}");
   }
   let payload = CommitPayload {
     batch: 1,
-    max_seq: count,
+    max_seq: written,
     store_id: Some("stress-fixture".into()),
     ..CommitPayload::default()
   };
@@ -323,23 +368,7 @@ fn two_million_document_quote_budget() {
     .unwrap();
   }
   fs::write(target.join("CURRENT"), "1\n").unwrap();
-  let snapshot = open(&target, &fields);
-  assert_eq!(snapshot.searcher.num_docs(), 2_000_000);
-  let question = Question {
-    id: "wide".into(),
-    q: "\"の\"".into(),
-  };
-  let keys = Keys::new();
-  let (hits, sample) = evaluate(
-    &fields,
-    &snapshot,
-    &question,
-    Ranking::default(),
-    &QueryContext { now, keys: &keys },
-  );
-  fs::write(root.join("quotation-2m.json"), format!("{sample:#}\n")).unwrap();
-  assert!(hits.is_none());
-  assert_eq!(sample["result"], Failure::EXPENSIVE.code);
+  written
 }
 
 #[test]
@@ -379,6 +408,7 @@ fn matching_a_and_b_on_the_same_two_million_document_snapshots() {
               Arc::new(QuerySet {
                 filters: vec![filter],
                 _memory: None,
+                _leaves: None,
               }),
             )
           })
@@ -658,4 +688,424 @@ fn measure_disk(
       (*number, admitted.clone())
     })
     .collect()
+}
+
+// Quote candidates on a full-size-shape index. Opt-in like the S3
+// measurements. ARGUS_QUOTE_BENCH_DIR holds the generation; build it with
+// ARGUS_QUOTE_BENCH_CORPUS (events.jsonl.zst) and ARGUS_QUOTE_BENCH_BUILD=1,
+// then measure with ARGUS_QUOTE_BENCH_MEASURE=1. Run the measurement under
+// `taskset` to model the serve CPU limit.
+
+fn bench_dir(step: &str) -> Option<PathBuf> {
+  let dir = std::env::var_os("ARGUS_QUOTE_BENCH_DIR").map(PathBuf::from)?;
+  std::env::var_os(step).is_some().then_some(dir)
+}
+
+fn env_number(name: &str, default: u64) -> u64 {
+  std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
+
+/// The eval corpus as indexable events, in file order.
+fn bench_corpus(now: u64) -> Vec<argus_rules::IndexedEvent> {
+  use std::io::BufRead;
+  let path = std::env::var_os("ARGUS_QUOTE_BENCH_CORPUS").expect("ARGUS_QUOTE_BENCH_CORPUS");
+  let reader = std::io::BufReader::new(zstd::Decoder::new(fs::File::open(path).unwrap()).unwrap());
+  reader
+    .lines()
+    .map(|line| argus_nostr::Event::from_json(line.unwrap().as_bytes(), 1 << 20).unwrap())
+    .filter(|event| argus_rules::is_indexed_kind(event.kind) && visible(event, now))
+    .map(|event| argus_rules::IndexedEvent {
+      event,
+      sources: [argus_nostr::Sensitive::new("quote-bench".into())].into(),
+      judge_version: 1,
+      annotations: Default::default(),
+    })
+    .collect()
+}
+
+#[test]
+fn quote_bench_build() {
+  let Some(dir) = bench_dir("ARGUS_QUOTE_BENCH_BUILD") else {
+    return;
+  };
+  let fields = Fields::default();
+  let now = unix_now();
+  let corpus = bench_corpus(now);
+  let count = env_number("ARGUS_QUOTE_BENCH_DOCS", 9_600_000);
+  let threads = env_number("ARGUS_QUOTE_BENCH_THREADS", 8) as usize;
+  let started = Instant::now();
+  // Copies keep the text, tags and authors, and differ by a trailing tag
+  // and the recomputed ID. Signatures are not recomputed: serve never
+  // verifies a stored event, and the stored size is unchanged.
+  let written = build_copies(
+    &fields,
+    &corpus,
+    &dir.join("snapshots"),
+    count,
+    threads,
+    threads * 500_000_000,
+    |event, copy| {
+      event.tags.push(vec![
+        "argus-load".into(),
+        event.id.to_hex(),
+        format!("{copy}"),
+      ]);
+      event.id = event.compute_id();
+    },
+  );
+  let seconds = started.elapsed().as_secs_f64();
+  let snapshot = open(&dir.join("snapshots"), &fields);
+  let summary = json!({
+    "corpus_events": corpus.len(),
+    "documents": snapshot.searcher.num_docs(),
+    "written": written,
+    "segments": snapshot.searcher.segment_readers().len(),
+    "threads": threads,
+    "build_seconds": seconds,
+    "built_at": now,
+  });
+  println!("{summary:#}");
+  fs::write(dir.join("build.json"), format!("{summary:#}\n")).unwrap();
+}
+
+/// Evict the generation's files from the page cache. The caller must not
+/// keep them mapped.
+fn evict(dir: &Path) {
+  use std::os::fd::AsRawFd;
+  for entry in fs::read_dir(dir).unwrap() {
+    let path = entry.unwrap().path();
+    if path.is_dir() {
+      evict(&path);
+    } else if let Ok(file) = fs::File::open(&path) {
+      // SAFETY: a valid descriptor; the advice does not change data.
+      let status =
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+      assert_eq!(status, 0);
+    }
+  }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+  let rank = ((sorted.len() as f64 * p).ceil() as usize).clamp(1, sorted.len());
+  sorted[rank - 1]
+}
+
+#[test]
+fn quote_bench_measure() {
+  let Some(dir) = bench_dir("ARGUS_QUOTE_BENCH_MEASURE") else {
+    return;
+  };
+  let fields = Fields::default();
+  let runs = env_number("ARGUS_QUOTE_BENCH_RUNS", 20) as usize;
+  let label = std::env::var("ARGUS_QUOTE_BENCH_LABEL").unwrap_or_else(|_| "run".into());
+  let only = std::env::var("ARGUS_QUOTE_BENCH_QUERIES").ok();
+  let modes: Vec<String> = std::env::var("ARGUS_QUOTE_BENCH_MODES")
+    .unwrap_or_else(|_| "warm,cold".into())
+    .split(',')
+    .map(str::to_owned)
+    .collect();
+  let now = unix_now();
+  let keys = Keys::new();
+  let context = QueryContext { now, keys: &keys };
+  let words = [
+    "Argus",
+    "ずんだもん",
+    "yabu.me",
+    "今日は寒い",
+    "おはようございます",
+  ];
+  let mut queries: Vec<String> = words.iter().map(|w| format!("\"{w}\"")).collect();
+  queries.extend(words.iter().map(|w| (*w).to_owned()));
+  queries.extend(["\"おはよう\"", "\"の\"", "nostr", "です"].map(str::to_owned));
+  // Round 1: case, width, kana and spaces fold, and a quote below two NOTs.
+  queries.extend(
+    [
+      "\"Nostr\"",
+      "\"ＮＯＳＴＲ\"",
+      "kind:1 -(-\"おはようございます\")",
+      "\"ズンダモン\"",
+      "\"今日は 寒い\"",
+    ]
+    .map(str::to_owned),
+  );
+  if let Some(only) = &only {
+    let wanted: Vec<usize> = only.split(',').map(|n| n.parse().unwrap()).collect();
+    queries = wanted.into_iter().map(|n| queries[n].clone()).collect();
+  }
+  let root = dir.join("snapshots");
+  let generation = root.join("1");
+  let mut snapshot = Some(open(&root, &fields));
+  let mut samples = Vec::new();
+  let mut table = Vec::new();
+  for path in ["before", "after"] {
+    for query in &queries {
+      let parsed = argus_query::parse(query).unwrap();
+      for (mode, limit) in modes.iter().flat_map(|mode| {
+        let limits: &[usize] = if mode == "cold" { &[200] } else { &[200, 20] };
+        limits.iter().map(move |limit| (mode.clone(), *limit))
+      }) {
+        let mut seconds = Vec::new();
+        let mut last = json!(null);
+        // One unmeasured run warms the cache for the warm series.
+        for run in 0..runs + usize::from(mode == "warm") {
+          if mode == "cold" {
+            // Unmap the old generation before the eviction.
+            drop(snapshot.take());
+            evict(&generation);
+            snapshot = Some(open(&root, &fields));
+          }
+          let searcher = &snapshot.as_ref().unwrap().searcher;
+          let started = Instant::now();
+          let mut budget = Budget::new(started + Duration::from_secs(5));
+          let compiled = if path == "before" {
+            CompiledQuery::all_candidates(
+              &fields,
+              &parsed,
+              Filter::default(),
+              &context,
+              Ranking::default(),
+              false,
+            )
+          } else {
+            CompiledQuery::new(&fields, &parsed, Filter::default(), &context)
+          }
+          .unwrap();
+          let result = compiled.search(&fields, searcher, &context, limit, true, &mut budget);
+          let elapsed = started.elapsed().as_secs_f64();
+          let sample = json!({
+            "label": label, "path": path, "query": query, "mode": mode, "limit": limit,
+            "run": run, "seconds": elapsed, "candidates": budget.candidates,
+            "stored_reads": budget.stored_reads, "raw_bytes": budget.raw_bytes,
+            "results": result.as_ref().map_or(0, Vec::len),
+            "status": result.as_ref().map_or_else(|error| error.status, |_| 200),
+            "code": result.as_ref().err().map_or("ok", |error| error.code),
+          });
+          if mode == "warm" && run == 0 {
+            continue;
+          }
+          seconds.push(elapsed);
+          last = sample.clone();
+          samples.push(sample);
+        }
+        seconds.sort_by(f64::total_cmp);
+        let row = json!({
+          "path": path, "query": query, "mode": mode, "limit": limit,
+          "p50_ms": percentile(&seconds, 0.5) * 1000.0, "p95_ms": percentile(&seconds, 0.95) * 1000.0,
+          "candidates": last["candidates"], "stored_reads": last["stored_reads"],
+          "results": last["results"], "status": last["status"],
+        });
+        println!("{row}");
+        table.push(row);
+      }
+    }
+  }
+  fs::write(
+    dir.join(format!("measure-{label}.json")),
+    serde_json::to_string_pretty(&json!({"samples": samples, "table": table})).unwrap() + "\n",
+  )
+  .unwrap();
+}
+
+/// Stage 2 options for quotes with no required term in the existing
+/// fields, measured and not implemented. (a) scans the text_std term
+/// dictionary for terms that contain, start or end with an edge token. (b)
+/// estimates a character n-gram field from the unique corpus.
+#[test]
+fn quote_bench_stage2() {
+  let Some(dir) = bench_dir("ARGUS_QUOTE_BENCH_STAGE2") else {
+    return;
+  };
+  use tantivy::{
+    collector::Count,
+    query::RegexQuery,
+    schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions},
+  };
+  let fields = Fields::default();
+  let snapshot = open(&dir.join("snapshots"), &fields);
+  let searcher = &snapshot.searcher;
+  let mut report = serde_json::Map::new();
+  // (a) Dictionary scans.
+  let usage = searcher.space_usage().unwrap();
+  let mut segments = Vec::new();
+  for (segment, used) in searcher.segment_readers().iter().zip(usage.segments()) {
+    let terms = segment.inverted_index(fields.text_std).unwrap();
+    let bytes = used
+      .termdict()
+      .fields()
+      .filter(|field| field.field_name() == "text_std")
+      .map(|field| field.total().get_bytes())
+      .sum::<u64>();
+    segments.push(json!({
+      "documents": segment.num_docs(), "text_std_terms": terms.terms().num_terms(),
+      "text_std_termdict_bytes": bytes,
+    }));
+  }
+  report.insert("segments".into(), json!(segments));
+  let mut scans = Vec::new();
+  for token in ["argus", "yabu", "me"] {
+    for warm in [false, true] {
+      let started = Instant::now();
+      let (mut contains, mut prefix, mut suffix, mut postings, mut scanned) = (0, 0, 0, 0_u64, 0);
+      for segment in searcher.segment_readers() {
+        let index = segment.inverted_index(fields.text_std).unwrap();
+        let mut stream = index.terms().stream().unwrap();
+        while let Some((key, info)) = stream.next() {
+          scanned += 1;
+          let Ok(text) = std::str::from_utf8(key) else {
+            continue;
+          };
+          if text.contains(token) {
+            contains += 1;
+            postings += u64::from(info.doc_freq);
+            prefix += usize::from(text.starts_with(token));
+            suffix += usize::from(text.ends_with(token));
+          }
+        }
+      }
+      let stream_seconds = started.elapsed().as_secs_f64();
+      let started = Instant::now();
+      let query = RegexQuery::from_pattern(&format!(".*{token}.*"), fields.text_std).unwrap();
+      let documents = searcher.search(&query, &Count).unwrap();
+      let regex_seconds = started.elapsed().as_secs_f64();
+      let scan = json!({
+        "token": token, "warm": warm, "terms_scanned": scanned, "terms_containing": contains,
+        "terms_with_prefix": prefix, "terms_with_suffix": suffix, "postings_containing": postings,
+        "stream_seconds": stream_seconds, "regex_count_seconds": regex_seconds,
+        "regex_documents": documents,
+      });
+      println!("{scan}");
+      scans.push(scan);
+    }
+  }
+  report.insert("dictionary_scans".into(), json!(scans));
+  // Vocabulary growth of text_std over unique texts, to extrapolate the
+  // production dictionary.
+  let now = unix_now();
+  let corpus = bench_corpus(now);
+  let mut vocabulary = std::collections::HashSet::new();
+  let mut growth = Vec::new();
+  for (n, indexed) in corpus.iter().enumerate() {
+    let mut stream = tantivy::tokenizer::Tokenizer::token_stream(
+      &mut argus_text::StandardTokenizer,
+      indexed.event.content.expose(),
+    );
+    while tantivy::tokenizer::TokenStream::advance(&mut stream) {
+      let text = &tantivy::tokenizer::TokenStream::token(&stream).text;
+      if !vocabulary.contains(text) {
+        vocabulary.insert(text.clone());
+      }
+    }
+    if (n + 1) % 25_000 == 0 || n + 1 == corpus.len() {
+      growth.push(json!({"documents": n + 1, "terms": vocabulary.len()}));
+    }
+  }
+  report.insert("vocabulary_growth".into(), json!(growth));
+  // (b) n-gram field over normalized non-CJK text, from the unique corpus.
+  let mut builds = Vec::new();
+  for (name, sizes) in [
+    ("baseline", &[][..]),
+    ("trigram", &[3][..]),
+    ("bigram_trigram", &[2, 3][..]),
+  ] {
+    let folder = dir.join(format!("ngram-{name}"));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let started = Instant::now();
+    let index = if sizes.is_empty() {
+      let index = Index::create_in_dir(&folder, fields.schema.clone()).unwrap();
+      fields.register(&index).unwrap();
+      let mut writer = index
+        .writer_with_num_threads::<IndexDocument>(4, 2_000_000_000)
+        .unwrap();
+      for (n, indexed) in corpus.iter().enumerate() {
+        writer
+          .add_document(
+            fields
+              .document(indexed, n as u64 + 1, n as u64 + 1)
+              .unwrap(),
+          )
+          .unwrap();
+      }
+      writer.commit().unwrap();
+      writer.wait_merging_threads().unwrap();
+      index
+    } else {
+      let mut schema = Schema::builder();
+      let field = schema.add_text_field(
+        "text_ngram",
+        TextOptions::default().set_indexing_options(
+          TextFieldIndexing::default()
+            .set_tokenizer("argus_ngram")
+            .set_index_option(IndexRecordOption::Basic),
+        ),
+      );
+      let index = Index::create_in_dir(&folder, schema.build()).unwrap();
+      index
+        .tokenizers()
+        .register("argus_ngram", NgramTokenizer(sizes.to_vec()));
+      let mut writer = index
+        .writer_with_num_threads::<tantivy::TantivyDocument>(4, 2_000_000_000)
+        .unwrap();
+      for indexed in &corpus {
+        let mut doc = tantivy::TantivyDocument::default();
+        doc.add_text(field, indexed.event.content.expose());
+        writer.add_document(doc).unwrap();
+      }
+      writer.commit().unwrap();
+      writer.wait_merging_threads().unwrap();
+      index
+    };
+    let seconds = started.elapsed().as_secs_f64();
+    let reader = index.reader().unwrap();
+    let usage = reader.searcher().space_usage().unwrap();
+    let bytes = usage.total().get_bytes();
+    let build = json!({
+      "variant": name, "documents": corpus.len(), "seconds": seconds, "bytes": bytes,
+      "segments": reader.searcher().segment_readers().len(),
+    });
+    println!("{build}");
+    builds.push(build);
+  }
+  report.insert("ngram_builds".into(), json!(builds));
+  fs::write(
+    dir.join("stage2.json"),
+    serde_json::to_string_pretty(&Value::Object(report)).unwrap() + "\n",
+  )
+  .unwrap();
+}
+
+/// Character n-grams of normalized text, skipping any n-gram with a CJK or
+/// whitespace character: CJK already has text_cjk.
+#[derive(Clone)]
+struct NgramTokenizer(Vec<usize>);
+
+impl tantivy::tokenizer::Tokenizer for NgramTokenizer {
+  type TokenStream<'a> = tantivy::tokenizer::PreTokenizedStream;
+
+  fn token_stream(&mut self, text: &str) -> Self::TokenStream<'_> {
+    let chars: Vec<char> = argus_text::normalize(text).chars().collect();
+    let mut tokens = Vec::new();
+    for &size in &self.0 {
+      for (position, window) in chars.windows(size).enumerate() {
+        if window
+          .iter()
+          .any(|c| argus_text::is_cjk(*c) || c.is_whitespace())
+        {
+          continue;
+        }
+        tokens.push(tantivy::tokenizer::Token {
+          offset_from: 0,
+          offset_to: 0,
+          position,
+          text: window.iter().collect(),
+          position_length: 1,
+        });
+      }
+    }
+    tantivy::tokenizer::PreTokenizedString {
+      text: String::new(),
+      tokens,
+    }
+    .into()
+  }
 }

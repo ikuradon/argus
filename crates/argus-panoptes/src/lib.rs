@@ -15,7 +15,9 @@ pub use export::{
 pub use meta_check::{CheckState, STATE_FILE, Verdict, check_stopped_store, read_state};
 pub use migrate::{Migrated, migrate_stopped_store};
 pub use publication::current;
-pub use writer::{Changes, Options, Recovery, Startup, Writer};
+pub use writer::{
+  COMMIT_ADDRESS_BYTES, COMMIT_DELETION_TARGETS, Changes, Options, Recovery, Startup, Writer,
+};
 
 pub fn write_metrics(root: &std::path::Path, metrics: &argus_obs::Metrics) -> anyhow::Result<()> {
   meta_check::export(root, metrics);

@@ -768,11 +768,20 @@ fn json_content(headers: &hyper::HeaderMap) -> bool {
     })
 }
 
+const NIP11_DESCRIPTION: &str = "Read-only Nostr relay. Search is required in every REQ filter. Only live:true keeps subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
+
 fn nip11(server: &Server) -> Reply {
   let config = &server.limits.config;
+  let description = if server.os.is_some() {
+    format!(
+      "{NIP11_DESCRIPTION} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
+    )
+  } else {
+    NIP11_DESCRIPTION.to_owned()
+  };
   let info = serde_json::json!({
       "name": "Argus",
-      "description": "Read-only Nostr relay. Search is required in every REQ filter. Only live:true keeps subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.",
+      "description": description,
       "supported_nips": [1, 11, 50],
       "version": env!("CARGO_PKG_VERSION"),
       "limitation": {

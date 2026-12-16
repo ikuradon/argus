@@ -25,7 +25,10 @@ use tantivy::{
 };
 use tempfile::TempDir;
 
-use super::{proxy::Proxy, relay::Relay};
+use super::{
+  proxy::Proxy,
+  relay::{Relay, RelaySizes},
+};
 
 pub const DAY: u64 = 86_400;
 pub const B: &str = "relay-b";
@@ -122,6 +125,29 @@ impl Fixture {
     req_limit: usize,
     req_contract: Option<usize>,
   ) -> Self {
+    Self::build(
+      servers,
+      count_limit,
+      neg_limit,
+      req_limit,
+      req_contract,
+      None,
+    )
+  }
+
+  /// One relay that accepts and serves events up to `sizes`.
+  pub fn with_relay_sizes(sizes: RelaySizes) -> Self {
+    Self::build(1, 10_000, 10_000, 500, Some(500), Some(sizes))
+  }
+
+  fn build(
+    servers: usize,
+    count_limit: usize,
+    neg_limit: usize,
+    req_limit: usize,
+    req_contract: Option<usize>,
+    sizes: Option<RelaySizes>,
+  ) -> Self {
     let mut builder = tempfile::Builder::new();
     builder.prefix("s2b-");
     let root = match std::env::var_os("ARGUS_E2E_RUN_DIR") {
@@ -130,7 +156,8 @@ impl Fixture {
     }
     .unwrap();
     let start = |slot| {
-      let relay = Relay::with_req_limit(root.path(), slot, count_limit, neg_limit, req_limit);
+      let relay =
+        Relay::with_req_limit(root.path(), slot, count_limit, neg_limit, req_limit, sizes);
       let proxy = Proxy::new(relay.addr);
       Upstream { proxy, relay }
     };

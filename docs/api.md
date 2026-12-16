@@ -5,16 +5,18 @@
 
 | 経路 | S3 の契約 |
 | --- | --- |
-| `POST /api/search` | `{q,limit?,cursor?}`。limit は既定 20・1〜100。応答 `{hits:[{event,score}],next_cursor,generation}`。 `event` は署名済みの元イベントの形。カーソルなしの初回は現行世代。 |
+| `POST /api/search` | `{q,limit?,cursor?,sort?}`。limit は既定 20・1〜100。`sort` は `"newest"` または `"relevance"`（検索文の `sort:` と同じ。両方あって異なれば 400 `sort_conflict`）。応答 `{hits:[{event,score}],next_cursor,generation}`。 `event` は署名済みの元イベントの形。カーソルなしの初回は現行世代。順序と `score` は[検索バックエンド](#検索バックエンド)による。 |
 | `POST /api/query/parse` | `{q}` → `{grammar_version,ast,canonical,warnings}`。パースだけで相対日付を保持し、nip05 通信も索引アクセスも行わない。 |
 | `/api/similar`・`/api/profiles` | S4 のためのパス。S3 は未提供（404）。mode の keyword 以外は明示の未対応エラー。 |
 | `GET /`、静的 asset | `argus-serve/src/web.rs` に S5 の組み込み配信を差せる境界。API と NIP-11 と WS の優先順位は [NIP-50 と NIP-11](s3-design.md#5-nip-50-と-nip-11)。 |
 
 API のエラーは固定の `code` と `message`、必要な場合だけ span。
-400（構文・カーソル不正）、408（ヘッダーまたは入力の期限超過）、413（body 過大）、415（JSON のメディア型または charset が不正）、422（未対応・費用超過・解決不能・単体の結果過大）、409（`cursor_expired` または再開できない世代）、429（レート制限、`Retry-After`）、503（混雑・現行 reader の一時不調）。
+400（構文・カーソル不正・`sort` の矛盾）、408（ヘッダーまたは入力の期限超過）、413（body 過大）、415（JSON のメディア型または charset が不正）、422（未対応・費用超過・解決不能・単体の結果過大）、409（`cursor_expired` または再開できない世代）、429（レート制限、`Retry-After`）、503（混雑・現行 reader の一時不調、OpenSearch バックエンドの `search_unavailable`）。
 クエリ・応答・エラーとも `Cache-Control: no-store`。S5 は同一 origin から使用し、サーバだけがパースする。TypeScript は AST の組み立て直しを共有ベクトルで確認する。
 
 ### C24
+
+この節は tantivy バックエンド（`search_backend = "tantivy"`、既定）のカーソル。OpenSearch バックエンドのカーソルは[検索バックエンド](#検索バックエンド)。
 
 - 母集団は初回の G と初回評価時刻の検索結果。最初から失効していた文書を除き、同時点での BM25、相対日付、新しさと解決済み鍵で順位・母集団を固定する。続きも同じ G で再現する。
 - 起点は消費した元の順位の最後の `(score, id)` の直後。同点は ID 昇順。採点の後で、最新の採用世代に同じ入場が生きており、今も期限内の文書だけを返す。削除・失効による除外は元の順位を消費する。
@@ -35,6 +37,23 @@ API のエラーは固定の `code` と `message`、必要な場合だけ span�
 
 
 構文と JSON AST の共有例は [検索文法](query-grammar.md) と [共有ベクトル](../tests/query-vectors.json) を参照。世代は `{store_id,batch}`。スコアは固定精度の整数。エラーの形式は `{code,message,span?}`。span は `{start,end}`（UTF-8 byte、終端は範囲外）。
+
+## 検索バックエンド
+
+`[serve] search_backend` は `"tantivy"`（既定）または `"opensearch"`。`[opensearch]` の `url`（`http://` のみ、既定 `http://127.0.0.1:9200`）と `timeout_ms`（既定 2000）で接続先を指定する。環境変数 `ARGUS_SEARCH_BACKEND` と `ARGUS_OPENSEARCH_URL` が設定ファイルより優先する。どちらの鍵も省略できる。切り戻しは `search_backend = "tantivy"` に戻して再起動する。`argus_serve_search_backend_info{backend}` が有効なバックエンドを 1 で示す。
+
+tantivy バックエンドは上の C24 のとおりスコア順で、`sort:relevance`・`sort:newest` と body の `sort` を受け付けたうえで無視する（順序はスコア順のまま）。`sort:` はどちらのバックエンドでもキーとして解析するので、tantivy でも他の値は 400 `invalid_value`、位置の誤りは 400 `invalid_sort_placement`、検索文と body の不一致は 400 `sort_conflict` になる。これは意図した変更で、以前の tantivy は `sort:x` を普通の語として検索し、body の `sort` を 400 にしていた。以下は OpenSearch バックエンドの契約。
+
+- 検索の範囲: `argus mirror` が OpenSearch に書いた最新の公開位置（状態文書の `max_seq`）と serve の採用世代の `max_seq` の小さい方を P とし、初回の検索は `origin_seq <= P` に限る。状態文書の `store_id` が serve の世代と異なる、または状態が無い場合は P を置かない（一度きりの検索は答える）。
+- 順序: 既定は新しい順（`created_at` 降順、同時刻は ID 昇順）。`sort:relevance` または `sort:"relevance"` でスコア順（同点は新しい順・ID 昇順）。新しい順の `score` は `null`、スコア順は OpenSearch のスコアの 100 万倍を丸めた整数。
+- 再照合: OpenSearch の各ヒットを serve の採用世代で ID から引き直し、生存・期限・kind・wire フィルタを確かめて元イベントを返す。落ちたヒットはそのまま消費し、同じ問いで `search_after` の続きを最大 3 ページまで取り直してから、そこまでの結果を返す。落ちたヒットが多いことはエラーにしない。一致件数による 422 や 200 位の上限は無い。1 ページの取得数は `max(2×limit, 20)`。
+- カーソル（版 2）: 正規化した検索条件と順序への認証済み結合、初回の評価時刻、解決済み nip05 鍵、初回の P、最後に消費したヒット（返した、または落とした。先読みの 1 件は含めない）の並びの値を封じる。封筒・起動識別子・120 秒の失効（初回確定から、延長しない）・2,048 bytes の上限・400 `invalid_cursor`・409 `cursor_expired` は C24 と同じ。起動識別子を版より先に確かめるので、バックエンドを切り替えた（または戻した）再起動の前に発行した版 1・版 2 のカーソルは 409 `cursor_expired` になる。スコア順は OpenSearch の PIT（120 秒）で全ページを同じ時点に固定する。PIT の識別子はプロセス内に保持し、カーソルにはその参照だけを入れる。PIT を残すのは次のカーソルを返したときだけで、1 ページで終わる検索と最後のページを返した検索は PIT をその場で閉じる。serve が同時に開く PIT は 512 まで（要求の処理中と保持中の合計。OpenSearch 側の上限は 1000）。超えるときは最も古いカーソルの PIT を閉じ（そのカーソルは 409 `cursor_expired`）、全部が処理中で閉じられないときだけ新しいスコア順の検索を 503 `search_unavailable` にする。PIT が失われた場合は 409 `cursor_expired`。PIT を開けない（OpenSearch の同時 PIT 数の上限を含む）場合は 503 `search_unavailable`。世代の消失による 409 `cursor_generation_unavailable` は起きない。`generation` は元イベントを読んだ採用世代。
+- 失敗: OpenSearch に接続できない、タイムアウト、5xx、部分結果（`allow_partial_search_results=false`、`timed_out`、シャード失敗）、およびヒットの再確認中に要求の期限・リース・raw の予算が尽きた場合は HTTP 503 `search_unavailable`（422 `query_too_expensive` にしない）、NIP-50 の REQ は `CLOSED`（`error: search unavailable`）。両方の解析で語が空になる語・引用は 400 `empty_analysis`。
+- live: `live:true` の REQ は P から続きを配信する（初回の検索に入らなかった `(P, 採用位置]` を EOSE の後に C8 の順で配る）。ミラーの状態が無い、別の store、または serve の位置が P より先で、かつミラーが状態を最後に書いた時刻（`updated_at`）から `mirror_lag_limit_seconds`（既定 60 秒）を超えたか P との差が `mirror_lag_limit_seq`（既定 10000）を超えた場合、live の REQ は `CLOSED`（`error: search index behind`）で断る。`updated_at` の無い状態は古いとみなす。どちらも状態から読むので、再起動直後の serve でも止まったミラーを直ちに検出する。一度きりの検索は答える。`argus_serve_mirror_behind` がこの状態を 1 で示す。
+- live の照合: 語と引用の葉は OpenSearch の percolator（`argus-live`）に一度ずつ登録し（参照数で共有、serve 起動後の初回使用で作り直す）、`refresh` の完了を待ってから EOSE を返す。全部が登録済みの葉はロックを待たずに使い、未登録の葉は待っている登録をまとめた一回の bulk で登録する。登録の待ちは要求の期限内に限り、超えれば `error: search unavailable` で断る（葉は参照されなくなった時点で消す）。各照合段階はその段階の文書（`content` だけ）を 32 件かつ 256 KiB までの要求に分けて percolate し（それより大きい文書は単独、同時に最大 8 要求、各要求で番兵を確かめる。`argus-live` の `content` 自体は形態素解析しない）、葉の真偽を既存の照合木に渡す。一つでも要求が失敗すれば、その段階全体を失敗として扱い、部分的な結果では配信しない。ただし OpenSearch が文書から percolate の問い合わせを作れずに拒んだ要求（400 `failed to create query`。例: `content.gram` の offset が逆行する文書。単独の文書は解析のされ方が違い、多くは通る）は、その要求の文書を一つずつ percolate し直す。単独でも拒まれた文書は語と引用のどの葉にも一致しないものとして扱い、`argus_serve_os_rejected_documents_total` に数えて警告を記録する（行は上のキャッシュに入るので、同じ文書で繰り返し記録しない）。段階は失敗にせず、縮めも待機もしない。NOT・OR・属性・相対日付・期限・wire フィルタは従来どおり serve が評価する。percolate の失敗は共有準備の失敗として扱い、上の待機と `live_park_max` に従う（CLOSED にしない）。percolate のタイムアウトは準備の予算切れと同じく段階を縮め、最後は 1 文書ずつにして、時間内に照合できない文書を切り分ける。percolate の結果は文書（イベント ID）ごとに保持し（最大 8 MiB、古いものから捨てる。葉の登録や `argus-live` の作り直しで全部捨てる）、同じ段階をやり直すときは未照合の文書だけを percolate する。準備・percolate・照合の間に次の世代が採用されて段階が捨てられた場合も（準備が期限切れやリース切れで終わった場合を含む）、タイムアウトと同じく段階を縮めて数え、縮めた状態は世代をまたいで、位置の待機中も持ち越す。タイムアウトや段階の破棄で手放した percolate は OpenSearch 上で最後まで走る（接続が閉じると取り消し扱いになるが、文書の解析は止まらない。`cancel_after_time_interval` も本文の `timeout` も同じ）。そのため手放したあとは、OpenSearch で走っている percolate（`X-Opaque-Id: argus-live-percolate` を `_tasks` で数える）が serve の送信中のぶん以下になるまで次の percolate を送らない。遅い OpenSearch で後続の要求がすべて検索キューの後ろでタイムアウトし続けるのを防ぐためである。待つのは最長 5 秒（live の段階の作業上限）で、超えた段階は何も送らずに percolate のタイムアウトとして扱う（段階を縮め、1 文書で待機する）。数を読めないときは待たない。これで照合に世代の間隔（約 1 秒）より長くかかる段階も、公開が続く間に配信される。待機中の位置は OpenSearch の復旧後、次の世代の採用で欠落なく再開する。
+- 観測: `argus_serve_os_errors_total{kind}`、`argus_serve_os_dropped_hits_total`、`argus_serve_os_overfetch_pages_total`、`argus_serve_os_rejected_documents_total`、`argus_serve_live_stage_seconds_total{stage="percolate"}`。
+- 一つの OpenSearch を共有できる serve は一つ（`argus-live` を起動ごとに作り直すため）。作り直すたびに番兵の ID を新しくし、percolate の応答に自分の番兵があることを確かめる。`argus-live` が消えた（404）、percolator の欄が無い、または他者に作り直されて自分の番兵が無い場合、その段階を失敗として待機させ、次の使用で作り直して葉を登録し直す（欠落はない）。二つの serve が同じ OpenSearch を使うと互いに作り直し続けるので、検証用の serve やテストを本番の OpenSearch に向けない。
+- 検証: `ARGUS_OS_URL`（使い捨ての OpenSearch）を設定した `cargo test --release -p argus-serve os_container -- --ignored --skip os_live_step_latency` が（`ARGUS_OS_URL` が無ければ失敗する。毎秒の世代に対する live の時間を見るテストがあるので release で動かす） `tests/os-vectors.json` を検索と live の両方で照合し、カーソルの往復、再照合での除外、遅れたミラーの境界、OpenSearch の停止を確かめる。live の段階時間は `os_live_step_latency`（`--ignored`）で測る。
 
 ## 起動と公開世代
 
@@ -132,11 +151,12 @@ API POST の Content-Type は単一の `application/json` とし、charset を�
 
 ## WebUI の配信（S5）
 
-`GET /`（NIP-11 の `Accept` でも WebSocket の Upgrade でもないもの）は埋め込みの WebUI。ほかに `GET /assets/<ハッシュつきの名前>`・`/favicon.svg`・`/THIRD_PARTY.txt` だけを配信し、`/index.html` を含むそれ以外は 404（HTML に戻さない）。HEAD と POST `/` は 405。
+`GET /`（NIP-11 の `Accept` でも WebSocket の Upgrade でもないもの）は埋め込みの WebUI。ほかに `GET /assets/<ハッシュつきの名前>`・`/favicon.svg`・`/apple-touch-icon.png`・`/og.jpg`（リンクのプレビュー画像）・`/THIRD_PARTY.txt` だけを配信し、`/index.html` を含むそれ以外は 404（HTML に戻さない）。HEAD と POST `/` は 405。
 
 - 圧縮はビルド時に作る（`br`・`gzip`・identity の 3 表現）。`Accept-Encoding` は q 値・`*`・`identity;q=0`・複数ヘッダを解釈し、受け入れ可能な表現がなければ 406（`no-store`）。強い `ETag` は選んだ表現ごとで、`If-None-Match` は一覧・`*`・`W/` を解釈して 304 を返す。`/` は `Vary: Accept, Accept-Encoding`、アセットは `Vary: Accept-Encoding`。
-- キャッシュ: `/assets/…` は `public, max-age=31536000, immutable`、`index.html`・`favicon.svg`・`THIRD_PARTY.txt` は `no-cache`。API・NIP-11・エラーは従来どおり `no-store`。
-- すべての静的応答に CSP（`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' [WS の origin]; …`）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、COOP/CORP を付ける。インラインのスクリプト・スタイルと外部の読み込みは許さない。
+- キャッシュ: `/assets/…` は `public, max-age=31536000, immutable`、`index.html`・`favicon.svg`・`apple-touch-icon.png`・`og.jpg`・`THIRD_PARTY.txt` は `no-cache`。API・NIP-11・エラーは従来どおり `no-store`。
+- リンクのプレビュー: `[serve].public_origin` があるときだけ、`index.html` の `<!--argus:og-->` を `og:url`・`og:image`（`<public_origin>/og.jpg`）の絶対 URL に置き換えて送る。この 1 表現だけは圧縮せず（実行時に圧縮しない）、ETag は置き換えた内容の sha256 から作る。`public_origin` が無ければ印をそのまま残し、`og:image` は出さない。
+- すべての静的応答に CSP（`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self' [WS の origin]; …`）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、COOP/CORP を付ける。CORP は `same-origin`。ただし他サイトのページがプレビューに直接読み込む `/og.jpg` だけは `cross-origin`。インラインのスクリプト・スタイルと外部の読み込みは許さない。例外は画像だけで、`img-src https:` によりアイコン（kind 0 の picture）・バナー・本文の画像のプレビューを投稿者が指定した画像サーバから直接読み込む（`referrerpolicy=no-referrer`・遅延読み込み。画像サーバには閲覧者の IP が伝わるため、設定の「画像とアイコンを表示」で止められる）。
 - `[serve].public_origin`（任意）は**単一の正規の origin** だけを受け付ける: `https://<DNS 名>[:port]`（ラベルは小文字の `a-z0-9-`、2 ラベル以上）、開発用に限り `http://localhost`・`http://127.x.y.z`・`http://[::1]`（port 可）。文字列がパースした origin の正規形と一致しなければ起動を失敗させる（末尾の `/`・大文字・既定の port の明記・ワイルドカード `*`・パス・クエリ・フラグメント・ユーザ情報・区切り・CSP の語 `'self'`/`data:`・IP リテラルの https・ループバックでない http）。ここから WS の origin（`wss://`／`ws://`）を作って CSP の `connect-src` に加える。未設定なら `'self'` のみ。リクエストの `Host` は CSP に入れない。
 - 静的な応答は検索の枠と別に課金する: IP ごとの別バケット（毎分 120・burst 40）と同時 32。API・NIP-11 の IP レート（`requests_per_minute`・`request_burst`）、`http_requests`（36）、JSON の出力枠は使わない。TCP 受付の接続枠とヘッダー待ちは 8080 で共有する。
 - `argus-serve` の `build.rs` が `web/dist`（`manifest.tsv`: パス・MIME と、identity・`.br`・`.gz` の 3 表現それぞれの sha256 と長さ）を取り込む。3 表現すべてを自分の digest と長さで照合し、`index.html`・`favicon.svg`・`THIRD_PARTY.txt` が無ければ失敗する。br・gz が元に戻ることはパック時（`web/scripts/pack.mjs`）と `web/scripts/verify-dist.mjs` が保証する。`web/dist` が無ければ 1 枚のスタブ、`ARGUS_REQUIRE_WEB=1` では失敗。壊れた `dist` は常に失敗。詳細は [S5 設計](s5-design.md#105-ビルドと配信の失敗条件重要-5)。

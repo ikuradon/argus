@@ -5,6 +5,49 @@ pub enum LiveAccess {
   Anyone,
 }
 
+/// Where `/api/search`, the WebUI and the initial NIP-50 REQ search (docs/api.md).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchBackend {
+  /// The published tantivy generation (relevance order only).
+  #[default]
+  Tantivy,
+  /// OpenSearch (`[opensearch]`), fed by `argus mirror`; hits are rechecked in the tantivy
+  /// generation. Live text leaves are matched by the OpenSearch percolator.
+  Opensearch,
+}
+
+impl std::str::FromStr for SearchBackend {
+  type Err = ();
+
+  fn from_str(value: &str) -> Result<Self, ()> {
+    match value {
+      "tantivy" => Ok(Self::Tantivy),
+      "opensearch" => Ok(Self::Opensearch),
+      _ => Err(()),
+    }
+  }
+}
+
+/// The `[opensearch]` table: the cluster serve searches and `argus mirror` writes.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenSearchConfig {
+  /// Base URL, `http://host:port` (no TLS or credentials).
+  pub url: String,
+  /// Whole-request timeout in milliseconds.
+  pub timeout_ms: u64,
+}
+
+impl Default for OpenSearchConfig {
+  fn default() -> Self {
+    Self {
+      url: "http://127.0.0.1:9200".into(),
+      timeout_ms: 2000,
+    }
+  }
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServeConfig {
@@ -35,6 +78,15 @@ pub struct ServeConfig {
   /// Seconds `serve` may take to stop after SIGTERM or SIGINT: stop accepting, finish in-flight
   /// requests, close every WebSocket. A shutdown that takes longer exits 1.
   pub shutdown_seconds: u64,
+  /// The search backend (`tantivy` or `opensearch`).
+  pub search_backend: SearchBackend,
+  /// With `opensearch`: while serve has events the mirror has not published, live REQs are
+  /// refused (`error: search index behind`) when the mirror's last state write is older than
+  /// this many seconds. One-shot searches still answer.
+  pub mirror_lag_limit_seconds: u64,
+  /// With `opensearch`: live REQs are also refused while the mirror trails serve by more than
+  /// this many sequence numbers.
+  pub mirror_lag_limit_seq: u64,
 }
 
 impl Default for ServeConfig {
@@ -65,6 +117,9 @@ impl Default for ServeConfig {
       live_access: LiveAccess::Anyone,
       public_origin: None,
       shutdown_seconds: 20,
+      search_backend: SearchBackend::Tantivy,
+      mirror_lag_limit_seconds: 60,
+      mirror_lag_limit_seq: 10_000,
     }
   }
 }
@@ -83,5 +138,26 @@ mod tests {
     for value in [json!("authenticated"), json!("unknown"), json!(true)] {
       assert!(serde_json::from_value::<ServeConfig>(json!({"live_access": value})).is_err());
     }
+  }
+
+  #[test]
+  fn search_backend_defaults_to_tantivy() {
+    let config = serde_json::from_value::<ServeConfig>(json!({})).unwrap();
+    assert_eq!(config.search_backend, SearchBackend::Tantivy);
+    assert_eq!(config.mirror_lag_limit_seconds, 60);
+    assert_eq!(config.mirror_lag_limit_seq, 10_000);
+    let config = serde_json::from_value::<ServeConfig>(json!({"mirror_lag_limit_seq": 5})).unwrap();
+    assert_eq!(config.mirror_lag_limit_seq, 5);
+    let config =
+      serde_json::from_value::<ServeConfig>(json!({"search_backend": "opensearch"})).unwrap();
+    assert_eq!(config.search_backend, SearchBackend::Opensearch);
+    assert!(
+      serde_json::from_value::<ServeConfig>(json!({"search_backend": "OpenSearch"})).is_err()
+    );
+    assert_eq!("opensearch".parse(), Ok(SearchBackend::Opensearch));
+    assert!("".parse::<SearchBackend>().is_err());
+    let os = serde_json::from_value::<OpenSearchConfig>(json!({"url": "http://os:9200"})).unwrap();
+    assert_eq!((os.url.as_str(), os.timeout_ms), ("http://os:9200", 2000));
+    assert!(serde_json::from_value::<OpenSearchConfig>(json!({"user": "x"})).is_err());
   }
 }

@@ -118,7 +118,7 @@ export function countOperators(e: Expr): number {
       case 'not':
         return n + 1 + walk(node.child, p + 1);
       case 'raw':
-        return n + (/^[a-z]+:/.test(node.text) ? 1 : 0);
+        return n + (node.text.startsWith('-') ? 1 : 0) + (/^-?[a-z]+:/.test(node.text) ? 1 : 0);
       case 'predicate':
         return n + (node.predicate.type === 'word' || node.predicate.type === 'quote' ? 0 : 1);
     }

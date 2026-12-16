@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 argus-panoptes = { path = "crates/argus-panoptes" }
 argus-meta = { path = "crates/argus-meta" }
+argus-mirror = { path = "crates/argus-mirror" }
 argus-ingest = { path = "crates/argus-ingest" }
 argus-backfill = { path = "crates/argus-backfill" }
 argus-artemis = { path = "crates/argus-artemis" }
@@ -20,6 +21,7 @@ argus-index = { path = "crates/argus-index" }
 argus-minos = { path = "crates/argus-minos" }
 argus-nostr = { path = "crates/argus-nostr" }
 argus-obs = { path = "crates/argus-obs" }
+argus-os = { path = "crates/argus-os" }
 argus-proto = { path = "crates/argus-proto" }
 argus-query = { path = "crates/argus-query" }
 argus-rules = { path = "crates/argus-rules" }
@@ -33,7 +35,7 @@ clap = { version = "=4.6.1", features = ["derive", "env"] }
 hex = "=0.4.3"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 ipnet = "=2.12.2"
 lindera = { version = "=7.3.0", default-features = false }
 lindera-dictionary = { version = "=7.3.0", default-features = false }
@@ -57,6 +59,9 @@ toml = "=1.1.2"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 tungstenite = "=0.29.0"
+# These three tables (and the toolchain's char::to_lowercase) decide index
+# terms and quote folding. A bump needs a new SCHEMA_VERSION and a reindex;
+# argus-text's unicode_tables_are_pinned test fails until then.
 unicode-normalization = "=0.1.26"
 unicode-script = "=0.5.8"
 unicode-segmentation = "=1.13.3"

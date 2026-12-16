@@ -243,6 +243,9 @@ pub(crate) struct GenerationManager {
   live: OnceLock<Arc<Mutex<LiveState>>>,
   #[cfg(test)]
   pub fail_snapshot_open: std::sync::atomic::AtomicU64,
+  /// A pinned evaluation time (Unix seconds) for [`Self::now`]; 0 is the system clock.
+  #[cfg(test)]
+  pub clock: std::sync::atomic::AtomicU64,
 }
 
 struct Open {
@@ -264,7 +267,22 @@ impl GenerationManager {
       live: OnceLock::new(),
       #[cfg(test)]
       fail_snapshot_open: Default::default(),
+      #[cfg(test)]
+      clock: Default::default(),
     }
+  }
+
+  /// Unix seconds at which expiry and relative dates are evaluated (the system clock; tests can
+  /// pin it).
+  pub fn now(&self) -> u64 {
+    #[cfg(test)]
+    {
+      let pinned = self.clock.load(std::sync::atomic::Ordering::Relaxed);
+      if pinned != 0 {
+        return pinned;
+      }
+    }
+    unix_now()
   }
 
   pub fn observe_live(&self, state: Arc<Mutex<LiveState>>) {

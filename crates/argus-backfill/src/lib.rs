@@ -155,14 +155,54 @@ fn publish(
   })
 }
 
+/// The limits of one relay backfill run. Production uses [`Tuning::default`]; the tests
+/// shorten the waits and shrink the thresholds.
+struct Tuning {
+  query_timeout_seconds: u64,
+  timeout_pause: Duration,
+  neg_split_count: u64,
+  max_splits: usize,
+}
+
+impl Default for Tuning {
+  fn default() -> Self {
+    Self {
+      query_timeout_seconds: 15,
+      timeout_pause: TIMEOUT_PAUSE,
+      neg_split_count: NEG_SPLIT_COUNT,
+      max_splits: argus_artemis::relay::MAX_WINDOW_SPLITS,
+    }
+  }
+}
+
+/// Wait after a timed out query before the next one, so a busy relay is not asked again at once.
+const TIMEOUT_PAUSE: Duration = Duration::from_secs(5);
+
+/// A window with more events of one kind than this is halved before NEG, so that each NEG stays
+/// well inside its deadline. With nothing held locally a strfry answer lists about 15,600 IDs
+/// (500,000 bytes), so NEG takes one request for each 15,600 events: 4 requests at this limit.
+/// The relay also loads every matching event before its first answer. [`MAX_WINDOW_COUNT`], the
+/// default of ingest's `count_threshold`, would mean 17 requests and five times that loading.
+const NEG_SPLIT_COUNT: u64 = 50_000;
+
+/// A window with more events of one kind than this cannot be verified, as in ingest's reconcile.
+const MAX_WINDOW_COUNT: u64 = 250_000;
+
 pub fn spool_relay(
   config: &argus_obs::Config,
   source_id: &str,
   window: argus_proto::Window,
 ) -> Result<Report> {
-  use argus_artemis::relay::{
-    MAX_WINDOW_SPLITS, QueryError, RateLimits, Relay, WINDOW_SCAN_BUDGET,
-  };
+  spool_relay_with(config, source_id, window, &Tuning::default())
+}
+
+fn spool_relay_with(
+  config: &argus_obs::Config,
+  source_id: &str,
+  window: argus_proto::Window,
+  tuning: &Tuning,
+) -> Result<Report> {
+  use argus_artemis::relay::{QueryError, RateLimits, Relay, WINDOW_SCAN_BUDGET};
   use argus_obs::SourceTransport;
   use argus_proto::Window;
   anyhow::ensure!(window.since <= window.until, "invalid backfill window");
@@ -196,7 +236,7 @@ pub fn spool_relay(
     input_bytes: config.absolute_input_bytes,
     neg_control_bytes: config.neg_control_bytes.get(),
     req_limit: source.req_limit.map(|n| n.get()),
-    timeout: 15,
+    timeout: tuning.query_timeout_seconds,
     scan_deadline: None,
     scan_calendar: None,
     scan_run: None,
@@ -211,6 +251,20 @@ pub fn spool_relay(
   progress(&directory, 0.0)?;
   let deadline = Instant::now() + WINDOW_SCAN_BUDGET;
   let relay = relay.before(deadline);
+  // After a timed out query: give up if the scan has no time left, else let the relay rest.
+  let timed_out = |reason: &'static str, kind: u16, window: Window| -> Result<()> {
+    tracing::info!(
+      phase = "query_timeout",
+      reason,
+      kind,
+      since = window.since,
+      until = window.until
+    );
+    let left = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!left.is_zero(), "relay backfill window scan timed out");
+    std::thread::sleep(tuning.timeout_pause.min(left));
+    Ok(())
+  };
   let mut splits = 0;
   let mut written = 0;
   let mut rejected = 0;
@@ -224,17 +278,25 @@ pub fn spool_relay(
           Instant::now() < deadline,
           "relay backfill window scan timed out"
         );
-        let count = relay.count(window, kind);
-        let safe = match count {
-          Ok(count) => {
-            count.count <= 250_000 && count.limited != Some(true) && count.approximate != Some(true)
+        let split = match relay.count(window, kind) {
+          Ok(count) if count.limited == Some(true) || count.approximate == Some(true) => {
+            Some("count_limited")
           }
-          Err(QueryError::Timeout) => false,
+          Ok(count) if count.count > MAX_WINDOW_COUNT => Some("count_threshold"),
+          // One second cannot be halved; NEG it whole.
+          Ok(count) if count.count > tuning.neg_split_count && window.since < window.until => {
+            Some("neg_threshold")
+          }
+          Ok(_) => None,
+          Err(QueryError::Timeout) => {
+            timed_out("count_timeout", kind, window)?;
+            Some("count_timeout")
+          }
           Err(error) => return Err(error.into()),
         };
-        if !safe {
+        if let Some(reason) = split {
           anyhow::ensure!(
-            splits < MAX_WINDOW_SPLITS,
+            splits < tuning.max_splits,
             "relay backfill split budget exhausted"
           );
           splits += 1;
@@ -242,46 +304,68 @@ pub fn spool_relay(
             window.since < window.until,
             "backfill window cannot be verified"
           );
-          let mid = window.since + (window.until - window.since) / 2;
-          windows.push(Window {
-            since: window.since,
-            until: mid,
-          });
-          windows.push(Window {
-            since: mid + 1,
-            until: window.until,
-          });
+          halve(&mut windows, window, kind, reason);
           continue;
         }
         let ids = match relay.negotiate(window, kind, &[], 500_000) {
           Ok(diff) => diff.missing,
-          Err(QueryError::Capacity) if window.since < window.until => {
+          Err(error @ (QueryError::Capacity | QueryError::Timeout)) => {
+            let reason = if error == QueryError::Timeout {
+              timed_out("neg_timeout", kind, window)?;
+              "neg_timeout"
+            } else {
+              "neg_capacity"
+            };
+            if window.since == window.until {
+              return Err(error.into());
+            }
             anyhow::ensure!(
-              splits < MAX_WINDOW_SPLITS,
+              splits < tuning.max_splits,
               "relay backfill split budget exhausted"
             );
             splits += 1;
-            let mid = window.since + (window.until - window.since) / 2;
-            windows.push(Window {
-              since: window.since,
-              until: mid,
-            });
-            windows.push(Window {
-              since: mid + 1,
-              until: window.until,
-            });
+            halve(&mut windows, window, kind, reason);
             continue;
           }
           Err(err) => return Err(err.into()),
         };
         let ids: Vec<_> = ids.into_iter().collect();
-        for batch in ids.chunks(relay.fetch_limit()) {
+        // A stack: the next batch in ID order is on top.
+        let mut batches: Vec<_> = ids.chunks(relay.fetch_limit()).rev().collect();
+        while let Some(batch) = batches.pop() {
           anyhow::ensure!(
             Instant::now() < deadline,
             "relay backfill window scan timed out"
           );
           let acquired_at = now().as_secs();
-          let fetched = relay.fetch_positive(batch)?;
+          // Nothing of a batch is written until all of it has arrived, so a batch that timed out
+          // can be asked for again in two halves.
+          let fetched = match relay.fetch_positive(batch) {
+            Ok(fetched) => fetched,
+            Err(error @ QueryError::Timeout) => {
+              timed_out("fetch_timeout", kind, window)?;
+              if batch.len() == 1 {
+                return Err(error.into());
+              }
+              anyhow::ensure!(
+                splits < tuning.max_splits,
+                "relay backfill split budget exhausted"
+              );
+              splits += 1;
+              let (first, second) = batch.split_at(batch.len() / 2);
+              batches.push(second);
+              batches.push(first);
+              tracing::info!(
+                phase = "fetch_split",
+                reason = "fetch_timeout",
+                kind,
+                since = window.since,
+                until = window.until
+              );
+              continue;
+            }
+            Err(error) => return Err(error.into()),
+          };
           anyhow::ensure!(
             fetched.len() == batch.len(),
             "incomplete backfill acquisition"
@@ -337,6 +421,31 @@ pub fn spool_relay(
     writer.flush()?;
   }
   publish(&directory, file, destination, written, rejected, malformed)
+}
+
+/// Replace `window` with its two halves on the stack; the upper one is scanned next.
+fn halve(
+  windows: &mut Vec<argus_proto::Window>,
+  window: argus_proto::Window,
+  kind: u16,
+  reason: &str,
+) {
+  tracing::info!(
+    phase = "window_split",
+    reason,
+    kind,
+    since = window.since,
+    until = window.until
+  );
+  let mid = window.since + (window.until - window.since) / 2;
+  windows.push(argus_proto::Window {
+    since: window.since,
+    until: mid,
+  });
+  windows.push(argus_proto::Window {
+    since: mid + 1,
+    until: window.until,
+  });
 }
 
 /// Serialize discovery and creation only. Active producers keep a lock on
@@ -404,3 +513,6 @@ fn progress(directory: &Path, fraction: f64) -> std::io::Result<()> {
     .map_err(|error| error.error)?;
   Ok(())
 }
+
+#[cfg(test)]
+mod relay_tests;

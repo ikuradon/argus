@@ -10,6 +10,9 @@ backfill_threads = 1
 monthly_night_utc = [17, 20]
 # Bounded graceful ingest stop (below the 60 s stop_grace_period).
 shutdown_seconds = 45
+# At least the relay's maxWebsocketPayloadSize (this value is an example). The size policy applies to every kind except 5; a deletion
+# request (kind 5) is limited only by this value.
+absolute_input_bytes = 1310720
 
 [size_limits]
 content_bytes = 65536

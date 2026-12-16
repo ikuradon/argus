@@ -5,15 +5,15 @@ pub use directory::ReadOnly;
 pub use thread::{ThreadTags, thread_tags};
 
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   path::{Path, PathBuf},
 };
 
-use argus_nostr::{Event, Filter};
+use argus_nostr::{Event, Filter, Pubkey, Sensitive};
 use argus_proto::{Annotation, SourceId, SourcePosition, SpoolPosition};
-use argus_rules::{IndexedEvent, expiration, is_indexed_kind};
+use argus_rules::{DocumentSummary, IndexedEvent, expiration, is_indexed_kind};
 use argus_text::{
-  CJK, CjkTokenizer, JAPANESE, JapaneseTokenizer, STANDARD, StandardTokenizer, contains_cjk,
+  CJK, CjkTokenizer, JAPANESE, JapaneseTokenizer, Media, STANDARD, StandardTokenizer, contains_cjk,
   extract_features, normalize,
 };
 use serde::{Deserialize, Serialize};
@@ -296,6 +296,37 @@ impl Fields {
     ))
   }
 
+  /// The summary of a document, read from its columns: the stored event is not read.
+  pub fn summary(&self, searcher: &Searcher, doc: DocAddress) -> tantivy::Result<DocumentSummary> {
+    let fields = searcher.segment_reader(doc.segment_ord).fast_fields();
+    let missing = |what| TantivyError::SchemaError(format!("missing {what}"));
+    let authors = fields.bytes("pubkey")?.ok_or_else(|| missing("authors"))?;
+    let ord = authors
+      .term_ords(doc.doc_id)
+      .next()
+      .ok_or_else(|| missing("document author"))?;
+    let mut author = Vec::new();
+    if !authors.ord_to_bytes(ord, &mut author)? {
+      return Err(TantivyError::SchemaError("invalid author ordinal".into()));
+    }
+    let author = author
+      .try_into()
+      .map_err(|_| TantivyError::SchemaError("invalid document author".into()))?;
+    let expiration = fields
+      .u64("expiration")?
+      .first(doc.doc_id)
+      .ok_or_else(|| missing("expiration"))?;
+    Ok(DocumentSummary {
+      author: Pubkey::from_bytes(author),
+      judge_version: fields
+        .u64("judge_version")?
+        .first(doc.doc_id)
+        .ok_or_else(|| missing("judge version"))?,
+      // `document` writes the maximum for none.
+      expiration: (expiration != u64::MAX).then_some(expiration),
+    })
+  }
+
   pub fn matches_stored_filter(
     &self,
     searcher: &Searcher,
@@ -361,29 +392,23 @@ impl Fields {
       doc.add_text(self.text_ja, content);
       doc.add_text(self.text_cjk, content);
     }
-    for tag in &event.tags {
-      if let [name, value, ..] = tag.as_slice()
-        && let [name] = name.as_bytes()
-        && let Some(key) = tag_key(char::from(*name), value)
-      {
-        doc.add_text(self.tag, key);
-      }
+    let terms = DerivedTerms::of(event);
+    for key in terms.tag {
+      doc.add_text(self.tag, key);
     }
-    let thread = thread_tags(event);
     for (field, values) in [
-      (self.root, thread.root),
-      (self.reply_to, thread.reply_to),
-      (self.mention, thread.mention),
+      (self.root, terms.root),
+      (self.reply_to, terms.reply_to),
+      (self.mention, terms.mention),
     ] {
       for value in values {
         doc.add_text(field, value.expose());
       }
     }
-    let features = extract_features(content, &event.tags);
-    for feature in features.media {
+    for feature in terms.has {
       doc.add_text(self.has, feature.as_str());
     }
-    for site in features.sites {
+    for site in terms.site {
       doc.add_text(self.site, site);
     }
     if let Some(addr) = event.address() {
@@ -421,7 +446,49 @@ impl Fields {
   }
 }
 
-fn tag_key(name: char, value: &str) -> Option<String> {
+/// The keyword terms of an event's attribute fields, in the order `Fields::document` adds them.
+/// The OpenSearch document (`argus-os`) uses the same values, so both stores agree on `t:`,
+/// `#x`, `to:`, `reply:`, `has:` and `site:`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DerivedTerms {
+  /// `tag_key` of every tag with a one-letter name and a value, in tag order.
+  pub tag: Vec<String>,
+  pub root: BTreeSet<Sensitive<String>>,
+  pub reply_to: BTreeSet<Sensitive<String>>,
+  pub mention: BTreeSet<Sensitive<String>>,
+  pub has: BTreeSet<Media>,
+  pub site: BTreeSet<String>,
+}
+
+impl DerivedTerms {
+  pub fn of(event: &Event) -> Self {
+    let tag = event
+      .tags
+      .iter()
+      .filter_map(|tag| match tag.as_slice() {
+        [name, value, ..] => match name.as_bytes() {
+          [name] => tag_key(char::from(*name), value),
+          _ => None,
+        },
+        _ => None,
+      })
+      .collect();
+    let thread = thread_tags(event);
+    let features = extract_features(event.content.expose(), &event.tags);
+    Self {
+      tag,
+      root: thread.root,
+      reply_to: thread.reply_to,
+      mention: thread.mention,
+      has: features.media,
+      site: features.sites,
+    }
+  }
+}
+
+/// The `tag` field term of a raw NIP-01 tag: `{name}:{value}`, or `#{name}:{sha256 hex}` for a
+/// value longer than [`INLINE_TAG_BYTES`]. None for a name that is not an ASCII letter.
+pub fn tag_key(name: char, value: &str) -> Option<String> {
   if !name.is_ascii_alphabetic() {
     return None;
   }

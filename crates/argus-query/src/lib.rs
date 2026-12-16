@@ -63,6 +63,7 @@ pub enum Predicate {
   Sentiment(String),
   Domain(String),
   Mode(Mode),
+  Sort(Sort),
   Live(bool),
 }
 
@@ -123,11 +124,33 @@ pub enum Mode {
   Keyword,
 }
 
+/// Result order (`sort:`). Only the OpenSearch backend orders by it; the tantivy backend
+/// ignores it like `mode:keyword`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+  /// `created_at` descending (the default).
+  Newest,
+  /// Relevance score descending.
+  Relevance,
+}
+
+impl Sort {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Newest => "newest",
+      Self::Relevance => "relevance",
+    }
+  }
+}
+
 pub struct ParsedQuery {
   pub ast: Expr,
   pub warnings: Vec<&'static str>,
   pub nip05: Vec<Nip05>,
   pub live: Option<bool>,
+  /// The `sort:` key, when given.
+  pub sort: Option<Sort>,
   canonical: String,
 }
 
@@ -145,7 +168,7 @@ impl ParsedQuery {
 
 impl Predicate {
   pub fn ignored(&self) -> bool {
-    self.warning().is_some() || matches!(self, Self::Mode(_) | Self::Live(_))
+    self.warning().is_some() || matches!(self, Self::Mode(_) | Self::Sort(_) | Self::Live(_))
   }
 
   fn warning(&self) -> Option<&'static str> {
@@ -187,6 +210,7 @@ impl Predicate {
       Self::Sentiment(value) => ("sentiment", value.clone()),
       Self::Domain(value) => ("domain", value.clone()),
       Self::Mode(Mode::Keyword) => ("mode", "keyword".into()),
+      Self::Sort(sort) => ("sort", sort.as_str().into()),
       Self::Live(value) => ("live", value.to_string()),
     };
     write!(output, "{key}:").expect("writing to String succeeds");

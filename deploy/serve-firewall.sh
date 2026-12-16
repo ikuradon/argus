@@ -15,7 +15,9 @@ fi
 write_jump() {
   local operation=$1 parent=$2 chain=$3
   local rule="-m comment --comment $owner -j $chain"
-  if iptables -w -C "$parent" -m comment --comment "$owner" -j "$chain" 2>/dev/null; then
+  # Discard stdout too: iptables-nft 1.8.7 prints the matched rule on -C, and this function's
+  # stdout is the iptables-restore stream.
+  if iptables -w -C "$parent" -m comment --comment "$owner" -j "$chain" >/dev/null 2>&1; then
     printf '%s\n' "-D $parent $rule"
   fi
   if [[ $operation == apply ]]; then

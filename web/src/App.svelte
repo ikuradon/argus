@@ -4,11 +4,15 @@
   import Chips from './components/Chips.svelte';
   import Detail from './components/Detail.svelte';
   import Results from './components/Results.svelte';
+  import Icon from './components/Icon.svelte';
+  import Logo from './components/Logo.svelte';
   import Saved from './components/Saved.svelte';
+  import { positiveTerms } from './lib/content';
   import { Controller } from './lib/controller.svelte';
   import { toCsv, toJson } from './lib/csv';
   import type { FormModel } from './lib/form';
-  import { addTerm, quoteV1Live } from './lib/queryops';
+  import { Profiles } from './lib/profiles';
+  import { addTerm, chipsOf, quoteV1Live, sortOf, withSort } from './lib/queryops';
   import { serialize } from './lib/serialize';
   import {
     browserStore,
@@ -24,6 +28,37 @@
 
   const c = new Controller();
   const persist = new Persist(browserStore());
+  // Author names: one kind 0 REQ per batch of new authors over the page's own WebSocket.
+  let profileVersion = $state(0);
+  const profiles = new Profiles({
+    url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/`,
+    // the upgrade and the REQ are each charged by the server: two tokens per lookup
+    allow: () => prefs.names && c.gate.take('background') && c.gate.take('background'),
+    onrated: (ms) => c.gate.pause(ms),
+    onchange: () => queueMicrotask(() => (profileVersion += 1))
+  });
+  const who = (pubkey: string) => {
+    void profileVersion; // re-read when names arrive
+    return prefs.names ? profiles.get(pubkey) : undefined;
+  };
+  $effect(() => {
+    if (!prefs.names) return;
+    const events = [...c.hits.map((h) => h.event), ...c.shownFresh];
+    let learned = false;
+    for (const e of events) learned = profiles.learn(e) || learned;
+    // bumped outside this effect's tracking, so the effect never reads what it writes
+    if (learned) queueMicrotask(() => (profileVersion += 1));
+    profiles.want(events.map((e) => e.pubkey));
+  });
+  // relative times are refreshed once a minute
+  let now = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => (now = Date.now()), 60_000);
+    return () => clearInterval(timer);
+  });
+  const terms = $derived(positiveTerms(c.parse.error ? null : c.parse.ast));
+  const sort = $derived(sortOf(c.parse.error ? null : c.parse.ast));
+  const conditionCount = $derived(c.parse.error ? 0 : chipsOf(c.parse.ast).length);
   let prefs = $state<Prefs>({ ...DEFAULT_PREFS });
   let saved = $state<SavedItem[]>([]);
   let showAdvanced = $state(false);
@@ -68,12 +103,16 @@
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    const onHide = () => c.dispose();
+    const onHide = () => {
+      c.dispose();
+      profiles.dispose();
+    };
     window.addEventListener('pagehide', onHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onHide);
       c.dispose();
+      profiles.dispose();
     };
   });
 
@@ -99,10 +138,25 @@
     advanced = c.openForm();
     showAdvanced = true;
   }
-  function applyAdvanced(form: FormModel, token: { at: number; ast: Expr | null }): boolean {
+  function applyAdvanced(form: FormModel, token: { at: number; ast: Expr | null }, run: boolean): boolean {
     const ok = c.applyForm(form, token);
     if (ok) showAdvanced = false;
+    if (ok && run && c.input) {
+      message = '';
+      void c.search();
+    }
     return ok;
+  }
+  async function setSort(value: 'newest' | 'relevance') {
+    await c.ensureParsed();
+    // the box may have changed while the parse was waiting: never overwrite newer text
+    if (c.parse.error || c.parsedAt !== c.inputVersion) return;
+    // a lone sort: is not a search (no positive term): leave an empty box alone
+    if (!withSort(c.parse.ast, 'newest')) return;
+    const next = withSort(c.parse.ast, value);
+    c.setInput(next ? serialize(next) : '');
+    if (c.executedQuery && next) await c.search();
+    else void c.parseNow('user');
   }
   function fromChips(text: string) {
     c.setInput(text);
@@ -136,7 +190,7 @@
     c.setInput(text);
     message =
       mode === 'word'
-        ? '「live:true」を引用（原文の一致）に直して入力欄に入れました。'
+        ? '「live:true」を引用（並びどおりの一致）に直して入力欄に入れました。'
         : '入力欄に入れました。検索ボタンで実行するとリアルタイムが有効になります。';
   }
 
@@ -242,18 +296,29 @@
 
 <header class="top">
   <div class="wrap">
-    <form class="row grow" role="search" onsubmit={submit}>
-      <div class="row searchrow">
-        <span class="brand">Argus</span>
+    <div class="bar">
+      <a
+        class="brand"
+        href="/"
+        onclick={(e) => {
+          e.preventDefault();
+          inputEl.focus();
+        }}
+      >
+        <Logo /><span class="brand-text">Argus</span>
+      </a>
+      <form class="searchbox" role="search" onsubmit={submit}>
+        <Icon name="search" />
         <input
           bind:this={inputEl}
           type="search"
           data-testid="search-input"
           aria-label="検索式"
-          placeholder="検索語 / 例: 猫 -犬 kind:1 since:今週"
+          placeholder="Nostr を検索（例: 猫 -犬 since:今週）"
           autocomplete="off"
           spellcheck="false"
           maxlength="1024"
+          enterkeyhint="search"
           value={c.input}
           oninput={(e) => c.setInput(e.currentTarget.value)}
           oncompositionstart={() => (c.composing = true)}
@@ -265,11 +330,73 @@
             if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) e.preventDefault();
           }}
         />
+        <button
+          type="button"
+          class="adv"
+          data-testid="advanced-button"
+          onclick={() => void openAdvanced()}
+          title="詳細検索"
+        >
+          <Icon name="sliders" /><span class="sr">詳細検索</span>
+          {#if conditionCount > 0}<span class="badge" aria-hidden="true">{conditionCount}</span>{/if}
+        </button>
+        <button type="submit" class="primary" data-testid="search-button" aria-busy={c.status === 'loading'}>
+          検索
+        </button>
+      </form>
+      <div class="actions">
+        <button
+          type="button"
+          class="ghost icon-btn"
+          data-testid="saved-button"
+          onclick={() => (showSaved = true)}
+          aria-label="保存した検索"
+          title="保存した検索"
+        >
+          <Icon name="bookmark" />
+        </button>
+        <button
+          type="button"
+          class="ghost icon-btn"
+          onclick={share}
+          disabled={!c.input}
+          aria-label="共有リンク"
+          title="共有リンク"
+        >
+          <Icon name="link" />
+        </button>
+        <button
+          type="button"
+          class="ghost icon-btn"
+          onclick={() => (showHelp = true)}
+          aria-label="ヘルプと設定"
+          title="ヘルプと設定"
+        >
+          <Icon name="help" />
+        </button>
       </div>
-      <button type="submit" class="primary" data-testid="search-button" aria-busy={c.status === 'loading'}>検索</button>
-      <button type="button" data-testid="advanced-button" onclick={() => void openAdvanced()}>詳細検索</button>
-    </form>
-    <div class="row toolbar">
+    </div>
+    <div class="toolbar">
+      <div class="segmented" role="group" aria-label="並び順">
+        <button
+          type="button"
+          aria-pressed={sort === 'newest'}
+          data-testid="sort-newest"
+          disabled={!!c.parse.error}
+          onclick={() => void setSort('newest')}
+        >
+          新しい順
+        </button>
+        <button
+          type="button"
+          aria-pressed={sort === 'relevance'}
+          data-testid="sort-relevance"
+          disabled={!!c.parse.error}
+          onclick={() => void setSort('relevance')}
+        >
+          関連度順
+        </button>
+      </div>
       <label class="switch" title={liveHint}>
         <input
           type="checkbox"
@@ -285,14 +412,10 @@
         />
         リアルタイム
       </label>
-      <span class="state" data-testid="live-state" data-state={c.liveState}>
+      <span class="live-state" data-testid="live-state" data-state={c.liveState}>
         {#if c.liveOn}{stateText[c.liveState]}{/if}{#if liveHint && !c.liveOn}
           {liveHint}{/if}
       </span>
-      <span class="spacer"></span>
-      <button type="button" data-testid="saved-button" onclick={() => (showSaved = true)}>保存した検索</button>
-      <button type="button" onclick={share} disabled={!c.input}>共有リンク</button>
-      <button type="button" onclick={() => (showHelp = true)} aria-label="ヘルプと設定">?</button>
     </div>
     {#if c.liveNote}<p class="errtext" role="alert">
         {c.liveNote}
@@ -330,28 +453,43 @@
       サーバの上限を取得できませんでした。標準の値で動作します（リアルタイムは無効）。
     </div>{/if}
   {#if c.status === 'idle' && c.hits.length === 0}
-    <section class="panel" data-testid="intro">
-      <h2 class="intro-title">Nostr の投稿を検索</h2>
-      <p>例（クリックで入力）:</p>
-      <ul>
-        {#each ['猫 写真', '猫 OR 犬 -spam', '"完全一致" kind:1 since:今週', 'from:npub1… t:nostr has:image'] as ex (ex)}
-          <li>
-            <button
-              type="button"
-              class="link"
-              onclick={() => {
-                c.setInput(ex);
-                inputEl.focus();
-              }}
-            >
-              {ex}
-            </button>
-          </li>
+    <section class="hero" data-testid="intro">
+      <div class="hero-mark"><Logo size={64} /></div>
+      <h2><span>Nostr</span> の投稿を検索</h2>
+      <p>日本語の全文検索。語・フレーズ・投稿者・期間・ハッシュタグを組み合わせて探せます。</p>
+      <div class="examples">
+        {#each ['猫 写真', '"今日は寒い" since:今週', 't:nostr has:image', '猫 OR 犬 -spam'] as ex (ex)}
+          <button
+            type="button"
+            onclick={() => {
+              c.setInput(ex);
+              inputEl.focus();
+            }}
+          >
+            {ex}
+          </button>
         {/each}
+      </div>
+      <ul class="cheats">
+        <li><code>猫 犬</code><br />すべて含む</li>
+        <li><code>猫 OR 犬</code><br />どちらか</li>
+        <li><code>-spam</code><br />除外</li>
+        <li><code>"今日は寒い"</code><br />並びどおり</li>
+        <li><code>from:npub1…</code><br />投稿者</li>
+        <li><code>since:今週</code><br />期間（JST）</li>
+        <li><code>t:nostr</code><br />ハッシュタグ</li>
+        <li><code>sort:relevance</code><br />関連度順</li>
       </ul>
     </section>
   {/if}
-  {#if c.status === 'loading'}<div class="banner" aria-busy="true" data-testid="loading">検索中…</div>{/if}
+  {#if c.status === 'loading' && c.hits.length === 0}
+    <div class="skeleton" aria-busy="true" data-testid="loading">
+      <span class="sr">検索中…</span>
+      <div></div>
+      <div></div>
+      <div></div>
+    </div>
+  {:else if c.status === 'loading'}<div class="banner" aria-busy="true" data-testid="loading">検索中…</div>{/if}
   {#if left > 0}
     <div class="banner warn" data-testid="countdown">
       サーバの指定により、送信を一時停止しています。<span aria-hidden="true" data-testid="countdown-seconds">
@@ -382,16 +520,25 @@
     </div>
   {/if}
   {#if c.hits.length > 0}
-    <div class="row mt8">
-      <span class="state">書き出し:</span>
-      <button type="button" data-testid="export-json" onclick={() => void exportAs('json', false)}>JSON</button>
-      <button type="button" data-testid="export-csv" onclick={() => void exportAs('csv', false)}>CSV</button>
+    <div class="results-head">
+      <h2 class="group-title">
+        結果 {c.hits.length} 件<span class="state">{c.nextCursor ? '続きあり' : ''}</span>
+      </h2>
+      <span class="spacer"></span>
+      <button type="button" class="small ghost" data-testid="export-json" onclick={() => void exportAs('json', false)}>
+        <Icon name="download" size={14} /> JSON
+      </button>
+      <button type="button" class="small ghost" data-testid="export-csv" onclick={() => void exportAs('csv', false)}>
+        <Icon name="download" size={14} /> CSV
+      </button>
       {#if c.nextCursor}
-        <button type="button" onclick={() => void exportAs('csv', true)}>残りも読み込んで CSV</button>
+        <button type="button" class="small ghost" onclick={() => void exportAs('csv', true)}>
+          残りも読み込んで CSV
+        </button>
       {/if}
     </div>
   {/if}
-  <Results {c} showScore={prefs.score} onopen={(e) => (detail = e)} />
+  <Results {c} showScore={prefs.score} images={prefs.images} {terms} {who} {now} onopen={(e) => (detail = e)} />
 </main>
 
 {#if showAdvanced && advanced}<Advanced
@@ -400,7 +547,14 @@
     onreopen={() => void openAdvanced()}
     onclose={() => (showAdvanced = false)}
   />{/if}
-{#if detail}<Detail event={detail} onclose={() => (detail = null)} onfilter={filterBy} />{/if}
+{#if detail}<Detail
+    event={detail}
+    author={who(detail.pubkey)}
+    images={prefs.images}
+    {terms}
+    onclose={() => (detail = null)}
+    onfilter={filterBy}
+  />{/if}
 {#if showSaved}<Saved
     items={saved}
     current={c.input}
@@ -419,8 +573,7 @@
     <h3>演算子</h3>
     <p>
       <code>猫 犬</code> すべて含む ・ <code>猫 OR 犬</code> どちらか ・ <code>-犬</code> 除外 ・
-      <code>"完全一致"</code>
-      ・ <code>(…)</code> グループ
+      <code>"今日は寒い"</code> 並びどおり（大小・全角半角・かな・空白の数は区別しない） ・ <code>(…)</code> グループ
     </p>
     <p>
       <code>from:</code> 投稿者 ・ <code>to:</code> 宛先 ・ <code>reply:</code> ・ <code>kind:</code> ・ <code>t:</code>
@@ -453,6 +606,14 @@
       <label class="switch">
         <input type="checkbox" bind:checked={prefs.shortcuts} onchange={savePrefs} /> 1 文字のショートカット
       </label>
+      <label class="switch">
+        <input type="checkbox" bind:checked={prefs.names} onchange={savePrefs} /> 投稿者の名前を表示（このサーバから kind
+        0 を読む）
+      </label>
+      <label class="switch">
+        <input type="checkbox" bind:checked={prefs.images} onchange={savePrefs} /> 画像とアイコンを表示（投稿者が指定した画像サーバから直接読み込むため、そのサーバに閲覧者の
+        IP アドレスが伝わります）
+      </label>
     </div>
     <p class="state">
       共有リンクの検索式は URL の # の後ろに入ります。URL
@@ -464,7 +625,9 @@
       onclick={() => {
         persist.clearAll();
         saved = [];
-        prefs = { ...DEFAULT_PREFS };
+        // the images choice survives: clearing must not start loading remote images again
+        prefs = { ...DEFAULT_PREFS, images: prefs.images };
+        if (!prefs.images) savePrefs();
         message = '保存データを削除しました。';
       }}
     >
@@ -492,7 +655,7 @@
     <p><code>{pending.q}</code></p>
     <div class="row">
       <button type="button" onclick={() => resolvePending('word')}>
-        語として検索（引用に直す。原文の一致に変わります）
+        語として検索（引用に直す。並びどおりの一致に変わります）
       </button>
       <button type="button" onclick={() => resolvePending('live')}>リアルタイムの指定として使う</button>
       <button type="button" onclick={() => resolvePending('cancel')}>取り消し</button>

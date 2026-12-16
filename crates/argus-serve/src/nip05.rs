@@ -71,6 +71,18 @@ impl Nip05Resolver {
     }))
   }
 
+  /// Answer `id` with `key` for an hour without fetching.
+  #[cfg(test)]
+  pub fn seed_for_test(&self, id: Nip05, key: Pubkey) {
+    self
+      .0
+      .cache
+      .lock()
+      .unwrap()
+      .entries
+      .insert(id, (Instant::now() + Duration::from_secs(3600), Some(key)));
+  }
+
   pub async fn keys(&self, ids: impl IntoIterator<Item = Nip05>) -> Result<Keys> {
     let mut keys = Keys::new();
     for id in ids {

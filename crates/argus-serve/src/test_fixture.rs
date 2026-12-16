@@ -29,19 +29,32 @@ pub(crate) fn test_server(root: &Path) -> Arc<Server> {
 }
 
 fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
+  test_server_os(root, config, None)
+}
+
+/// A test server; with `os` (client, mirror lag limits) it uses the OpenSearch backend.
+fn test_server_os(
+  root: &Path,
+  config: ServeConfig,
+  os: Option<(argus_os::Client, crate::os::Lag)>,
+) -> Arc<Server> {
   let generations = Arc::new(GenerationManager::new(
     root.into(),
     Duration::from_secs(600),
   ));
   let limits = Limits::new(config).unwrap();
   let metrics = Arc::new(Metrics::new().unwrap());
+  let os =
+    os.map(|(client, lag)| Arc::new(crate::os::OsBackend::new(client, lag, Arc::clone(&metrics))));
   Arc::new(Server {
     live: LiveHub::new(
       Arc::clone(&generations),
       Arc::clone(&limits),
       Arc::clone(&metrics),
+      os.clone(),
     ),
     generations,
+    os,
     resolver: Nip05Resolver::new(),
     limits,
     metrics,
@@ -50,6 +63,7 @@ fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
     before_initial_fifo: Mutex::default(),
+    before_os_recheck: Mutex::default(),
     before_page_confirm: Mutex::default(),
     before_http_handoff: Mutex::default(),
     before_ws_event_handoff: Mutex::default(),
@@ -59,7 +73,7 @@ fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
   })
 }
 
-async fn wait_for_batch(manager: &GenerationManager, batch: u64) {
+pub(crate) async fn wait_for_batch(manager: &GenerationManager, batch: u64) {
   let mut changed = manager.updates();
   tokio::time::timeout(Duration::from_secs(5), async {
     loop {
@@ -820,6 +834,8 @@ async fn historical_stored_read_errors_use_the_cursor_generation_status() {
   refresh.abort();
 }
 
+mod os_container;
+
 type GateClient =
   tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -833,10 +849,18 @@ struct GateFixture {
 }
 
 impl GateFixture {
-  async fn new(mut config: ServeConfig) -> Self {
+  async fn new(config: ServeConfig) -> Self {
+    Self::with_os(config, None).await
+  }
+
+  /// [`Self::new`] on the OpenSearch backend when `os` is given (client, mirror lag limits).
+  async fn with_os(
+    mut config: ServeConfig,
+    os: Option<(argus_os::Client, crate::os::Lag)>,
+  ) -> Self {
     config.trusted_proxies = vec!["127.0.0.1/32".into()];
     let root = tempfile::tempdir().unwrap();
-    let app = test_server_with(root.path(), config);
+    let app = test_server_os(root.path(), config, os);
     let first = event("starting fixture", 1, unix_now(), &[]);
     published(&app.generations.fields, root.path(), 1, [(first, 1)]);
     select(root.path(), 1);
@@ -860,6 +884,8 @@ impl GateFixture {
     let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
     let server = Arc::clone(&app);
     let live = tokio::spawn(async move { server.live.run().await });
+    let server = Arc::clone(&app);
+    let backend = tokio::spawn(async move { crate::os::run(server.os.as_deref()).await });
     wait_for_batch(&app.generations, 1).await;
     Self {
       root,
@@ -873,6 +899,7 @@ impl GateFixture {
         scrape.abort_handle(),
         refresh.abort_handle(),
         live.abort_handle(),
+        backend.abort_handle(),
       ],
     }
   }
@@ -3124,14 +3151,25 @@ async fn search_rejects_ambiguous_content_types_and_accepts_one_charset() {
   }
 }
 
-fn select(root: &Path, batch: u64) {
+pub(crate) fn select(root: &Path, batch: u64) {
   fs::write(root.join("NEXT"), format!("{batch}\n")).unwrap();
   fs::rename(root.join("NEXT"), root.join("CURRENT")).unwrap();
 }
 
 pub(crate) fn event(text: &str, kind: u16, created_at: u64, tags: &[&[&str]]) -> Event {
+  signed(text, kind, created_at, tags, [7; 32])
+}
+
+/// An event signed with `secret`.
+pub(crate) fn signed(
+  text: &str,
+  kind: u16,
+  created_at: u64,
+  tags: &[&[&str]],
+  secret: [u8; 32],
+) -> Event {
   let secp = Secp256k1::new();
-  let key = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array([7; 32]).unwrap());
+  let key = Keypair::from_secret_key(&secp, &SecretKey::from_byte_array(secret).unwrap());
   let mut event = Event {
     id: EventId::from_bytes([0; 32]),
     pubkey: Pubkey::from_bytes(key.x_only_public_key().0.serialize()),
@@ -4760,7 +4798,7 @@ async fn web_public_origin_is_validated_at_startup() {
       public_origin: Some(origin.into()),
       ..ServeConfig::default()
     };
-    let result = crate::run_server(&config, root.path(), None, 600).await;
+    let result = crate::run_server(&config, &Default::default(), root.path(), None, 600).await;
     assert!(result.is_err(), "{origin}");
   }
   let fixture = GateFixture::new(ServeConfig {
@@ -4772,6 +4810,64 @@ async fn web_public_origin_is_validated_at_startup() {
   let policy = header(&headers, "content-security-policy");
   assert!(policy.contains("connect-src 'self' wss://search.example;"));
   assert!(policy.ends_with("upgrade-insecure-requests"));
+}
+
+#[tokio::test]
+async fn web_public_origin_fills_the_link_preview_and_serves_the_images() {
+  let fixture = GateFixture::new(ServeConfig {
+    public_origin: Some("https://search.example".into()),
+    ..ServeConfig::default()
+  })
+  .await;
+  let (status, headers, body) = raw_http(
+    fixture.addr,
+    "GET",
+    "/",
+    &[("Accept", "text/html"), ("Accept-Encoding", "br, gzip")],
+  )
+  .await;
+  assert_eq!(status, 200);
+  if crate::web::STUB {
+    return;
+  }
+  // the page with absolute preview tags is sent as its one uncompressed representation
+  assert_eq!(header(&headers, "content-encoding"), "");
+  let page = String::from_utf8_lossy(&body);
+  assert!(
+    page.contains("content=\"https://search.example/og.jpg\""),
+    "{page}"
+  );
+  assert!(!page.contains("argus:og"));
+  let (status, _, _) = raw_http(
+    fixture.addr,
+    "GET",
+    "/",
+    &[
+      ("Accept", "text/html"),
+      ("If-None-Match", header(&headers, "etag")),
+    ],
+  )
+  .await;
+  assert_eq!(status, 304);
+  // only the preview image may be embedded by other sites
+  for (path, mime, corp) in [
+    ("/og.jpg", "image/jpeg", "cross-origin"),
+    ("/apple-touch-icon.png", "image/png", "same-origin"),
+    ("/favicon.svg", "image/svg+xml", "same-origin"),
+  ] {
+    let (status, headers, _) = raw_http(fixture.addr, "GET", path, &[]).await;
+    assert_eq!(status, 200, "{path}");
+    assert_eq!(header(&headers, "content-type"), mime, "{path}");
+    assert_eq!(
+      header(&headers, "cross-origin-resource-policy"),
+      corp,
+      "{path}"
+    );
+  }
+  // without a public origin the page keeps no preview image at all
+  let local = GateFixture::new(ServeConfig::default()).await;
+  let (_, _, body) = raw_http(local.addr, "GET", "/", &[("Accept", "text/html")]).await;
+  assert!(!String::from_utf8_lossy(&body).contains("og:image"));
 }
 
 #[tokio::test]

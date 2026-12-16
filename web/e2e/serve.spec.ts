@@ -31,8 +31,8 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
   });
 
   test('compression is negotiated per representation and ETags differ', async ({ app, stack }) => {
-    const get = (enc: string, extra: Record<string, string> = {}) =>
-      fetch(`${stack.direct}/`, {
+    const get = (enc: string, extra: Record<string, string> = {}, path = '/favicon.svg') =>
+      fetch(`${stack.direct}${path}`, {
         headers: { accept: 'text/html', 'accept-encoding': enc, 'x-forwarded-for': '10.1.1.1', ...extra }
       });
     const identity = await get('identity');
@@ -43,14 +43,31 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
     expect(identity.headers.get('content-encoding')).toBeNull();
     const tags = new Set([identity.headers.get('etag'), br.headers.get('etag'), gz.headers.get('etag')]);
     expect(tags.size).toBe(3);
-    expect(Buffer.from(await identity.arrayBuffer()).toString()).toContain('<div id="app">');
+    expect(Buffer.from(await identity.arrayBuffer()).toString()).toContain('<svg');
     // another representation's ETag does not validate this one
     const mixed = await get('br', { 'if-none-match': gz.headers.get('etag') as string });
     expect(mixed.status).toBe(200);
     const none = await get('identity;q=0, br;q=0, gzip;q=0');
     expect(none.status).toBe(406);
     expect(none.headers.get('cache-control')).toBe('no-store');
-    expect(app.origin).toBeTruthy();
+    // with a public origin the page carries absolute link-preview tags and is its one
+    // uncompressed representation
+    const page = await get('br, gzip', {}, '/');
+    expect(page.headers.get('content-encoding')).toBeNull();
+    const html = Buffer.from(await page.arrayBuffer()).toString();
+    expect(html).toContain('<div id="app">');
+    // the configured public origin (the stack sets http://localhost:<proxy port>), not the request Host
+    expect(html).toContain(`<meta property="og:image" content="http://localhost:${stack.proxyPort}/og.jpg" />`);
+    expect((await get('identity;q=0', {}, '/')).status).toBe(406);
+    for (const [path, mime, corp] of [
+      ['/og.jpg', 'image/jpeg', 'cross-origin'],
+      ['/apple-touch-icon.png', 'image/png', 'same-origin']
+    ] as const) {
+      const r = await fetch(`${app.origin}${path}`);
+      expect(r.status, path).toBe(200);
+      expect(r.headers.get('content-type')).toBe(mime);
+      expect(r.headers.get('cross-origin-resource-policy'), path).toBe(corp);
+    }
   });
 
   test('unknown paths are 404 (never the HTML), NIP-11 and API keep no-store, HEAD is 405', async ({ app, stack }) => {
@@ -94,7 +111,7 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
     });
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    await app.goto(page);
+    await app.goto(page, '', { names: true }); // the author-name socket is part of the session
     await searchBox(page).fill('猫 OR 犬');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();

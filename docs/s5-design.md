@@ -28,7 +28,7 @@
 | ranking・partial・coverage | 型と表示部品は作る（応答に含まれていれば出す。S3 では出ないので試験は fixture の応答で行う） | 同上 |
 | Search API の変更・サーバの検索ロジック | 触らない。`web.rs`・`http.rs` の asset 配信まわりの最小の変更だけ（§6.3） | — |
 | 署名の検証、プロフィール（kind 0）の自動取得、リプライの木、返信・投稿 | 入れない（読み取り専用のリレー） | — |
-| 外部の画像・アイコン・フォント・分析 | 入れない（CSP で禁止、§7） | — |
+| 外部のフォント・分析 | 入れない（CSP で禁止、§7）。画像だけは例外で、アイコン・バナー・本文の画像のプレビューを https で読み込む（§7.2、設定で止められる） | — |
 
 契約は S4 の `docs/api.md`（`/api/similar`・`/api/profiles`、応答の `ranking`/`partial`/`coverage`、body の `weight`）に合わせて型を書く。S4 の入った main へ rebase するときは `just check` と画面試験をやり直す（計画 §4 S5）。
 
@@ -270,10 +270,10 @@ UI の通常の検索・ページ送りは HTTP。WS は**リアルタイムの�
 ### 5.4 本文・npub の表示の安全（HTML の注入を防ぐ）
 
 - 本文・タグ・プロフィールの文字列は**常にテキストとして**描画する。`{@html}`・`innerHTML`・`outerHTML`・`insertAdjacentHTML`・`document.write`・`eval`・`new Function` を禁止（ESLint と CI の grep。`web/src` と生成物の両方）。
-- リンク化: 本文から `https?://` の URL だけを検出し、`new URL()` で解析して `http:`／`https:` のみ許可。`<a href rel="noopener noreferrer nofollow ugc" target="_blank">` で、表示は元の文字列（ホスト名を偽装する Unicode は Punycode を併記する）。`javascript:`・`data:`・`nostr:` はリンクにしない（テキスト）。画像・動画は**埋め込まない**（外部への通信を発生させない。CSP の `img-src` も許さない）。
+- リンク化: 本文から `https?://` の URL だけを検出し、`new URL()` で解析して `http:`／`https:` のみ許可。`<a href rel="noopener noreferrer nofollow ugc" target="_blank">` で、表示は元の文字列（ホスト名を偽装する Unicode は Punycode を併記する）。`javascript:`・`data:`・`nostr:` はリンクにしない（テキスト）。画像は https の URL だけをサムネイルとして表示する（`loading=lazy`・`referrerpolicy=no-referrer`・固定の枠。http は https に読み替え、読み込みに失敗したらリンクだけを残す。NIP-92 の `imeta` の `m`・`dim`・`alt` を使い、NIP-36 の `content-warning` があればぼかす）。動画はリンクのまま。画像サーバには閲覧者の IP が伝わるため、設定「画像とアイコンを表示」で止められる（CSP は `img-src 'self' data: https:`）。
 - 制御用の双方向文字（U+202A〜202E、U+2066〜2069）、ゼロ幅、制御文字は、表示のときに可視の記号に置き換える（本文の見た目での偽装を防ぐ）。1 つの本文の表示長に上限（詳細は全文だが 200 KB を超えたら切る）。
 - npub・note・nevent は自前の bech32 でエンコードし、`textContent` で出す。`from:` の値にする際は検索式の字句に使える形だけ（npub か 64 hex）。検索式に入れる文字列は常にサーバの正規化に任せ、TS で NFKC をかけない。
-- kind 0 の JSON は `JSON.parse` の例外を捕まえ、文字列の項目だけ使い長さを制限する（`picture`・`banner`・`website` は読み込まない）。
+- kind 0 の JSON は `JSON.parse` の例外を捕まえ、文字列の項目だけ使い長さを制限する。`picture`・`banner` は https の画像としてだけ読み込み（http は https に読み替え、ローカルのホストや私用のアドレスは使わない）、`website` はリンクにする（表示はホストを省略せず、パスだけ短くする）。
 - URL の `#` から読む式は、検索欄に text として入れるだけで、実行は利用者の操作（または初回の読み込み時の 1 回の自動検索）。
 
 ## 6. バイナリへの埋め込み
@@ -299,10 +299,10 @@ crates/argus-serve/src/web.rs 配信
 
 | 項目 | 規則 |
 | --- | --- |
-| パスと対象 | `GET /`（NIP-11 の `Accept`・WebSocket の Upgrade でないとき）→ `index.html`。`GET /assets/<hash つきの名前>` と `GET /favicon.svg`、`GET /THIRD_PARTY.txt`。それ以外は 404。**SPA の戻り先は `/` だけ**: 検索式は `#` の中なので、深いパスの戻り先（`/anything` → index.html）は**作らない**（API・NIP-11 と曖昧になり、`/api/` の未提供パスが HTML になるのを防ぐ） |
+| パスと対象 | `GET /`（NIP-11 の `Accept`・WebSocket の Upgrade でないとき）→ `index.html`。`GET /assets/<hash つきの名前>` と `GET /favicon.svg`、`GET /apple-touch-icon.png`、`GET /og.jpg`、`GET /THIRD_PARTY.txt`。それ以外は 404。**SPA の戻り先は `/` だけ**: 検索式は `#` の中なので、深いパスの戻り先（`/anything` → index.html）は**作らない**（API・NIP-11 と曖昧になり、`/api/` の未提供パスが HTML になるのを防ぐ） |
 | Content-Type | `text/html; charset=utf-8`、`text/javascript; charset=utf-8`、`text/css; charset=utf-8`、`image/svg+xml`、`text/plain; charset=utf-8`。`X-Content-Type-Options: nosniff` |
 | 圧縮 | `Accept-Encoding` の `br` → `gzip` → identity の順で選ぶ（q 値と `identity;q=0` を解釈）。`Content-Encoding` と `Vary: Accept-Encoding` を付ける。`Content-Length` を付ける。圧縮はビルド時のみで、実行時に圧縮しない（CPU を使わない） |
-| キャッシュ | `/assets/…`: `Cache-Control: public, max-age=31536000, immutable`。`index.html`・`favicon.svg`・`THIRD_PARTY.txt`: `no-cache`（`ETag`＝内容の sha256 の先頭、`If-None-Match` で 304）。**API・NIP-11・エラーは今のまま `no-store`** |
+| キャッシュ | `/assets/…`: `Cache-Control: public, max-age=31536000, immutable`。`index.html`・`favicon.svg`・`apple-touch-icon.png`・`og.jpg`・`THIRD_PARTY.txt`: `no-cache`（`ETag`＝内容の sha256 の先頭、`If-None-Match` で 304）。**API・NIP-11・エラーは今のまま `no-store`** |
 | ハッシュ | ファイル名のハッシュは内容から。`index.html` が参照する `/assets/…` が存在することをビルド時（`pack.mjs`）と起動時の試験で確かめる |
 | セキュリティの見出し | `index.html` と全アセットに §7.1 の CSP ほかを付ける（`index.html` で効く。アセットにも付けて害はない） |
 | メソッド | GET のみ。HEAD は 405 のまま（今の挙動を変えない）か、GET と同じ見出しで本文なし（判断を求める、§9）。`OPTIONS /` は現状どおり CORS の 204 |
@@ -319,7 +319,7 @@ crates/argus-serve/src/web.rs 配信
 
 静的な配信は API の経路と **middleware も上限も別**にする（D39）。詳細は §10.1。
 
-- 新しい独立のルーター `argus-static`（`parentRefs` なし、`priority: 10015`）: `Host(search.yabu.me) && Method(GET) && (PathPrefix(/assets/) || Path(/favicon.svg) || Path(/THIRD_PARTY.txt) || (Path(/) && !HeaderRegexp(Accept, nostr\+json) && !HeaderRegexp(Upgrade, (?i)^websocket$)))`。middleware は専用の `argus-static-inflight`（`inFlightReq` 8）。サービスは既存の `argus-public-http`。`accessLogs: false`・`tracing: false`。
+- 新しい独立のルーター `argus-static`（`parentRefs` なし、`priority: 10015`）: `Host(search.yabu.me) && Method(GET) && (PathPrefix(/assets/) || Path(/favicon.svg) || Path(/apple-touch-icon.png) || Path(/og.jpg) || Path(/THIRD_PARTY.txt) || (Path(/) && !HeaderRegexp(Accept, nostr\+json) && !HeaderRegexp(Upgrade, (?i)^websocket$)))`。middleware は専用の `argus-static-inflight`（`inFlightReq` 8）。サービスは既存の `argus-public-http`。`accessLogs: false`・`tracing: false`。
 - NIP-11（`Accept: application/nostr+json` の `GET /`）・`OPTIONS /`・2 つの POST API は従来の `argus-http`（`argus-http-inflight` 16）のまま。HTML の `GET /` だけが静的の側に移る。
 - HEAD・その他のメソッド・公開していないパス・別の Host は、どのルーターにも合わず従来の閉鎖経路（`traefik-closed.yaml`）に落ちる。**HEAD の 405 は、サーバに直接つないだときの応答**（`/` は 405、未提供のパスは 404）で、公開経路は HEAD を通さない。HEAD の経路は足さない。
 - 共有の Traefik の他のホストに触れない。公開の適用は S6／運用担当。
@@ -338,7 +338,7 @@ crates/argus-serve/src/web.rs 配信
 
 ```
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self';
-  img-src 'self' data:; font-src 'none'; connect-src 'self' wss://search.yabu.me;
+  img-src 'self' data: https:; font-src 'none'; connect-src 'self' wss://search.yabu.me;
   base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none';
   manifest-src 'none'; worker-src 'none'; upgrade-insecure-requests
 Referrer-Policy: no-referrer
@@ -349,12 +349,12 @@ Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
 ```
 
 - `connect-src 'self'` だけでは古い Safari・Firefox で同一 origin の `wss:` を許さない実装がある。公開のホスト名を **`[serve].public_origin`（新しい任意の設定）から組み立て**て CSP に入れる案を推す（ビルド済みのバイナリにホスト名を固定しない）。設定が無いときは `'self'` のみ。S3R の設定の追加に当たるので承認を求める（§9）。ローカル（Playwright）は `ws://127.0.0.1:…` を許す設定で試験する。
-- `script-src 'self'` のみ（`unsafe-inline`・`unsafe-eval` なし）。`index.html` にインラインのスクリプト・スタイルを書かない（Vite の preload の polyfill も無効にする。対象ブラウザは近年の evergreen）。`frame-ancestors 'none'` で埋め込みを拒む。`data:` は画像（`img-src`）だけで、保存用の SVG のアイコンなどに限る。
+- `script-src 'self'` のみ（`unsafe-inline`・`unsafe-eval` なし）。`index.html` にインラインのスクリプト・スタイルを書かない（Vite の preload の polyfill も無効にする。対象ブラウザは近年の evergreen）。`frame-ancestors 'none'` で埋め込みを拒む。`data:` は画像（`img-src`）だけで、保存用の SVG のアイコンなどに限る。`https:` も画像だけで、アイコン・バナー・本文の画像のプレビューに使う。
 - `target="_blank"` のリンクは外部サイトを開くだけで、Argus からの参照元（`Referer`）は `no-referrer` で消える。
 
 ### 7.2 外部への通信
 
-ページの読み込みと実行中に**外部のホストへ通信しない**（フォント・画像・アイコン・分析・CDN・ソースマップの外部参照なし）。CSP の違反は Playwright で検出する（`securitypolicyviolation` と、リクエストの先を監視して `self` 以外があれば失敗）。
+ページの読み込みと実行中に**外部のホストへ通信しない**（フォント・分析・CDN・ソースマップの外部参照なし）。例外は画像だけ: 設定「画像とアイコンを表示」（既定で有効）が有効なとき、kind 0 の picture・banner と本文の画像を、投稿者が指定した画像サーバから https で直接読み込む（`referrerpolicy=no-referrer`・遅延読み込み。画像サーバには閲覧者の IP が伝わる。画像のプロキシは無い）。設定を切れば外部へは何も送らない。CSP の違反は Playwright で検出する（`securitypolicyviolation` と、リクエストの先を監視して `self` 以外があれば失敗）。
 
 ### 7.3 localStorage に置くもの
 
@@ -406,11 +406,11 @@ Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
 | T21 | `serve_dispatch_priority` | R/B | `Accept: application/nostr+json` → NIP-11、Upgrade → WS（8081）か 400（8080）、それ以外 → UI。**既存の NIP-11・WS・API の応答と `no-store` が変わっていない**（回帰） | ○ |
 | T22 | `serve_encoding` | B | `Accept-Encoding: br`/`gzip`/`identity`/`identity;q=0`/`br;q=0`/未指定で期待の `Content-Encoding`・`Vary`・本文（展開して identity と一致） | ○ |
 | T23 | `serve_404_no_spa` | B | `/nope`・`/assets/none.js`・`/api/unknown`・`/index.html` は 404（HTML を返さない）。`POST /` は 405 | ○ |
-| T24 | `csp_no_violation` | P＋B | 通常の操作（検索・フォーム・書き出し・ライブ）の最中に CSP の違反ゼロ、外部ホストへのリクエストゼロ、インラインのスクリプト・スタイルゼロ | ○ |
+| T24 | `csp_no_violation` | P＋B | 通常の操作（検索・フォーム・書き出し・ライブ）の最中に CSP の違反ゼロ、インラインのスクリプト・スタイルゼロ。設定「画像とアイコンを表示」が無効なら外部ホストへのリクエストゼロ。有効なら外部への通信は https の画像（アイコン・バナー・本文の画像。`referrerpolicy=no-referrer`・遅延読み込み・ローカルのホストは読まない）だけ | ○ |
 | T25 | `csp_blocks_injection` | P | 本文に `<img src=x onerror=…>`・`<script>`・`javascript:` のリンク・`"><svg onload>` を含む投稿（fixture）を表示してもスクリプトが走らない、DOM に要素が増えない、リンクは許可したスキームだけ | ○ |
 | T26 | `embedded_present` | R | `ARGUS_REQUIRE_WEB=1` のビルドでスタブが入っていない。スタブのビルドでは「未ビルド」の 1 枚を返し、`just check` が Node なしで通る | ○ |
 | T27 | `build_reproducible` | CI | 2 回の `web-build` で `manifest.json` が同一、ロックファイルの差分なし、予算（JS ≤90 KB gz・CSS ≤15 KB gz・バイナリの増分 ≤1.5 MB）、ライセンスの許可リスト | ○ |
-| T28 | `traefik_routes` | `tests/traefik-listeners.py` | ローカルの Traefik v3 で `/assets/…`・`/favicon.svg`・`/` が届き、他のパスや POST の `/assets/` は届かない。既存の API・WS の経路が不変 | ○ |
+| T28 | `traefik_routes` | `tests/traefik-listeners.py` | ローカルの Traefik v3 で `/assets/…`・`/favicon.svg`・`/apple-touch-icon.png`・`/og.jpg`・`/` が届き、他のパスや POST の `/assets/` は届かない。既存の API・WS の経路が不変 | ○ |
 
 ### 8.3 リアルタイム（`live:true`）
 
@@ -436,7 +436,7 @@ Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
 | T43 | `busy_503` | P（偽のサーバ）＋B | 503 の自動再試行は最大 2 回（バックオフ）、以降は手動。実バイナリで `http_connections` を 1 にして混雑を作る | ○ |
 | T44 | `partial_display` | P（fixture の応答） | `partial:true`＋`reason`＋`coverage`（null を含む）の表示。S3 の応答（フィールドなし）で崩れない | ○ |
 | T45 | `s4_slots_disabled` | P | つまみ・mode・似た投稿・プロフィールが無効で「準備中」、HTTP の本文に `weight`・`mode:semantic` が出ない。`FEATURE_SEMANTIC` を true にした試験ビルドでは本文に `weight` が付く（有効化の前提の確認。S4 の後の rebase 試験の下地） | ○ |
-| T46 | `no_secret_leak` | P | `console` に検索語・本文・npub・カーソルが出ない、localStorage に履歴・投稿が無い、ネットワークに外部のホストが無い、0 件の文言が理由に触れない | ○ |
+| T46 | `no_secret_leak` | P | `console` に検索語・本文・npub・カーソルが出ない、localStorage に履歴・投稿が無い、ネットワークに外部のホストが無い（画像の設定が有効なときの https の画像を除く。無効なら 1 件も無い。「保存データをすべて削除」でも画像の設定は変わらない）、0 件の文言が理由に触れない | ○ |
 | T47 | `bidi_and_links` | U＋P | 双方向制御文字の置換、`javascript:`・`data:`・巨大な URL・`＠`・IDN のリンク化、`rel`/`target` | ○ |
 | T48 | `nip11_fallback` | U＋P | NIP-11 が取れない・壊れているときの既定値、`max_limit` を超える `limit` を送らない | |
 
@@ -527,7 +527,7 @@ live →(CLOSED invalid:/unsupported:)→ failed(表示)   連続 3 回の接続
 
 - `build.rs`: `cargo:rerun-if-env-changed=ARGUS_REQUIRE_WEB`、`rerun-if-changed=../../web/dist`（ディレクトリ全体）。
 - **manifest は JSON でなく固定形式の `manifest.tsv`**（1 行 = `パス⇥MIME⇥sha256⇥バイト数`）。build.rs は新しい parser の依存を持たず、検証のために既存の workspace 依存 `sha2` を build-dependency に登録する。
-- 検証（不合格はビルドの失敗）: パスは `^(index\.html|favicon\.svg|THIRD_PARTY\.txt|assets/[A-Za-z0-9._-]+\.(js|css))$` かつ `..`・絶対パスなし、MIME は拡張子から固定（manifest の値と一致）、`p`・`p.br`・`p.gz` が存在し、実体が `dist` の外に出ない（`canonicalize` して `starts_with`）、sha256 とサイズが一致、`index.html` が参照する `/assets/…` がすべて manifest にある、`*.map` が dist にあれば失敗（source map は作らない）、manifest にない公開外のファイル（圧縮元・manifest 自身）は表に入れない。
+- 検証（不合格はビルドの失敗）: パスは `^(index\.html|favicon\.svg|apple-touch-icon\.png|og\.jpg|THIRD_PARTY\.txt|assets/[A-Za-z0-9._-]+\.(js|css))$` かつ `..`・絶対パスなし、MIME は拡張子から固定（manifest の値と一致）、`p`・`p.br`・`p.gz` が存在し、実体が `dist` の外に出ない（`canonicalize` して `starts_with`）、sha256 とサイズが一致、`index.html` が参照する `/assets/…` がすべて manifest にある、`*.map` が dist にあれば失敗（source map は作らない）、manifest にない公開外のファイル（圧縮元・manifest 自身）は表に入れない。
 - `dist` が**無い**かつ `ARGUS_REQUIRE_WEB` が 1 でない → スタブ。`dist` が**ある**なら、必須でなくても検証し、壊れていれば失敗（黙ってスタブにしない）。`ARGUS_REQUIRE_WEB=1` で無ければ失敗。T26: 同じ target で スタブ → 必須 → dist 作成 → 変更 → 削除 を順に（`cargo build` を繰り返し、再ビルドされることを確認）。
 - Docker: Node は固定の版・digest・`npm ci --ignore-scripts`、`ARGUS_REQUIRE_WEB=1`。実バイナリに埋め込まれたことを、起動したバイナリの `GET /` がスタブでない（`<title>Argus` と `/assets/` の参照）ことで検査する。
 - 配信: `Accept-Encoding` は複数ヘッダを連結し、q 値・`*`・`identity;q=0` を解釈。`br`>`gzip`>identity の優先で、受け入れ可能なものが 1 つもなければ 406（`no-store`）。`ETag` は**表現ごと**（identity・br・gz それぞれのバイト列の sha256 の先頭 16 hex の強い ETag）。`If-None-Match` は一覧・`*`・`W/` を解釈し、選んだ表現の ETag と一致すれば 304（`ETag`・`Cache-Control`・`Vary` を付ける）。別の圧縮の ETag が来ても、選んだ表現と違えば 200。`/` は NIP-11 と同じ URL なので `Vary: Accept, Accept-Encoding`、アセットは `Vary: Accept-Encoding`。API・NIP-11・エラーは今のまま `no-store`。T20〜T23 に反映。

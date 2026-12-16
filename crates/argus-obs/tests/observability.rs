@@ -341,3 +341,51 @@ fn history_events_per_second_defaults_to_the_owner_rate() {
   assert_eq!(config.sources[0].history_events_per_second(), 500);
   assert!(parse("history_events_per_second = 0").is_err());
 }
+
+#[test]
+fn opensearch_settings_parse_with_env_overrides() {
+  use argus_obs::ConfigError;
+  use argus_proto::SearchBackend;
+
+  let defaults = Config::parse(None, |_| Ok(None)).unwrap();
+  assert_eq!(defaults.serve.search_backend, SearchBackend::Tantivy);
+  assert_eq!(defaults.serve.mirror_lag_limit_seconds, 60);
+  assert_eq!(defaults.opensearch.timeout_ms, 2000);
+  let text = "[opensearch]\nurl = \"http://search.example:9200\"\ntimeout_ms = 1500\n\
+              [serve]\nsearch_backend = \"opensearch\"\nmirror_lag_limit_seconds = 30\n";
+  let cfg = Config::parse(Some(text), |_| Ok(None)).unwrap();
+  assert_eq!(cfg.opensearch.url, "http://search.example:9200");
+  assert_eq!(cfg.opensearch.timeout_ms, 1500);
+  assert_eq!(cfg.serve.search_backend, SearchBackend::Opensearch);
+  assert_eq!(cfg.serve.mirror_lag_limit_seconds, 30);
+  let cfg = Config::parse(Some(text), |name| {
+    Ok(match name {
+      "ARGUS_OPENSEARCH_URL" => Some("http://other.example:9201".into()),
+      "ARGUS_SEARCH_BACKEND" => Some("tantivy".into()),
+      _ => None,
+    })
+  })
+  .unwrap();
+  assert_eq!(cfg.opensearch.url, "http://other.example:9201");
+  assert_eq!(cfg.serve.search_backend, SearchBackend::Tantivy);
+  for (name, value) in [
+    ("ARGUS_SEARCH_BACKEND", "OpenSearch"),
+    ("ARGUS_OPENSEARCH_URL", "https://search.example"),
+    ("ARGUS_OPENSEARCH_URL", "http://user:pw@search.example"),
+  ] {
+    assert!(matches!(
+      Config::parse(None, |n| Ok((n == name).then(|| value.into()))),
+      Err(ConfigError::Environment(n)) if n == name
+    ));
+  }
+  for invalid in [
+    "[opensearch]\nurl = \"opensearch:9200\"\n",
+    "[opensearch]\ntimeout_ms = 0\n",
+  ] {
+    assert!(matches!(
+      Config::parse(Some(invalid), |_| Ok(None)),
+      Err(ConfigError::OpenSearch)
+    ));
+  }
+  assert!(Config::parse(Some("[opensearch]\nuser = \"x\"\n"), |_| Ok(None)).is_err());
+}

@@ -83,6 +83,28 @@ mv -f -- "$tmp" /run/argus-metrics/ingest.prom
 reader age は保持中の最古の reader の年齢で、更新のない期間にも増える。
 安全モードと ingest 停止は同時に発報することがある。
 
+## argus-mirror の metrics と OpenSearch の規則
+
+検索を OpenSearch で動かすときだけ使う（`docs/runbook-opensearch.md`）。`argus-mirror` は
+内部ネットワークだけで `19191` を待つので、serve と同じ形の systemd socket で
+`ListenStream=127.0.0.1:19192` を受け、コンテナの netns の `127.0.0.1:19191` へ中継する。
+コンテナの指定には名前ではなく Compose の問い合わせを使う。
+
+```sh
+#!/bin/sh
+set -eu
+cd <配備ディレクトリ>
+pid=$(docker inspect --format '{{.State.Pid}}' "$(docker compose --profile search ps -q argus-mirror)")
+test "$pid" -gt 1
+exec nsenter --target "$pid" --net socat STDIO TCP4:127.0.0.1:19191
+```
+
+`opensearch-alerts.yaml` は backfill の完了後に ruler へ取り込み、戻すときは先に外す。
+試験は `opensearch-alerts.test.yaml`（`promtool test rules`）。ヒープと GC には指標がないので、
+ダッシュボードには `argus_mirror_lag_seconds`・`argus_mirror_opensearch_up`・
+`argus_serve_os_errors_total`・`argus_serve_mirror_behind` と、ホストのメモリ PSI・iowait・
+ディスク読み出しを並べ、ヒープと GC は runbook の `_nodes/stats` で見る。
+
 ## ラベルとログ
 
 固定の job、site、router、source、処理区分、HTTP status を使う。

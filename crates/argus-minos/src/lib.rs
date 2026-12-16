@@ -20,7 +20,9 @@ pub trait Judge: Send + Sync {
   fn name(&self) -> &'static str;
   /// Change the version when code, thresholds, or configuration change the decision.
   fn version(&self) -> u64;
-  /// Only the initial authenticity, time and size checks run for deletion requests.
+  /// Only the judges that return true run for deletion requests (kind 5): authenticity and time.
+  /// The size policy and the content policies do not, so every readable deletion is honored; the
+  /// only size limit of a kind 5 event is the pipeline's absolute input limit.
   fn checks_deletions(&self) -> bool {
     false
   }
@@ -202,9 +204,6 @@ impl Judge for Size {
       hash.update((limit as u64).to_be_bytes());
     }
     truncate(hash)
-  }
-  fn checks_deletions(&self) -> bool {
-    true
   }
   fn judge(&self, input: &SourcedEvent, _: u64) -> Decision {
     let event = &input.event;

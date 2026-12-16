@@ -1,0 +1,25 @@
+# One node, reachable only over the internal compose network: no published port, and no security
+# plugin (the image removes it), so anything on that network has full access.
+cluster.name: argus-search
+node.name: argus-search-1
+discovery.type: single-node
+# The container joins only the internal network; _local_ is for the healthcheck.
+network.host: ["_local_", "_site_"]
+http.port: 9200
+
+# The container's memory limit is the bound. memlock would need host privileges.
+bootstrap.memory_lock: false
+
+# Indices are created explicitly (by `argus mirror` and `serve`), never by a stray write.
+action.auto_create_index: false
+
+# One node has nowhere to move shards, so only the flood stage matters: it makes the indices
+# read-only. Absolute values are free space left, so the rule does not scale with a large shared disk.
+cluster.routing.allocation.disk.threshold_enabled: true
+cluster.routing.allocation.disk.watermark.low: 20gb
+cluster.routing.allocation.disk.watermark.high: 15gb
+cluster.routing.allocation.disk.watermark.flood_stage: 10gb
+
+# Open point-in-time contexts (default 300). serve keeps at most 512 of its own (relevance
+# cursors); the rest is headroom.
+search.max_open_pit_context: 1000

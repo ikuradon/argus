@@ -124,8 +124,13 @@ fn initial_checks_and_kind_five_exception() {
       denied_list(sample.event.pubkey),
     );
     expect_rejection(
-      small.evaluate(deletion.clone(), 10, &()).unwrap().verdict,
+      small.evaluate(sample.clone(), 10, &()).unwrap().verdict,
       Rejection::Size,
+    );
+    // The size policy does not apply to a deletion request.
+    assert_eq!(
+      small.evaluate(deletion.clone(), 10, &()).unwrap().verdict,
+      Verdict::Accept
     );
     assert_ne!(small.version(), denied.version());
   }
@@ -308,6 +313,108 @@ fn authenticated_policy_size_limits_record_reversible_exclusions_and_version() {
             && exclusion.judge_version == pipeline.version()
     ));
   }
+}
+
+/// Three events of `kind`, each above exactly one of the default policy limits.
+fn above_each_policy_limit(kind: u16) -> [SourcedEvent; 3] {
+  let limits = SizeLimits::default();
+  let body = fixture(kind, 10, &"x".repeat(limits.content_bytes + 1), IdForm::Tao);
+  let mut tags = fixture(kind, 10, "", IdForm::Tao);
+  tags.event.tags = vec![vec!["-".into()]; limits.tags + 1];
+  sign_fixture(&mut tags.event);
+  let mut wire = fixture(kind, 10, "", IdForm::Tao);
+  wire.event.tags = vec![vec!["t".into(), "x".repeat(limits.event_bytes)]];
+  sign_fixture(&mut wire.event);
+
+  let bytes = |input: &SourcedEvent| serde_json::to_vec(&input.event).unwrap().len();
+  assert!(body.event.tags.len() <= limits.tags && bytes(&body) <= limits.event_bytes);
+  assert!(tags.event.content.expose().is_empty() && bytes(&tags) <= limits.event_bytes);
+  assert!(wire.event.tags.len() <= limits.tags && bytes(&wire) > limits.event_bytes);
+  [body, tags, wire]
+}
+
+#[test]
+fn a_deletion_request_is_limited_only_by_the_absolute_input_limit() {
+  let pipeline = Pipeline::standard(
+    DEFAULT_INPUT_BYTES,
+    SizeLimits::default(),
+    Denylist::default(),
+  );
+  let recorder = Recorded::default();
+  for deletion in above_each_policy_limit(5) {
+    let bytes = serde_json::to_vec(&deletion.event).unwrap().len();
+    assert_eq!(
+      pipeline
+        .evaluate(deletion.clone(), 10, &recorder)
+        .unwrap()
+        .verdict,
+      Verdict::Accept
+    );
+    assert_eq!(recorder.judges.take(), vec!["authenticity", "future"]);
+
+    // One byte under the absolute limit it needs, it is refused before any judge.
+    let tight = SizeLimits {
+      content_bytes: 0,
+      tags: 0,
+      event_bytes: 0,
+    };
+    let exact = Pipeline::standard(bytes, tight, Denylist::default());
+    assert_eq!(
+      exact.evaluate(deletion.clone(), 10, &()).unwrap().verdict,
+      Verdict::Accept
+    );
+    let short = Pipeline::standard(bytes - 1, tight, Denylist::default());
+    assert_eq!(
+      short.evaluate(deletion, 10, &recorder).map(|_| ()),
+      Err(JsonInputError::TooLarge)
+    );
+    assert!(recorder.judges.take().is_empty());
+  }
+  for note in above_each_policy_limit(1) {
+    expect_rejection(
+      pipeline.evaluate(note, 10, &()).unwrap().verdict,
+      Rejection::Size,
+    );
+  }
+}
+
+/// A judge that says it checks deletions, or not, and nothing else.
+struct Flagged(bool);
+
+impl Judge for Flagged {
+  fn name(&self) -> &'static str {
+    "flagged"
+  }
+  fn version(&self) -> u64 {
+    1
+  }
+  fn checks_deletions(&self) -> bool {
+    self.0
+  }
+  fn judge(&self, _: &SourcedEvent, _: u64) -> Decision {
+    Decision::Accept
+  }
+}
+
+/// The version of the default pipeline (empty denylist) while the size policy still applied to
+/// deletion requests.
+const VERSION_WITH_SIZE_CHECKED_DELETIONS: u64 = 0xf1f3_eb1f_9489_5df1;
+
+#[test]
+fn the_pipeline_version_changes_with_the_size_policy_for_deletions() {
+  let pipeline = || {
+    Pipeline::standard(
+      DEFAULT_INPUT_BYTES,
+      SizeLimits::default(),
+      Denylist::default(),
+    )
+  };
+  assert_ne!(
+    pipeline().with_judge(Flagged(true)).version(),
+    pipeline().with_judge(Flagged(false)).version()
+  );
+  // A stored size exclusion of the older pipeline must not match, so that it is fetched again.
+  assert_ne!(pipeline().version(), VERSION_WITH_SIZE_CHECKED_DELETIONS);
 }
 
 #[test]

@@ -736,7 +736,33 @@ impl Writer {
     Ok(true)
   }
 
-  pub fn commit(&mut self, changes: Changes, now: u64, metrics: &Metrics) -> Result<()> {
+  /// Commit `changes`: one batch, unless its deletion requests name more than
+  /// [`COMMIT_DELETION_TARGETS`] targets or [`COMMIT_ADDRESS_BYTES`] of addresses. Such a batch
+  /// is committed as several, in input order, with every position and cursor in the last one, so
+  /// none of them is ever ahead of its rows. A stop between two of them loses the later events
+  /// until they are received again, so a part before the last one writes nothing that would keep a
+  /// reconciliation from asking for them ([`Held`]).
+  pub fn commit(&mut self, mut changes: Changes, now: u64, metrics: &Metrics) -> Result<()> {
+    let mut held = Held::default();
+    while let Some(fit) = fitting_prefix(&changes.events) {
+      let rest = changes.events.split_off(fit);
+      let head = Changes {
+        events: std::mem::replace(&mut changes.events, rest),
+        ..Changes::default()
+      };
+      self.commit_part(head, &mut held, false, now, metrics)?;
+    }
+    self.commit_part(changes, &mut held, true, now, metrics)
+  }
+
+  fn commit_part(
+    &mut self,
+    changes: Changes,
+    held: &mut Held,
+    last: bool,
+    now: u64,
+    metrics: &Metrics,
+  ) -> Result<()> {
     let searcher = self.reader.searcher();
     let view = View {
       fields: &self.fields,
@@ -782,7 +808,7 @@ impl Writer {
             }
         )
       {
-        operations.push(Operation::Meta(MetaOp::Receipt {
+        held.receipts.push(Operation::Meta(MetaOp::Receipt {
           id: event.id,
           source: judged.sourced.source_id.clone(),
           kind: event.kind,
@@ -791,6 +817,16 @@ impl Writer {
           relay_backfill: judged.sourced.via == Via::RelayBackfill,
         }));
       }
+    }
+    if last {
+      // The held rows are older than this part's, which may clear or replace them.
+      operations = std::mem::take(&mut held.invalid)
+        .into_values()
+        .chain(operations)
+        .collect();
+      operations.append(&mut held.receipts);
+    } else {
+      held.hold_invalid(&mut operations);
     }
     if let Some((source, position)) = changes.spool {
       operations.push(Operation::Meta(MetaOp::Spool { source, position }));
@@ -993,6 +1029,75 @@ impl Writer {
   }
 }
 
+/// What the parts of a split commit leave to its last one.
+#[derive(Default)]
+struct Held {
+  /// Rows saying that a source's copy of an ID is bad. [`Writer::resolve`] leaves such an ID out
+  /// of what a reconciliation asks that source for, and a later part may hold the good copy that
+  /// clears the row: written early, a stop in between would hide that copy for `INVALID_TTL`.
+  invalid: BTreeMap<(EventId, SourceId), Operation>,
+  /// Where a receipt of a kind 5 event goes depends on whether any copy of it was recorded.
+  receipts: Vec<Operation>,
+}
+
+impl Held {
+  /// Take the rows that record an invalid copy out of `operations`. A row that clears one stays,
+  /// and drops what is held for it.
+  fn hold_invalid(&mut self, operations: &mut Vec<Operation>) {
+    operations.retain(|operation| {
+      let Operation::Meta(MetaOp::Invalid {
+        id,
+        source,
+        invalid,
+      }) = operation
+      else {
+        return true;
+      };
+      let key = (*id, source.clone());
+      if invalid.is_some() {
+        self.invalid.insert(key, operation.clone());
+        false
+      } else {
+        self.invalid.remove(&key);
+        true
+      }
+    });
+  }
+}
+
+/// The most deletion targets one commit takes, unless a single event names more. A deletion
+/// request is limited only by the absolute input limit (about 18,000 targets in 1.3 MB), and every
+/// target costs operations in memory, in the journal record and in the metadata transaction, so the
+/// number of events does not bound a batch.
+///
+/// What the deletion requests of one commit make the writer hold is bounded by this and
+/// [`COMMIT_ADDRESS_BYTES`]. No document of a target is loaded, only a summary of the signer's
+/// own. Measured on top of the events themselves: about 110 MB for 50,000 targets that are all
+/// the signer's indexed posts, about 135 MB for 8 MiB of addresses made of characters that JSON
+/// escapes sixfold, so at most about 250 MB for both. The other events of a batch are bounded as
+/// before, by their number and the size policy.
+pub const COMMIT_DELETION_TARGETS: usize = 50_000;
+
+/// The most bytes of `a` identifiers one commit takes, unless a single event has more (it cannot
+/// at the default absolute input limit). An identifier has no length limit of its own, and each is
+/// kept in an operation, in the journal record and as the key of a tombstone.
+pub const COMMIT_ADDRESS_BYTES: usize = 8 << 20;
+
+/// How many of the first `events` one commit takes, when it cannot take them all. A deletion
+/// request counts its tags, which are at least as many as its targets, and the bytes of its `a`
+/// tags.
+fn fitting_prefix(events: &[Judged]) -> Option<usize> {
+  let (mut targets, mut address_bytes) = (0, 0);
+  events.iter().enumerate().position(|(n, judged)| {
+    let event = &judged.sourced.event;
+    if event.kind == 5 && judged.verdict == Verdict::Accept {
+      targets += event.tags.len();
+      address_bytes += event.tag_values("a").map(str::len).sum::<usize>();
+    }
+    n > 0 && (targets > COMMIT_DELETION_TARGETS || address_bytes > COMMIT_ADDRESS_BYTES)
+  })
+}
+
 #[derive(Default)]
 pub struct Changes {
   pub events: Vec<Judged>,
@@ -1172,6 +1277,7 @@ fn trace_prune_marker(phase: &str, batch: u64) {
 #[cfg(all(test, unix))]
 mod tests {
   use super::*;
+  use argus_nostr::Pubkey;
   use std::{
     io::{Read, Write},
     os::unix::{net::UnixStream, process::CommandExt},
@@ -1216,5 +1322,197 @@ mod tests {
       panic!("new store unexpectedly entered safe mode");
     };
     assert!(writer.payload().store_id.is_some());
+  }
+
+  const NOW: u64 = 1_700_000_000;
+
+  fn source() -> SourceId {
+    argus_nostr::Sensitive::new("relay-a".into())
+  }
+
+  fn store(root: &Path, metrics: &Metrics) -> Box<Writer> {
+    let Startup::Ready(writer) = Writer::open(
+      Options {
+        root: root.join("data"),
+        backup: root.join("backup"),
+        signal: root.join("signal"),
+        retention: Duration::from_secs(10),
+      },
+      Recovery::Normal,
+      metrics,
+    )
+    .unwrap() else {
+      panic!("new store unexpectedly entered safe mode");
+    };
+    writer
+  }
+
+  fn id(n: u8) -> EventId {
+    EventId::from_bytes([n; 32])
+  }
+
+  fn judged(n: u8, pubkey: Pubkey, kind: u16, tags: Vec<Vec<String>>) -> Judged {
+    Judged {
+      sourced: argus_proto::SourcedEvent {
+        version: Version,
+        event: argus_nostr::Event {
+          id: id(n),
+          pubkey,
+          created_at: NOW - 100 + u64::from(n),
+          kind,
+          tags,
+          content: argus_nostr::Sensitive::new(String::new()),
+          sig: argus_nostr::Signature::from_bytes([0; 64]),
+        },
+        source_id: source(),
+        received_at: NOW,
+        acquisition_started_at: Some(NOW),
+        via: Via::Live,
+        exact_id: false,
+      },
+      verdict: Verdict::Accept,
+      annotations: Default::default(),
+      judge_version: 1,
+    }
+  }
+
+  /// `e` tags that name the events `ids`.
+  fn names(ids: &[u8]) -> Vec<Vec<String>> {
+    ids
+      .iter()
+      .map(|&n| vec!["e".into(), id(n).to_hex()])
+      .collect()
+  }
+
+  fn commit(writer: &mut Writer, events: Vec<Judged>, now: u64, metrics: &Metrics) {
+    let changes = Changes {
+      events,
+      ..Changes::default()
+    };
+    writer.commit(changes, now, metrics).unwrap();
+  }
+
+  fn indexed(writer: &Writer, n: u8) -> bool {
+    locate(&writer.reader.searcher(), &writer.fields, id(n))
+      .unwrap()
+      .is_some()
+  }
+
+  fn view<'a>(writer: &'a Writer, searcher: &'a Searcher) -> View<'a> {
+    View {
+      fields: &writer.fields,
+      searcher,
+      db: writer.db.read().unwrap(),
+    }
+  }
+
+  #[test]
+  fn a_deletion_removes_and_reads_only_its_signers_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let metrics = Metrics::new([source().expose().clone()], []).unwrap();
+    let mut writer = store(root.path(), &metrics);
+    let signer = Pubkey::from_bytes([7; 32]);
+    let other = Pubkey::from_bytes([8; 32]);
+    let note = |n, author| judged(n, author, 1, vec![]);
+
+    commit(
+      &mut writer,
+      vec![note(1, signer), note(2, other)],
+      NOW,
+      &metrics,
+    );
+    // It names both notes, and one of the other author that arrives only afterwards.
+    let deletion = judged(10, signer, 5, names(&[1, 2, 3]));
+    commit(&mut writer, vec![deletion], NOW, &metrics);
+    commit(&mut writer, vec![note(3, other)], NOW, &metrics);
+    assert!(!indexed(&writer, 1));
+    assert!(indexed(&writer, 2), "another author's note was removed");
+    assert!(indexed(&writer, 3), "another author's late note was hidden");
+    let db = writer.db.read().unwrap();
+    for n in [1, 2, 3] {
+      assert!(db.id_tombstone(id(n), signer).unwrap().is_some());
+    }
+    assert!(db.exclusion(id(2)).unwrap().is_none());
+    drop(db);
+
+    // Only the signer's target is loaded for the state of a deletion.
+    commit(&mut writer, vec![note(4, signer)], NOW, &metrics);
+    let searcher = writer.reader.searcher();
+    let state = view(&writer, &searcher)
+      .for_events(&[judged(11, signer, 5, names(&[2, 3, 4]))], NOW)
+      .unwrap();
+    assert!(
+      state.summaries.keys().eq([&id(4)]),
+      "another author's document was loaded"
+    );
+  }
+
+  #[test]
+  fn a_deletion_loads_summaries_of_its_targets_not_their_documents() {
+    let root = tempfile::tempdir().unwrap();
+    let metrics = Metrics::new([source().expose().clone()], []).unwrap();
+    let mut writer = store(root.path(), &metrics);
+    let signer = Pubkey::from_bytes([7; 32]);
+    // 200 KB of tags each, within the size policy of a post: 8 MB of documents.
+    let large = || vec!["x".into(), "y".repeat(200_000)];
+    let notes: Vec<u8> = (1..=40).collect();
+    let mut posts: Vec<_> = notes
+      .iter()
+      .map(|&n| judged(n, signer, 1, vec![large()]))
+      .collect();
+    // One that expires before the deletion arrives, and an article named by its address.
+    posts.push(judged(
+      41,
+      signer,
+      1,
+      vec![large(), vec!["expiration".into(), (NOW + 50).to_string()]],
+    ));
+    posts.push(judged(
+      42,
+      signer,
+      30023,
+      vec![large(), vec!["d".into(), "post".into()]],
+    ));
+    for post in &mut posts {
+      post.judge_version = 1_000 + u64::from(post.sourced.event.id.as_bytes()[0]);
+    }
+    commit(&mut writer, posts, NOW, &metrics);
+    let mut tags = names(&notes);
+    tags.extend(names(&[41]));
+    tags.push(vec!["a".into(), format!("30023:{}:post", signer.to_hex())]);
+    let deletion = judged(100, signer, 5, tags);
+
+    let searcher = writer.reader.searcher();
+    let state = view(&writer, &searcher)
+      .for_events(std::slice::from_ref(&deletion), NOW + 100)
+      .unwrap();
+    assert!(state.documents.is_empty(), "a whole document was loaded");
+    assert_eq!(state.summaries.len(), 42);
+    for (&target, summary) in &state.summaries {
+      let address = locate(&searcher, &writer.fields, target).unwrap().unwrap();
+      let stored = writer
+        .fields
+        .stored_indexed_event(&searcher, address)
+        .unwrap();
+      assert!(
+        *summary == argus_rules::DocumentSummary::from(&stored),
+        "the columns do not say what the document says"
+      );
+    }
+    drop(searcher);
+
+    commit(&mut writer, vec![deletion], NOW + 100, &metrics);
+    let db = writer.db.read().unwrap();
+    for n in 1..=42 {
+      assert!(!indexed(&writer, n));
+      let exclusion = db.exclusion(id(n)).unwrap().unwrap();
+      let expected = if n == 41 {
+        ExclusionReason::Expired
+      } else {
+        ExclusionReason::Tombstoned
+      };
+      assert_eq!(exclusion.reason, expected);
+      assert_eq!(exclusion.judge_version, 1_000 + u64::from(n));
+    }
   }
 }

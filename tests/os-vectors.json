@@ -1,0 +1,1012 @@
+{
+ "version": 1,
+ "about": "Matching vectors for the OpenSearch search and live paths (requirements-v2 §7.8, docs/query-grammar.md). Runners build or sign events from docs (ids are per runner; key is the join); a doc's seckey (hex), when given, is the author's secret key (from:/nip05 cases need it), else any key. Evaluate every case at `now` (expiry and relative dates) with `nip05` resolved as given. `filter`, when present, is the NIP-01 filter of the REQ or API call. expect is the set of doc keys, the same on both paths.",
+ "now": 1768446000,
+ "nip05": {
+  "alice@example.org": "989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f"
+ },
+ "docs": [
+  {
+   "key": "d1",
+   "content": "頑張って！⚡",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d2",
+   "content": "⚡️",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d3",
+   "content": "🐙🍣🍡",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d4",
+   "content": "おはのすです( `･ω･)ﾉﾞ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d5",
+   "content": "https://share.yabu.me/abc",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d6",
+   "content": "NIP-50 対応",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d7",
+   "content": "nip05 の設定と 50 円",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d8",
+   "content": "#Nostr始めました",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d9",
+   "content": "ｻｰﾊﾞｰ落ちた",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d10",
+   "content": "ずんだもん",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d11",
+   "content": "あざぶじゅばん",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d12",
+   "content": "東京都に住む",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d13",
+   "content": "(´・ω・`)ｼｮﾎﾞｰﾝ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "d14",
+   "content": "京都に行く",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q1",
+   "content": "NOSTR is fun",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q2",
+   "content": "ＮＯＳＴＲ全角",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q3",
+   "content": "ガ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q4",
+   "content": "ﬁle system",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q5",
+   "content": "ｽﾞﾝﾀﾞﾓﾝ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q6",
+   "content": "今日は\n寒い",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q7",
+   "content": "今日は　寒い",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q8",
+   "content": "今日は寒い",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q9",
+   "content": "❤",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q10",
+   "content": "❤️",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q11",
+   "content": "ΛΌΓΟΣ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q12",
+   "content": "λόγος",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "q13",
+   "content": "nostrich",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "g1",
+   "content": "始めましたnostr",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "g2",
+   "content": "犬 nostr",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "a1",
+   "content": "猫の写真",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "Nostr"
+    ],
+    [
+     "p",
+     "0303030303030303030303030303030303030303030303030303030303030303"
+    ],
+    [
+     "e",
+     "0505050505050505050505050505050505050505050505050505050505050505"
+    ],
+    [
+     "imeta",
+     "url https://img.example.org/cat.jpg",
+     "m image/jpeg"
+    ]
+   ],
+   "created_at": 1768400000,
+   "seckey": "0707070707070707070707070707070707070707070707070707070707070707"
+  },
+  {
+   "key": "a2",
+   "content": "猫の動画 https://v.example.org/cat.mp4",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "nostr"
+    ]
+   ],
+   "created_at": 1767000000,
+   "seckey": "0808080808080808080808080808080808080808080808080808080808080808"
+  },
+  {
+   "key": "a3",
+   "content": "猫の長文",
+   "kind": 30023,
+   "tags": [
+    [
+     "d",
+     "cat"
+    ],
+    [
+     "i",
+     "isbn:9784000000000"
+    ]
+   ],
+   "created_at": 1768440000,
+   "seckey": "0808080808080808080808080808080808080808080808080808080808080808"
+  },
+  {
+   "key": "a4",
+   "content": "猫は期限切れ",
+   "kind": 1,
+   "tags": [
+    [
+     "expiration",
+     "1768000000"
+    ]
+   ],
+   "created_at": 1768400000,
+   "seckey": "0808080808080808080808080808080808080808080808080808080808080808"
+  },
+  {
+   "key": "a5",
+   "content": "猫はまだ有効",
+   "kind": 1,
+   "tags": [
+    [
+     "expiration",
+     "1999999999"
+    ]
+   ],
+   "created_at": 1768400000,
+   "seckey": "0808080808080808080808080808080808080808080808080808080808080808"
+  },
+  {
+   "key": "r1",
+   "content": "2024年は暑い",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r2",
+   "content": "3月の予定",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r3",
+   "content": "第3回目の開催",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r4",
+   "content": "100円です",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r5",
+   "content": "Web版を公開した",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r6",
+   "content": "Nostr用のアプリ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r7",
+   "content": "iPhoneの話",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r8",
+   "content": "私のiPhone",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "r9",
+   "content": "今日は晴れ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s1",
+   "content": "㋀㋁㋂㋃㋄㋅㋆㋇㋈㋉㋊㋋",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s2",
+   "content": "㋂から㋋まで",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s3",
+   "content": "㍻元年に生まれた",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s4",
+   "content": "㌔メートル走",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s5",
+   "content": "日本㈱を買う",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s6",
+   "content": "㍿と㌢",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "s7",
+   "content": "1月2月3月",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  }
+ ],
+ "cases": [
+  {
+   "q": "⚡",
+   "expect": [
+    "d1",
+    "d2"
+   ],
+   "note": "§7.8 spec 1: emoji with and without FE0F"
+  },
+  {
+   "q": "🍣",
+   "expect": [
+    "d3"
+   ],
+   "note": "§7.8 spec 2"
+  },
+  {
+   "q": "(´・ω・`)",
+   "expect": [
+    "d13"
+   ],
+   "note": "§7.8 spec 3: symbol sequence, not ( `･ω･)"
+  },
+  {
+   "q": "yabu.me",
+   "expect": [
+    "d5"
+   ],
+   "note": "§7.8 spec 4: URL host words"
+  },
+  {
+   "q": "NIP-50",
+   "expect": [
+    "d6"
+   ],
+   "note": "§7.8 spec 5: not nip05 … 50"
+  },
+  {
+   "q": "nostr",
+   "expect": [
+    "d8",
+    "g1",
+    "g2",
+    "q1",
+    "q2",
+    "r6"
+   ],
+   "note": "§7.8 spec 6: hashtag with CJK suffix, any case and width; not nostrich (q13)"
+  },
+  {
+   "q": "サーバー",
+   "expect": [
+    "d9"
+   ],
+   "note": "§7.8 spec 7: half-width kana"
+  },
+  {
+   "q": "さーばー",
+   "expect": [
+    "d9"
+   ],
+   "note": "§7.8 spec 8: hiragana to katakana fold"
+  },
+  {
+   "q": "ズンダモン",
+   "expect": [
+    "d10",
+    "q5"
+   ],
+   "note": "§7.8 spec 9"
+  },
+  {
+   "q": "ざぶとん",
+   "expect": [],
+   "note": "§7.8 spec 10"
+  },
+  {
+   "q": "東京",
+   "expect": [
+    "d12"
+   ],
+   "note": "§7.8 spec 11"
+  },
+  {
+   "q": "京都",
+   "expect": [
+    "d12",
+    "d14"
+   ],
+   "note": "§7.8 spec 12: 2-gram phrase (M8)"
+  },
+  {
+   "q": "\"Nostr\"",
+   "expect": [
+    "d8",
+    "g1",
+    "g2",
+    "q1",
+    "q2",
+    "r6"
+   ],
+   "note": "quote folds case and width"
+  },
+  {
+   "q": "\"ｶﾞ\"",
+   "expect": [
+    "q3"
+   ],
+   "note": "quote folds half-width voiced kana"
+  },
+  {
+   "q": "\"ﬁ\"",
+   "expect": [],
+   "note": "quote is a phrase of words: fi is not a word of 'file' (substring semantics dropped)"
+  },
+  {
+   "q": "\"ﬁle\"",
+   "expect": [
+    "q4"
+   ],
+   "note": "ligature folds by NFKC"
+  },
+  {
+   "q": "\"ずんだもん\"",
+   "expect": [
+    "d10",
+    "q5"
+   ],
+   "note": "quote folds kana and width"
+  },
+  {
+   "q": "\"今日は 寒い\"",
+   "expect": [
+    "q6",
+    "q7"
+   ],
+   "note": "any whitespace run between CJK runs; no match without the space (q8)"
+  },
+  {
+   "q": "始めましたnostr",
+   "expect": [
+    "g1"
+   ],
+   "note": "a CJK run followed by a latin word (needs the bigram-only gram field)"
+  },
+  {
+   "q": "\"犬 nostr\"",
+   "expect": [
+    "g2"
+   ],
+   "note": "a lone CJK character before a word"
+  },
+  {
+   "q": "の",
+   "expect": [
+    "a1",
+    "a2",
+    "a3",
+    "d4",
+    "d7",
+    "r2",
+    "r3",
+    "r6",
+    "r7",
+    "r8"
+   ],
+   "note": "a one-CJK-character leaf matches through content.uni"
+  },
+  {
+   "q": "猫",
+   "expect": [
+    "a1",
+    "a2",
+    "a3",
+    "a5"
+   ],
+   "note": "a one-CJK-character leaf; expired a4 never matches"
+  },
+  {
+   "q": "ノ",
+   "expect": [
+    "a1",
+    "a2",
+    "a3",
+    "d4",
+    "d7",
+    "r2",
+    "r3",
+    "r6",
+    "r7",
+    "r8"
+   ],
+   "note": "one katakana character folds to hiragana"
+  },
+  {
+   "q": "\"❤\"",
+   "expect": [
+    "q10",
+    "q9"
+   ],
+   "note": "FE0F folded on both sides"
+  },
+  {
+   "q": "\"❤️\"",
+   "expect": [
+    "q10",
+    "q9"
+   ],
+   "note": "FE0F folded on both sides (changed from the tantivy path)"
+  },
+  {
+   "q": "\"λόγοσ\"",
+   "expect": [
+    "q11",
+    "q12"
+   ],
+   "note": "final sigma folds by nfkc_cf"
+  },
+  {
+   "q": "\"nost\"",
+   "expect": [],
+   "note": "partial latin word does not match (phrase of words)"
+  },
+  {
+   "q": "猫 t:Nostr",
+   "expect": [
+    "a1"
+   ],
+   "note": "t: is case-sensitive"
+  },
+  {
+   "q": "猫 t:nostr",
+   "expect": [
+    "a2"
+   ],
+   "note": "t: is case-sensitive"
+  },
+  {
+   "q": "猫 from:989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f",
+   "expect": [
+    "a1"
+   ],
+   "note": "from: hex"
+  },
+  {
+   "q": "猫 from:alice@example.org",
+   "expect": [
+    "a1"
+   ],
+   "note": "from: resolved NIP-05"
+  },
+  {
+   "q": "猫 to:0303030303030303030303030303030303030303030303030303030303030303",
+   "expect": [
+    "a1"
+   ],
+   "note": "to: pubkey"
+  },
+  {
+   "q": "猫 mention:0303030303030303030303030303030303030303030303030303030303030303",
+   "expect": [
+    "a1"
+   ],
+   "note": "mention: synonym"
+  },
+  {
+   "q": "猫 reply:0505050505050505050505050505050505050505050505050505050505050505",
+   "expect": [
+    "a1"
+   ],
+   "note": "reply: NIP-10 positional root is also the reply for kind 1"
+  },
+  {
+   "q": "猫 kind:30023",
+   "expect": [
+    "a3"
+   ],
+   "note": "kind:"
+  },
+  {
+   "q": "猫 (kind:30023 OR has:video)",
+   "expect": [
+    "a2",
+    "a3"
+   ],
+   "note": "OR group of attributes"
+  },
+  {
+   "q": "猫 has:image",
+   "expect": [
+    "a1"
+   ],
+   "note": "has: from imeta"
+  },
+  {
+   "q": "猫 site:example.org",
+   "expect": [
+    "a2"
+   ],
+   "note": "site: parent domain of content URL hosts (imeta URLs give has: only)"
+  },
+  {
+   "q": "猫 since:2026-01-15",
+   "expect": [
+    "a3"
+   ],
+   "note": "since: ISO in JST (a1 and a5 are 2026-01-14 23:13 JST)"
+  },
+  {
+   "q": "猫 until:2026-01-14",
+   "expect": [
+    "a1",
+    "a2",
+    "a5"
+   ],
+   "note": "until: ISO in JST, end of day inclusive"
+  },
+  {
+   "q": "猫 since:今日",
+   "expect": [
+    "a3"
+   ],
+   "note": "relative date at the evaluated time (2026-01-15 12:00 JST)"
+  },
+  {
+   "q": "猫 -kind:1",
+   "expect": [
+    "a3"
+   ],
+   "note": "NOT attribute"
+  },
+  {
+   "q": "猫 -動画",
+   "expect": [
+    "a1",
+    "a3",
+    "a5"
+   ],
+   "note": "NOT word"
+  },
+  {
+   "q": "猫 domain:example.org",
+   "expect": [
+    "a1",
+    "a2",
+    "a3",
+    "a5"
+   ],
+   "note": "ignored extension drops out; expired a4 never matches"
+  },
+  {
+   "q": "猫",
+   "expect": [
+    "a3"
+   ],
+   "note": "wire kinds pushed down",
+   "filter": {
+    "kinds": [
+     30023
+    ]
+   }
+  },
+  {
+   "q": "猫",
+   "expect": [
+    "a1",
+    "a2"
+   ],
+   "note": "wire #t raw values",
+   "filter": {
+    "#t": [
+     "Nostr",
+     "nostr"
+    ]
+   }
+  },
+  {
+   "q": "猫",
+   "expect": [],
+   "note": "empty wire list matches nothing",
+   "filter": {
+    "kinds": []
+   }
+  },
+  {
+   "q": "猫",
+   "expect": [
+    "a1",
+    "a5"
+   ],
+   "note": "wire since/until",
+   "filter": {
+    "since": 1768000000,
+    "until": 1768420000
+   }
+  },
+  {
+   "q": "猫 i:isbn:9784000000000",
+   "expect": [],
+   "note": "i: is not a key: a word that no event has"
+  },
+  {
+   "q": "2024年",
+   "expect": [
+    "r1"
+   ],
+   "note": "a one-character CJK run after digits: a phrase on content.uni"
+  },
+  {
+   "q": "\"2024年\"",
+   "expect": [
+    "r1"
+   ],
+   "note": "the same as a quote"
+  },
+  {
+   "q": "3月",
+   "expect": [
+    "r2",
+    "s1",
+    "s2",
+    "s7"
+   ],
+   "note": "digits and one CJK character; ㋂ (U+32C2) is 3月 after NFKC"
+  },
+  {
+   "q": "第3回",
+   "expect": [
+    "r3"
+   ],
+   "note": "one CJK character on both sides of a digit"
+  },
+  {
+   "q": "100円",
+   "expect": [
+    "r4"
+   ],
+   "note": "digits and one CJK character"
+  },
+  {
+   "q": "Web版",
+   "expect": [
+    "r5"
+   ],
+   "note": "a latin word and one CJK character"
+  },
+  {
+   "q": "Nostr用",
+   "expect": [
+    "r6"
+   ],
+   "note": "a latin word and one CJK character"
+  },
+  {
+   "q": "iPhoneの",
+   "expect": [
+    "r7"
+   ],
+   "note": "a latin word, then one kana"
+  },
+  {
+   "q": "のiPhone",
+   "expect": [
+    "r8"
+   ],
+   "note": "one kana, then a latin word"
+  },
+  {
+   "q": "今日は",
+   "expect": [
+    "q6",
+    "q7",
+    "q8",
+    "r9"
+   ],
+   "note": "a CJK run of three: bigrams on content.gram"
+  },
+  {
+   "q": "東京都",
+   "expect": [
+    "d12"
+   ],
+   "note": "the longer word does not match the shorter one (京都 is d14 only through 東京都)"
+  },
+  {
+   "q": "あざぶじゅばん",
+   "expect": [
+    "d11"
+   ],
+   "note": "a whole kana word"
+  },
+  {
+   "q": "ざぶ",
+   "expect": [
+    "d11"
+   ],
+   "note": "a bigram inside a kana word; ざぶとん (above) does not match it"
+  },
+  {
+   "q": "㋂",
+   "expect": [
+    "r2",
+    "s1",
+    "s2",
+    "s7"
+   ],
+   "note": "U+32C2 is the leaf 3月. NFKC expands the symbol into several CJK characters; documents and leaves are NFKC before analysis, so offsets stay in order (F1)"
+  },
+  {
+   "q": "2月",
+   "expect": [
+    "s1",
+    "s7"
+   ],
+   "note": "U+32C1 in s1 is 2月; 12月 does not hold the phrase 2月"
+  },
+  {
+   "q": "12月",
+   "expect": [
+    "s1",
+    "s2"
+   ],
+   "note": "U+32CB is 12月"
+  },
+  {
+   "q": "㋋",
+   "expect": [
+    "s1",
+    "s2"
+   ],
+   "note": "U+32CB is the leaf 12月"
+  },
+  {
+   "q": "㋀㋁㋂",
+   "expect": [
+    "s1",
+    "s7"
+   ],
+   "note": "the event that failed indexing, as a leaf"
+  },
+  {
+   "q": "平成",
+   "expect": [
+    "s3"
+   ],
+   "note": "U+337B is 平成"
+  },
+  {
+   "q": "㍻元年",
+   "expect": [
+    "s3"
+   ],
+   "note": "a square era name in a leaf"
+  },
+  {
+   "q": "キロ",
+   "expect": [
+    "s4"
+   ],
+   "note": "U+3314 is キロ"
+  },
+  {
+   "q": "きろめーとる",
+   "expect": [
+    "s4"
+   ],
+   "note": "kana folding applies to the expansion"
+  },
+  {
+   "q": "㌔",
+   "expect": [
+    "s4"
+   ],
+   "note": "U+3314 is the leaf キロ"
+  },
+  {
+   "q": "株",
+   "expect": [
+    "s5",
+    "s6"
+   ],
+   "note": "one CJK character on content.uni: U+3231 in s5 and U+337F in s6"
+  },
+  {
+   "q": "日本㈱",
+   "expect": [
+    "s5"
+   ],
+   "note": "U+3231 in running text"
+  },
+  {
+   "q": "株式会社",
+   "expect": [
+    "s6"
+   ],
+   "note": "U+337F is 株式会社"
+  },
+  {
+   "q": "センチ",
+   "expect": [
+    "s6"
+   ],
+   "note": "U+3322 is センチ"
+  }
+ ]
+}

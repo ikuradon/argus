@@ -85,11 +85,77 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await expect(searchBox(page)).toHaveValue('猫 -(犬 OR 鳥) kind:1');
     // edit one field, the opaque negated group keeps its place
     await page.getByTestId('advanced-button').click();
-    await page.locator('[data-field=kinds]').fill('42');
-    await page.locator('[data-add=tags]').click();
-    await page.locator('[data-field=tags]').fill('nostr');
+    await page.locator('[data-kind="1"]').uncheck();
+    await page.locator('[data-kind="42"]').check();
+    await page.locator('[data-field=tags]').fill('#nostr');
+    await expect(page.getByTestId('advanced-preview')).toHaveText('猫 -(犬 OR 鳥) kind:42 t:nostr');
     await page.getByTestId('advanced-apply').click();
     await expect(searchBox(page)).toHaveValue('猫 -(犬 OR 鳥) kind:42 t:nostr');
+  });
+
+  test('the advanced form groups kinds, sets the order and runs the search', async ({ page, app }) => {
+    await app.goto(page);
+    await page.getByTestId('advanced-button').click();
+    await page.locator('[data-field=all]').fill('猫');
+    await page.locator('[data-kind="1"]').check();
+    await page.locator('[data-kind="0"]').check();
+    await page.locator('[data-sort=relevance]').check();
+    await expect(page.getByTestId('advanced-preview')).toHaveText('猫 (kind:1 OR kind:0) sort:relevance');
+    await expect(page.getByTestId('advanced-ops')).toHaveText('5/5');
+    await page.getByTestId('advanced-search').click();
+    await expect(searchBox(page)).toHaveValue('猫 (kind:1 OR kind:0) sort:relevance');
+    await expect(page.getByTestId('results')).toBeVisible();
+    await expect(page.getByTestId('sort-relevance')).toHaveAttribute('aria-pressed', 'true');
+    // the toolbar switches back to the default order and searches again
+    await page.getByTestId('sort-newest').click();
+    await expect(searchBox(page)).toHaveValue('猫 (kind:1 OR kind:0)');
+    await expect(page.getByTestId('sort-newest')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('profile results name themselves; the names preference hides names; a lone order is not written', async ({
+    page,
+    app
+  }) => {
+    await app.goto(page, '', { names: true });
+    await page.getByTestId('sort-relevance').click();
+    await expect(searchBox(page)).toHaveValue('');
+    await expect(page.getByTestId('parse-error')).toHaveCount(0);
+    await searchBox(page).fill('kind:0 合成');
+    await searchBox(page).press('Enter');
+    const card = page.getByTestId('result-item').first();
+    await expect(card.locator('.name')).toHaveText('テスト太郎');
+    // the handle is always the npub, never an unverified NIP-05
+    await expect(card.locator('.handle')).toHaveText(/^npub1/);
+    await page.getByRole('button', { name: 'ヘルプと設定' }).click();
+    await page.getByLabel(/投稿者の名前を表示/).uncheck();
+    await page.keyboard.press('Escape');
+    // a profile result keeps its own name (it is the event's content); posts lose the looked-up one
+    await expect(card.locator('.name')).toHaveText('テスト太郎');
+    await searchBox(page).fill('猫 OR 犬');
+    await searchBox(page).press('Enter');
+    const post = page.getByTestId('result-item').filter({ hasText: 'example.org/path' });
+    await expect(post.locator('.name')).toHaveText(/^npub1/);
+  });
+
+  test('cards show the author name from kind 0, highlight terms and link to a client', async ({ page, app }) => {
+    const sockets: string[] = [];
+    const requests: string[] = [];
+    page.on('websocket', (ws) => sockets.push(ws.url()));
+    page.on('request', (r) => requests.push(r.url()));
+    await app.goto(page, '', { names: true });
+    await searchBox(page).fill('猫 OR 犬');
+    await searchBox(page).press('Enter');
+    const card = page.getByTestId('result-item').filter({ hasText: 'example.org/path' });
+    await expect(card).toBeVisible();
+    // KEYS[0] has a synthetic kind 0 profile in the fixture
+    await expect(card.locator('.name')).toHaveText('テスト太郎');
+    await expect(card.locator('mark').first()).toHaveText('猫');
+    await expect(card.locator('a.action')).toHaveAttribute('href', /^https:\/\/njump\.me\/nevent1/);
+    // the profile picture and the linked URLs of the fixture are never requested
+    expect(requests.filter((u) => u.includes('example.org'))).toEqual([]);
+    // names come from the page's own origin only
+    expect(sockets.length).toBeGreaterThan(0);
+    expect(new Set(sockets)).toEqual(new Set([app.origin.replace(/^http:/, 'ws:') + '/']));
   });
 
   test('a detail dialog shows the post as text and can add the author as a filter', async ({ page, app }) => {

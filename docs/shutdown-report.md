@@ -297,7 +297,7 @@ raw logs not included in the public release. All drive the real binary.
 | `the_scheduled_check_skips_with_a_reason_when_the_disk_is_too_full_and_in_a_shutdown` | `disk_space` skip, last success unchanged |
 | `the_meta_check_command_checks_a_copy_and_records_success_or_failure` | CLI success and failure, original byte-identical |
 | `the_meta_check_command_refuses_to_run_against_a_live_writer` | `in_use` |
-| promtool `meta-check-alerts.test.yaml` | positive and negative for both rules; failed on the 6176885 rules |
+| promtool `meta-check-alerts.test.yaml` | positive and negative for both rules; failed on the rules before the fix |
 
 Mutation checks (each made the named tests fail, then reverted): the record check ignored (4 fail);
 the repair allowed on the fast path (the kill test fails); the failure not recorded (2 fail).

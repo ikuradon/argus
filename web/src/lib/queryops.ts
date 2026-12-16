@@ -257,3 +257,18 @@ export function quoteV1Live(text: string): string {
   }
   return out;
 }
+
+const isSort = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'sort';
+
+/** The order a top-level `sort:` asks for; newest when there is none. */
+export function sortOf(ast: Expr | null): 'newest' | 'relevance' {
+  const s = ast ? topChildren(ast).find(isSort) : undefined;
+  return s?.type === 'predicate' && s.predicate.type === 'sort' ? s.predicate.value : 'newest';
+}
+
+/** Sets the order: top-level `sort:` leaves are removed, and `sort:relevance` is appended when asked for (newest is the default). */
+export function withSort(ast: Expr | null, value: 'newest' | 'relevance'): Expr | null {
+  const rest = ast ? topChildren(ast).filter((c) => !isSort(c)) : [];
+  if (value === 'relevance') rest.push(pred({ type: 'sort', value }));
+  return fromChildren(rest);
+}

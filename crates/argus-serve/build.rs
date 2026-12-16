@@ -8,7 +8,8 @@
 //! `web/dist/manifest.tsv` lists the public files, 8 tab-separated fields: path, mime, then
 //! sha256 and byte length of the identity, `.br` and `.gz` representations. All three files must
 //! exist inside `dist` and match their own digest and length (the packer proved that br/gz
-//! decode to the identity bytes). `index.html`, `favicon.svg` and `THIRD_PARTY.txt` are required.
+//! decode to the identity bytes). `index.html`, `favicon.svg` and `THIRD_PARTY.txt` are required;
+//! `apple-touch-icon.png` and `og.jpg` are the only other files allowed outside `assets/`.
 
 use std::{
   collections::BTreeMap,
@@ -83,12 +84,17 @@ fn mime(path: &str) -> Option<&'static str> {
     "css" => Some("text/css; charset=utf-8"),
     "svg" => Some("image/svg+xml"),
     "txt" => Some("text/plain; charset=utf-8"),
+    "png" => Some("image/png"),
+    "jpg" => Some("image/jpeg"),
     _ => None,
   }
 }
 
 fn allowed_path(path: &str) -> bool {
-  if matches!(path, "index.html" | "favicon.svg" | "THIRD_PARTY.txt") {
+  if matches!(
+    path,
+    "index.html" | "favicon.svg" | "apple-touch-icon.png" | "og.jpg" | "THIRD_PARTY.txt"
+  ) {
     return true;
   }
   let Some(name) = path.strip_prefix("assets/") else {

@@ -17,6 +17,7 @@ clap.workspace = true
 tracing.workspace = true
 argus-backfill.workspace = true
 argus-ingest.workspace = true
+argus-mirror.workspace = true
 argus-panoptes.workspace = true
 
 argus-proto.workspace = true

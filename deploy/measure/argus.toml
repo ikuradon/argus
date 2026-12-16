@@ -6,6 +6,9 @@ signal_socket = "/run/argus/generation.sock"
 snapshot_retention_seconds = 600
 monthly_night_utc = [17, 20]                 # 02:00–05:00 JST
 backfill_threads = 1
+# At least the relay's maxWebsocketPayloadSize (this value is an example). The size policy applies to every kind except 5; a deletion
+# request (kind 5) is limited only by this value.
+absolute_input_bytes = 1310720
 
 [size_limits]
 content_bytes = 65536
@@ -45,4 +48,8 @@ kinds = [0, 1, 20, 42, 1111, 30023]
 negentropy = true
 req_limit = 500
 requests_per_second = 2
+# Rate boost ON (owner-approved): 4 requests/s in total toward the relay while the startup kind 5
+# history walk runs inside monthly_night_utc, then 2 again. The walk's events use
+# history_events_per_second (unset: 2000); every other lane uses events_per_second.
+bootstrap_requests_per_second = 4
 events_per_second = 1000
