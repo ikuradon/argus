@@ -348,7 +348,7 @@ fn opensearch_settings_parse_with_env_overrides() {
   use argus_proto::SearchBackend;
 
   let defaults = Config::parse(None, |_| Ok(None)).unwrap();
-  assert_eq!(defaults.serve.search_backend, SearchBackend::Tantivy);
+  assert_eq!(defaults.serve.search_backend, None);
   assert_eq!(defaults.serve.mirror_lag_limit_seconds, 60);
   assert_eq!(defaults.opensearch.timeout_ms, 2000);
   let text = "[opensearch]\nurl = \"http://search.example:9200\"\ntimeout_ms = 1500\n\
@@ -356,7 +356,7 @@ fn opensearch_settings_parse_with_env_overrides() {
   let cfg = Config::parse(Some(text), |_| Ok(None)).unwrap();
   assert_eq!(cfg.opensearch.url, "http://search.example:9200");
   assert_eq!(cfg.opensearch.timeout_ms, 1500);
-  assert_eq!(cfg.serve.search_backend, SearchBackend::Opensearch);
+  assert_eq!(cfg.serve.search_backend, Some(SearchBackend::Opensearch));
   assert_eq!(cfg.serve.mirror_lag_limit_seconds, 30);
   let cfg = Config::parse(Some(text), |name| {
     Ok(match name {
@@ -367,7 +367,13 @@ fn opensearch_settings_parse_with_env_overrides() {
   })
   .unwrap();
   assert_eq!(cfg.opensearch.url, "http://other.example:9201");
-  assert_eq!(cfg.serve.search_backend, SearchBackend::Tantivy);
+  // Parsed (serve then refuses to start on it); an empty value clears the setting.
+  assert_eq!(cfg.serve.search_backend, Some(SearchBackend::Tantivy));
+  let cfg = Config::parse(Some(text), |name| {
+    Ok((name == "ARGUS_SEARCH_BACKEND").then(String::new))
+  })
+  .unwrap();
+  assert_eq!(cfg.serve.search_backend, None);
   for (name, value) in [
     ("ARGUS_SEARCH_BACKEND", "OpenSearch"),
     ("ARGUS_OPENSEARCH_URL", "https://search.example"),
@@ -388,6 +394,47 @@ fn opensearch_settings_parse_with_env_overrides() {
     ));
   }
   assert!(Config::parse(Some("[opensearch]\nuser = \"x\"\n"), |_| Ok(None)).is_err());
+}
+
+#[test]
+fn ingest_mirrors_when_a_url_is_given_or_the_mirror_is_switched_on() {
+  use argus_obs::ConfigError;
+  use argus_proto::MirrorMode;
+
+  // auto: on only with a URL set explicitly (a test or a local run without OpenSearch stays off).
+  let defaults = Config::parse(None, |_| Ok(None)).unwrap();
+  assert_eq!(defaults.opensearch.mirror, MirrorMode::Auto);
+  assert!(!defaults.opensearch.mirror_enabled());
+  let toml = "[opensearch]\nurl = \"http://search.example:9200\"\n";
+  assert!(
+    Config::parse(Some(toml), |_| Ok(None))
+      .unwrap()
+      .opensearch
+      .mirror_enabled()
+  );
+  let from_env = Config::parse(Some("[opensearch]\ntimeout_ms = 1500\n"), |name| {
+    Ok((name == "ARGUS_OPENSEARCH_URL").then(|| "http://search.example:9200".into()))
+  })
+  .unwrap();
+  assert!(from_env.opensearch.mirror_enabled());
+  // off wins over a URL; on works with the default URL.
+  let off = Config::parse(Some(toml), |name| {
+    Ok((name == "ARGUS_MIRROR").then(|| "off".into()))
+  })
+  .unwrap();
+  assert!(!off.opensearch.mirror_enabled());
+  let on = Config::parse(Some("[opensearch]\nmirror = \"on\"\n"), |_| Ok(None)).unwrap();
+  assert!(on.opensearch.mirror_enabled());
+  assert!(matches!(
+    Config::parse(None, |name| Ok(
+      (name == "ARGUS_MIRROR").then(|| "yes".into())
+    )),
+    Err(ConfigError::Environment("ARGUS_MIRROR"))
+  ));
+  assert_eq!(defaults.gone_retention_days.get(), 7);
+  assert_eq!(defaults.journal_archive_max_bytes, 2 << 30);
+  assert_eq!(defaults.mirror_once_wait_seconds, 3600);
+  assert_eq!(defaults.mirror_drain_seconds, 15);
 }
 
 #[test]

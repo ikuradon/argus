@@ -1,7 +1,5 @@
 # Used only by measure.sh search. Ingest and fanout use argus.toml.
 data_dir = "/var/lib/argus"
-signal_socket = "/run/argus/generation.sock"
-snapshot_retention_seconds = 600
 
 [serve]
 live_access = "anyone"

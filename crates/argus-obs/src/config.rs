@@ -24,11 +24,19 @@ pub struct Config {
   pub batch_events: NonZeroUsize,
   pub batch_millis: NonZeroU64,
   pub spool_batch_events: NonZeroUsize,
+  /// Ignored since R3 (no published generations); accepted until the release that removes it.
   pub snapshot_retention_seconds: u64,
   pub serve: ServeConfig,
-  /// The OpenSearch cluster (`[opensearch]`), used by serve with `search_backend = "opensearch"`
-  /// and by `argus mirror`. Env: `ARGUS_OPENSEARCH_URL`.
+  /// The OpenSearch cluster (`[opensearch]`) serve searches and ingest's mirror writes. Env: `ARGUS_OPENSEARCH_URL`.
   pub opensearch: OpenSearchConfig,
+  /// Days a removal stays in events.redb's `gone` log after the mirror wrote it.
+  pub gone_retention_days: NonZeroU64,
+  /// Above this many bytes of journal archive, ingest takes an extra events copy.
+  pub journal_archive_max_bytes: u64,
+  /// How long `ingest --once` waits for the mirror to write the last commit; then it fails.
+  pub mirror_once_wait_seconds: u64,
+  /// How long a stopping ingest lets the mirror write the last commits.
+  pub mirror_drain_seconds: u64,
   pub maintenance_seconds: NonZeroU64,
   /// Upper bound for a graceful ingest shutdown. A shutdown that takes longer exits non-zero.
   pub shutdown_seconds: NonZeroU64,
@@ -36,6 +44,7 @@ pub struct Config {
   /// The weekly stopped-store integrity check, run by ingest itself (D46): absent means never.
   pub weekly_meta_check: Option<WeeklyMetaCheck>,
   pub backup_dir: Option<PathBuf>,
+  /// Ignored since R3 (no published generations); accepted until the release that removes it.
   pub signal_socket: Option<PathBuf>,
   pub spool_dir: Option<PathBuf>,
   pub backfill_threads: NonZeroUsize,
@@ -59,6 +68,10 @@ impl Default for Config {
       snapshot_retention_seconds: 600,
       serve: ServeConfig::default(),
       opensearch: OpenSearchConfig::default(),
+      gone_retention_days: NonZeroU64::new(7).unwrap(),
+      journal_archive_max_bytes: 2 << 30,
+      mirror_once_wait_seconds: 3600,
+      mirror_drain_seconds: 15,
       maintenance_seconds: NonZeroU64::new(60).unwrap(),
       shutdown_seconds: NonZeroU64::new(45).unwrap(),
       monthly_night_utc: [17, 20],
@@ -244,7 +257,19 @@ impl Config {
     env: impl Fn(&'static str) -> Result<Option<String>, ConfigError>,
   ) -> Result<Self, ConfigError> {
     let mut config = match toml {
-      Some(contents) => toml::from_str::<Self>(contents).map_err(|_| ConfigError::Toml)?,
+      Some(contents) => {
+        let mut config = toml::from_str::<Self>(contents).map_err(|_| ConfigError::Toml)?;
+        config.opensearch.url_set = toml::from_str::<toml::Table>(contents)
+          .ok()
+          .and_then(|table| {
+            table
+              .get("opensearch")
+              .and_then(|value| value.as_table())
+              .map(|opensearch| opensearch.contains_key("url"))
+          })
+          .unwrap_or(false);
+        config
+      }
       None => Self::default(),
     };
     if let Some(value) = env("ARGUS_DATA_DIR")? {
@@ -303,6 +328,14 @@ impl Config {
     let url_env = env(OPENSEARCH_URL)?;
     if let Some(value) = &url_env {
       config.opensearch.url = value.clone();
+      config.opensearch.url_set = true;
+    }
+    const MIRROR: &str = "ARGUS_MIRROR";
+    if let Some(value) = env(MIRROR)? {
+      config.opensearch.mirror = value
+        .trim()
+        .parse()
+        .map_err(|()| ConfigError::Environment(MIRROR))?;
     }
     if !opensearch_url_valid(&config.opensearch.url) {
       return Err(if url_env.is_some() {
@@ -328,8 +361,10 @@ impl Config {
     }
     const SEARCH_BACKEND: &str = "ARGUS_SEARCH_BACKEND";
     if let Some(value) = env(SEARCH_BACKEND)? {
-      config.serve.search_backend = value
-        .parse()
+      // Deprecated; empty clears it.
+      config.serve.search_backend = (!value.is_empty())
+        .then(|| value.parse())
+        .transpose()
         .map_err(|()| ConfigError::Environment(SEARCH_BACKEND))?;
     }
     for (name, capacity) in [

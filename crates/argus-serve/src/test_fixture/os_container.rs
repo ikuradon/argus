@@ -1,16 +1,17 @@
-//! Container tests of the OpenSearch backend, ignored by default. Run them against a disposable
+//! Container tests of serve on OpenSearch, ignored by default. Run them against a disposable
 //! OpenSearch with `ARGUS_OS_URL=http://host:port cargo test --release -p argus-serve os_container
-//! -- --ignored --skip os_live_step_latency` (one times live steps against a generation per
-//! second, which only a release build prepares fast enough for); without `ARGUS_OS_URL` an ignored
-//! run fails instead of passing silently. They share the events alias, the state document and the percolator index,
-//! so they run one at a time.
+//! -- --ignored --skip os_live_step_latency` (one times live steps against a new mirror position
+//! per step, which only a release build prepares fast enough for); without `ARGUS_OS_URL` an
+//! ignored run fails instead of passing silently. The tests seed the events index through
+//! [`argus_os::document`] and write the mirror state themselves, as the mirror does. They share the
+//! events alias, the state documents and the percolator index, so they run one at a time.
 
 use std::{
   collections::{BTreeMap, BTreeSet, HashMap, HashSet},
   sync::atomic::{AtomicBool, Ordering},
 };
 
-use argus_os::{BulkOp, BulkOutcome, Client, MirrorState};
+use argus_os::{BulkOp, BulkOutcome, Client, MirrorState, SourceState};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,7 +19,6 @@ use tokio::{net::TcpListener, sync::MutexGuard, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
-use crate::os::Lag;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const INDEX: &str = "argus-events-serve-test";
@@ -37,9 +37,13 @@ fn os_url() -> String {
 }
 
 fn os_client(url: &str) -> Client {
+  client_with_timeout(url, Duration::from_secs(10))
+}
+
+fn client_with_timeout(url: &str, timeout: Duration) -> Client {
   Client::new(argus_os::Config {
     url: url.into(),
-    timeout: Duration::from_secs(10),
+    timeout,
     connect_timeout: Duration::from_secs(1),
   })
   .unwrap()
@@ -67,7 +71,7 @@ fn config() -> ServeConfig {
   }
 }
 
-/// A serve on the OpenSearch backend over a fresh events index.
+/// Serve on OpenSearch over a fresh events index.
 struct OsFixture {
   gate: GateFixture,
   admin: Client,
@@ -85,43 +89,88 @@ impl OsFixture {
   /// [`Self::new`] with serve's own client (e.g. the production timeout).
   async fn with_client(url: &str, client: Client, lag: Lag) -> Self {
     let serial = SERIAL.lock().await;
-    let admin = os_client(url);
+    // The fixture's own writes may index MiBs of symbols at once.
+    let admin = client_with_timeout(url, Duration::from_secs(120));
     admin.delete_index(INDEX).await.unwrap();
     let uuid = admin.ensure_events_index(INDEX).await.unwrap();
     admin.swap_alias(INDEX).await.unwrap();
     admin.ensure_state_index().await.unwrap();
-    // The fixture's first generation (one event at origin 1) counts as mirrored.
-    let fixture = Self {
-      gate: GateFixture::with_os(config(), Some((client, lag))).await,
+    // The mirror is at batch 1, position 1, with nothing indexed; the store is no further.
+    admin
+      .put_state(&mirror_state(&uuid, 1, 1, unix_now()))
+      .await
+      .unwrap();
+    admin
+      .put_source(&SourceState {
+        store_id: "fixture".into(),
+        source_max_seq: 1,
+        updated_at: unix_now(),
+      })
+      .await
+      .unwrap();
+    let config = ServeConfig {
+      mirror_lag_limit_seconds: lag.seconds,
+      mirror_lag_limit_seq: lag.seq,
+      ..config()
+    };
+    Self {
+      gate: GateFixture::on(config, Index::Os(client)).await,
       admin,
       uuid,
       generation: 1,
       _serial: serial,
-    };
-    fixture.state(1).await;
-    fixture
+    }
   }
 
   fn os(&self) -> &crate::os::OsBackend {
-    self.gate.app.os.as_deref().unwrap()
+    &self.gate.app.os
   }
 
-  /// Publish the mirror state `max_seq` (and show it to serve without waiting for its poll).
+  /// Write the mirror state `max_seq` and wait until serve reads it.
   async fn state(&self, max_seq: u64) {
     self.state_at(max_seq, unix_now()).await;
   }
 
   /// [`Self::state`] as written by the mirror at `updated_at`.
   async fn state_at(&self, max_seq: u64, updated_at: u64) {
-    let state = MirrorState {
-      store_id: "fixture".into(),
-      index_uuid: self.uuid.clone(),
-      generation: self.generation,
-      max_seq,
-      updated_at,
-    };
+    self.write_state(max_seq, updated_at).await;
+    self.seen(max_seq).await;
+  }
+
+  /// Write the mirror state without waiting for serve (which may not reach OpenSearch).
+  async fn write_state(&self, max_seq: u64, updated_at: u64) {
+    let state = mirror_state(&self.uuid, self.generation, max_seq, updated_at);
     self.admin.put_state(&state).await.unwrap();
-    self.os().set_state_for_test(Some(state));
+  }
+
+  /// Write the source document: the store has published up to `source_max_seq`.
+  async fn source(&self, source_max_seq: u64) {
+    let source = SourceState {
+      store_id: "fixture".into(),
+      source_max_seq,
+      updated_at: unix_now(),
+    };
+    self.admin.put_source(&source).await.unwrap();
+    self.gate.app.views.poll_now().await;
+  }
+
+  /// Poll until serve's view is the current batch at `max_seq`.
+  async fn seen(&self, max_seq: u64) {
+    let views = &self.gate.app.views;
+    timeout(LONG, async {
+      loop {
+        views.poll_now().await;
+        if views
+          .selected()
+          .is_ok_and(|view| view.batch == self.generation && view.max_seq == max_seq)
+        {
+          return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .unwrap();
   }
 
   /// Index `events` in OpenSearch (not the state).
@@ -131,10 +180,23 @@ impl OsFixture {
       .map(|(event, origin)| BulkOp::Index {
         id: event.id,
         version: *origin,
-        document: argus_os::document(event, *origin, *origin).unwrap(),
+        document: argus_os::document(
+          &argus_rules::IndexedEvent {
+            event: event.clone(),
+            sources: Default::default(),
+            judge_version: 0,
+            annotations: Default::default(),
+          },
+          *origin,
+          *origin,
+        )
+        .unwrap(),
       })
       .collect();
-    for item in self.admin.bulk(INDEX, &ops).await.unwrap() {
+    // OpenSearch analyses a 60 KiB post of symbols for seconds: the bulks run side by side.
+    let bulks = ops.chunks(4).map(|ops| self.admin.bulk(INDEX, ops));
+    let items = futures_util::future::try_join_all(bulks).await.unwrap();
+    for item in items.into_iter().flatten() {
       assert!(
         matches!(
           item.outcome,
@@ -146,19 +208,20 @@ impl OsFixture {
     self.admin.refresh(INDEX).await.unwrap();
   }
 
-  /// Publish generation `batch` with `events` in serve and wait until it is selected.
+  /// The mirror at batch `batch`: `events` indexed (added to what is there), and the state at
+  /// their highest origin; serve reads it before this returns.
   async fn publish(&mut self, batch: u64, events: &[(Event, u64)]) {
-    self.gate.publish(batch, events.iter().cloned());
-    wait_for_batch(&self.gate.app.generations, batch).await;
-    self.generation = batch;
+    let max_seq = self.mirror(batch, events).await;
+    self.seen(max_seq).await;
   }
 
-  /// Serve and the mirror both at generation `batch` with `events`.
-  async fn mirrored(&mut self, batch: u64, events: &[(Event, u64)]) {
-    self.publish(batch, events).await;
+  /// [`Self::publish`] without waiting for serve; the new P.
+  async fn mirror(&mut self, batch: u64, events: &[(Event, u64)]) -> u64 {
     self.index(events).await;
+    self.generation = batch;
     let max_seq = events.iter().map(|(_, origin)| *origin).max().unwrap_or(1);
-    self.state(max_seq).await;
+    self.write_state(max_seq, unix_now()).await;
+    max_seq
   }
 
   /// Wait until live delivery of `batch` is over.
@@ -200,6 +263,17 @@ impl OsFixture {
         cursor => input["cursor"] = cursor.clone(),
       }
     }
+  }
+}
+
+/// The mirror state document of the fixture's store.
+fn mirror_state(uuid: &str, generation: u64, max_seq: u64, updated_at: u64) -> MirrorState {
+  MirrorState {
+    store_id: "fixture".into(),
+    index_uuid: uuid.into(),
+    generation,
+    max_seq,
+    updated_at,
   }
 }
 
@@ -367,12 +441,7 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
   let vectors = vectors();
   let mut fixture = OsFixture::new(&url, &url, LAG).await;
   if let Some(now) = vectors.now {
-    fixture
-      .gate
-      .app
-      .generations
-      .clock
-      .store(now, Ordering::Relaxed);
+    fixture.gate.app.views.clock.store(now, Ordering::Relaxed);
   }
   for (id, key) in &vectors.nip05 {
     let (name, domain) = id.split_once('@').unwrap();
@@ -398,7 +467,18 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
   assert_eq!(names.len(), vectors.docs.len(), "duplicate vector docs");
   let mut failures = Vec::new();
 
-  // Live: subscribe every case before the docs exist, then publish them.
+  // Live: subscribe every case before the docs exist, then publish them. A case whose `until` is
+  // already past is answered once (EOSE, then CLOSED), so it has no live result to check.
+  let now = unix_now();
+  let past = |case: &VectorCase| {
+    case
+      .filter
+      .as_ref()
+      .and_then(|filter| filter.get("until"))
+      .and_then(Value::as_u64)
+      .is_some_and(|until| until < now)
+  };
+  let mut ended_cases = HashSet::new();
   let per_socket = config().max_subscriptions - 1;
   let mut sockets = Vec::new();
   for (chunk_no, chunk) in vectors.cases.chunks(per_socket).enumerate() {
@@ -422,7 +502,14 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
     for (i, sub) in subs.iter().enumerate() {
       let case = &chunk[i];
       let messages = &replies[sub];
-      if messages.iter().any(|m| m[0] == "CLOSED") {
+      if past(case) {
+        ended_cases.insert(sub.clone());
+        if messages.last().map(|m| m[2].as_str())
+          != Some(Some("live updates only without an until in the past"))
+        {
+          failures.push(format!("live {}: {:?}", describe(case), messages));
+        }
+      } else if messages.iter().any(|m| m[0] == "CLOSED") {
         failures.push(format!("live {}: {:?}", describe(case), messages));
       }
     }
@@ -438,6 +525,9 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
   }
   for (n, case) in vectors.cases.iter().enumerate() {
     let got = live.remove(&format!("c{n}")).unwrap_or_default();
+    if ended_cases.contains(&format!("c{n}")) {
+      continue;
+    }
     let count = got.len();
     let got = keys_of(got, &names);
     if got.len() != count {
@@ -453,9 +543,7 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
     }
   }
 
-  // Search: mirror the same generation.
-  fixture.index(&events).await;
-  fixture.state(events.len() as u64 + 1).await;
+  // Search: the same documents, now at or below P.
   let mut ws = fixture.gate.ws("192.0.2.2").await.unwrap();
   for (n, case) in vectors.cases.iter().enumerate() {
     // A socket may send 64 commands at once (then 10 per second): REQ and CLOSE per case.
@@ -534,7 +622,7 @@ async fn os_cursor_round_trips_in_both_orders() {
   let url = os_url();
   let mut fixture = OsFixture::new(&url, &url, LAG).await;
   let events = corpus("delta", 45, 2);
-  fixture.mirrored(2, &events).await;
+  fixture.publish(2, &events).await;
   let all: BTreeSet<EventId> = events.iter().map(|(event, _)| event.id).collect();
 
   let newest = fixture.search_all(json!({"q": "delta", "limit": 10})).await;
@@ -621,50 +709,18 @@ async fn os_cursor_round_trips_in_both_orders() {
   );
 }
 
-/// Hits OpenSearch still has but serve's generation does not are dropped and replaced from later
-/// pages; the result is what tantivy would hold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs ARGUS_OS_URL"]
-async fn os_recheck_drops_stale_hits_and_fetches_more() {
-  let url = os_url();
-  let mut fixture = OsFixture::new(&url, &url, LAG).await;
-  let events = corpus("epsilon", 40, 2);
-  // OpenSearch has all 40; serve's generation deleted the 25 newest (at or below P, the
-  // deletions are not mirrored yet). An unrelated event keeps the generation's max_seq at 50.
-  fixture.index(&events).await;
-  let kept = &events[..15];
-  let mut generation = kept.to_vec();
-  generation.push((event("unrelated", 1, 1_600_000_000, &[]), 50));
-  fixture.publish(2, &generation).await;
-  fixture.state(50).await;
-  let before = fixture.gate.scrape().await;
-  let hits = fixture
-    .search_all(json!({"q": "epsilon", "limit": 5}))
-    .await;
-  let after = fixture.gate.scrape().await;
-  let mut expected: Vec<EventId> = kept.iter().map(|(event, _)| event.id).collect();
-  expected.reverse();
-  assert_eq!(
-    hits.iter().map(|(event, _)| event.id).collect::<Vec<_>>(),
-    expected
-  );
-  let delta = |name| metric(&after, name).unwrap_or(0.) - metric(&before, name).unwrap_or(0.);
-  assert!(delta("argus_serve_os_dropped_hits_total") >= 25.);
-  assert!(delta("argus_serve_os_overfetch_pages_total") >= 1.);
-}
-
 // --- the mirror boundary --------------------------------------------------------------------
 
-/// The mirror is behind serve (OpenSearch already holds the newer docs, but its state says
-/// otherwise): the initial search stops at P and live delivers the rest, each event once.
+/// OpenSearch already holds newer documents than the mirror state says (P = 6): the initial
+/// search stops at P, and once P moves live delivers the rest in origin order, each event once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn os_live_boundary_with_a_lagging_mirror_loses_and_repeats_nothing() {
   let url = os_url();
   let mut fixture = OsFixture::new(&url, &url, LAG).await;
   let events = corpus("gamma", 9, 2);
-  fixture.publish(2, &events).await;
   fixture.index(&events).await;
+  fixture.generation = 2;
   fixture.state(6).await;
 
   // A one-shot search is bounded too.
@@ -683,41 +739,40 @@ async fn os_live_boundary_with_a_lagging_mirror_loses_and_repeats_nothing() {
   ))
   .await
   .unwrap();
-  let replies = collect(&mut ws, LONG, |seen| {
-    seen.get("g").is_some_and(|m| ids(m).len() >= 9)
-  })
-  .await;
+  let replies = collect(&mut ws, LONG, |seen| ended(seen.get("g"))).await;
   let messages = &replies["g"];
-  let eose = messages.iter().position(|m| m[0] == "EOSE").unwrap();
-  let initial = ids(&messages[..eose]);
-  let later = ids(&messages[eose..]);
+  assert_eq!(messages.last().unwrap(), &json!(["EOSE", "g"]));
   assert_eq!(
-    initial.iter().copied().collect::<BTreeSet<_>>(),
+    ids(messages).into_iter().collect::<BTreeSet<_>>(),
     events[..5]
       .iter()
       .map(|(e, _)| e.id)
       .collect::<BTreeSet<_>>(),
     "the initial search stops at P"
   );
+
+  // The mirror state catches up: live continues from P in origin order.
+  fixture.state(10).await;
+  let later = collect(&mut ws, LONG, |seen| {
+    seen.get("g").is_some_and(|m| ids(m).len() >= 4)
+  })
+  .await;
   assert_eq!(
-    later,
+    ids(&later["g"]),
     events[5..].iter().map(|(e, _)| e.id).collect::<Vec<_>>(),
-    "live continues from P in origin order"
   );
 
-  // The mirror catches up and a new event arrives: delivered once.
-  fixture.state(10).await;
+  // A new event arrives: delivered once.
   let next = event("gamma next", 1, unix_now(), &[]);
-  let mut generation = events.clone();
-  generation.push((next.clone(), 11));
-  fixture.mirrored(3, &generation).await;
+  fixture.publish(3, &[(next.clone(), 11)]).await;
   fixture.delivered(3).await;
   let rest = collect(&mut ws, Duration::from_millis(500), |_| false).await;
   assert_eq!(ids(rest.get("g").map_or(&[][..], Vec::as_slice)), [next.id]);
 }
 
-/// A fresh serve reads the lag from the mirror state alone: a state written long ago, or one that
-/// trails by more than the seq limit, refuses live REQs at once; a one-shot search still answers.
+/// The store is ahead of the mirror (source at 4) and the mirror state was written long ago, or
+/// trails by more than the seq limit: newest-order REQs do not stay open. They are
+/// still answered, once, and end with a CLOSED that says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn os_mirror_behind_closes_live_requests() {
@@ -732,26 +787,51 @@ async fn os_mirror_behind_closes_live_requests() {
   )
   .await;
   let events = corpus("theta", 3, 2);
-  fixture.publish(2, &events).await;
   fixture.index(&events).await;
+  fixture.generation = 2;
+  fixture.source(4).await;
   let mut ws = fixture.gate.ws("192.0.2.4").await.unwrap();
-  let refused = json!(["CLOSED", "t", "error: search index behind"]);
-  let req = json!(["REQ", "t", {"search": "theta live:true", "limit": 10}]);
-  // Serve is at 4; the mirror's state says 2 and was last written 601 s ago.
-  fixture.state_at(2, unix_now() - 601).await;
-  assert_eq!(gate_wire(&mut ws, req.clone()).await, refused);
+  let behind = json!([
+    "CLOSED",
+    "t",
+    "live updates unavailable: search index behind"
+  ]);
+  let req = json!(["REQ", "t", {"search": "theta", "limit": 10}]);
+  let closed = |seen: &HashMap<String, Vec<Value>>| {
+    seen
+      .get("t")
+      .is_some_and(|m| m.iter().any(|m| m[0] == "CLOSED"))
+  };
+  for step in 0..3 {
+    match step {
+      // The store is at 4; the mirror's state says 2 and was last written 601 s ago.
+      0 => fixture.state_at(2, unix_now() - 601).await,
+      // An older mirror that never wrote updated_at counts as old.
+      1 => fixture.state_at(2, 0).await,
+      // Written just now, but 4 - 2 > 1.
+      _ => fixture.state(2).await,
+    }
+    ws.send(Message::text(req.to_string())).await.unwrap();
+    let reply = collect(&mut ws, LONG, closed).await;
+    let t = &reply["t"];
+    assert_eq!(t[t.len() - 2..], [json!(["EOSE", "t"]), behind.clone()]);
+    assert_eq!(ids(t).len(), 1, "answered once up to P");
+    if step == 0 {
+      assert_eq!(
+        metric(&fixture.gate.scrape().await, "argus_serve_mirror_behind"),
+        Some(1.)
+      );
+      let hits = fixture.search_all(json!({"q": "theta"})).await;
+      assert_eq!(hits.len(), 1);
+    }
+  }
   assert_eq!(
-    metric(&fixture.gate.scrape().await, "argus_serve_mirror_behind"),
-    Some(1.)
+    metric(
+      &fixture.gate.scrape().await,
+      "argus_serve_open_subscriptions"
+    ),
+    Some(0.)
   );
-  let hits = fixture.search_all(json!({"q": "theta"})).await;
-  assert_eq!(hits.len(), 1);
-  // An older mirror that never wrote updated_at counts as old.
-  fixture.state_at(2, 0).await;
-  assert_eq!(gate_wire(&mut ws, req.clone()).await, refused);
-  // Written just now, but 4 - 2 > 1.
-  fixture.state(2).await;
-  assert_eq!(gate_wire(&mut ws, req.clone()).await, refused);
   // 4 - 3 = 1 is within the seq limit.
   fixture.state(3).await;
   ws.send(Message::text(
@@ -775,7 +855,7 @@ async fn os_mirror_behind_closes_live_requests() {
 async fn os_percolate_splits_a_large_step() {
   let url = os_url();
   let fixture = OsFixture::new(&url, &url, LAG).await;
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   let leaf = |text: &str| argus_os::TextLeaf {
     text: text.into(),
     quote: false,
@@ -824,7 +904,7 @@ async fn os_percolate_splits_a_large_step() {
 async fn os_percolate_waits_for_an_abandoned_one() {
   let url = os_url();
   let fixture = OsFixture::new(&url, &url, LAG).await;
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   let document =
     |i: u8, content: String| (EventId::from_bytes([i; 32]), json!({ "content": content }));
   os.leaves
@@ -865,7 +945,7 @@ async fn os_abandoned_percolates_that_never_end_time_steps_out() {
     .unwrap();
   let reply = collect(&mut live, LONG, |seen| ended(seen.get("k"))).await;
   assert_eq!(reply["k"], [json!(["EOSE", "k"])]);
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   let sentinel = os.leaves.sentinel().unwrap();
   let big: String = "!?#$%&*+=~^|<>@".chars().cycle().take(60 * 1024).collect();
   let heavy: Vec<Value> = (0..32)
@@ -933,7 +1013,7 @@ async fn live_index_loss(lose: impl AsyncFnOnce(&Client)) {
   let mut fixture = OsFixture::new(&url, &url, LAG).await;
   let first = event("kappa one", 1, unix_now(), &[]);
   let mut events = vec![(first.clone(), 2)];
-  fixture.mirrored(2, &events).await;
+  fixture.publish(2, &events).await;
   let mut live = fixture.gate.ws("192.0.2.10").await.unwrap();
   assert_eq!(
     gate_wire(
@@ -951,7 +1031,7 @@ async fn live_index_loss(lose: impl AsyncFnOnce(&Client)) {
     let next = event(&format!("kappa {batch}"), 1, unix_now(), &[]);
     expected.push(next.id);
     events.push((next, batch));
-    fixture.mirrored(batch, &events).await;
+    fixture.publish(batch, &events).await;
     let got = collect(&mut live, Duration::from_millis(500), |_| false).await;
     delivered.extend(ids(got.get("k").map_or(&[][..], Vec::as_slice)));
   }
@@ -974,7 +1054,7 @@ async fn live_index_loss(lose: impl AsyncFnOnce(&Client)) {
   }
   let last = event("kappa lambda", 1, unix_now(), &[]);
   events.push((last.clone(), 7));
-  fixture.mirrored(7, &events).await;
+  fixture.publish(7, &events).await;
   let got = collect(&mut again, LONG, |seen| {
     seen.get("a").is_some() && seen.get("b").is_some()
   })
@@ -1088,7 +1168,7 @@ async fn os_unanalysable_document_does_not_stop_live() {
   }
   const REJECTED: &str = "argus_serve_os_rejected_documents_total";
   let texts = ["kappa before", "㋀㋁㋂", "kappa after"];
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   let sentinel = os.leaves.sentinel().unwrap();
 
   // The split, on raw documents: in one request they are rejected on the current mapping.
@@ -1145,13 +1225,12 @@ async fn os_unanalysable_document_does_not_stop_live() {
   assert_eq!(metric(&fixture.gate.scrape().await, REJECTED), Some(0.));
 }
 
-/// The large step of [`os_large_documents_do_not_stop_live`] while ingest publishes a generation
-/// every second: percolating the step takes longer than a generation, so it is discarded at
-/// least once. Its rows are cached and the retry completes, so the matching posts arrive while
-/// publication goes on, not only after it stops.
+/// The large step of [`os_large_documents_do_not_stop_live`] while the mirror moves P every
+/// second: the step ends at the P it started from, the later positions follow it, and the
+/// matching posts arrive while the mirror goes on, not only after it stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
-async fn os_large_step_passes_while_a_generation_is_published_every_second() {
+async fn os_large_step_passes_while_the_mirror_moves_every_second() {
   let url = os_url();
   let client = Client::new(argus_os::Config {
     url: url.clone(),
@@ -1182,28 +1261,14 @@ async fn os_large_step_passes_while_a_generation_is_published_every_second() {
     })
     .collect();
   let expected: Vec<_> = posts.iter().map(|(event, _)| event.id).collect();
-  // Build the generations first (a debug build indexes the 2 MiB of each one for seconds), then
-  // select one per second, as ingest does.
-  let fields = &fixture.gate.app.generations.fields;
-  let root = fixture.gate.root.path();
-  std::thread::scope(|scope| {
-    for lane in 0..4u64 {
-      let (events, posts) = (&events, &posts);
-      scope.spawn(move || {
-        for batch in (2..2 + generations).filter(|batch| batch % 4 == lane) {
-          let upto = (batch - 1) as usize;
-          let generation = events.iter().chain(&posts[..upto]).cloned();
-          published(fields, root, batch, generation);
-        }
-      });
-    }
-  });
+  // The large posts first, out of the timing; then one position per second, as the mirror does.
+  fixture.index(&events).await;
   let mut delivered = Vec::new();
-  for batch in 2..2 + generations {
+  for (n, post) in posts.iter().enumerate() {
     let tick = Instant::now();
-    select(root, batch);
-    wait_for_batch(&fixture.gate.app.generations, batch).await;
-    fixture.generation = batch;
+    fixture
+      .publish(n as u64 + 2, std::slice::from_ref(post))
+      .await;
     let got = collect(
       &mut live,
       Duration::from_secs(1).saturating_sub(tick.elapsed()),
@@ -1232,14 +1297,8 @@ async fn os_large_step_passes_while_a_generation_is_published_every_second() {
     );
   }
   println!(
-    "delivered during publication: {during} of {}; stale steps {}",
-    expected.len(),
-    fixture
-      .gate
-      .app
-      .live
-      .stale_steps
-      .load(std::sync::atomic::Ordering::Relaxed)
+    "delivered during publication: {during} of {}",
+    expected.len()
   );
 }
 
@@ -1250,7 +1309,7 @@ async fn os_large_step_passes_while_a_generation_is_published_every_second() {
 async fn os_closed_registrations_leave_no_leaves() {
   let url = os_url();
   let fixture = OsFixture::new(&url, &url, LAG).await;
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   // Reset argus-live first so the sentinel is known.
   let warm = argus_os::TextLeaf {
     text: "warm".into(),
@@ -1301,8 +1360,8 @@ async fn os_open_pits_are_capped() {
   let url = os_url();
   let mut fixture = OsFixture::new(&url, &url, LAG).await;
   let events = corpus("kappa", 12, 2);
-  fixture.mirrored(2, &events).await;
-  let os = fixture.gate.app.os.clone().unwrap();
+  fixture.publish(2, &events).await;
+  let os = Arc::clone(&fixture.gate.app.os);
   os.set_pit_cap(2);
   let input = json!({"q": "kappa", "limit": 5, "sort": "relevance"});
   let mut cursors = Vec::new();
@@ -1351,7 +1410,7 @@ async fn os_open_pits_are_capped() {
 async fn os_queued_registrations_are_stored_by_one_bulk() {
   let url = os_url();
   let fixture = OsFixture::new(&url, &url, LAG).await;
-  let os = fixture.gate.app.os.clone().unwrap();
+  let os = Arc::clone(&fixture.gate.app.os);
   let leaf = |i: usize| {
     let text = format!("group{i}");
     argus_os::TextLeaf {
@@ -1545,8 +1604,9 @@ async fn os_initial_search_waiting_past_its_deadline_for_a_worker_is_unavailable
   );
 }
 
-/// OpenSearch down: HTTP 503 `search_unavailable`, REQ CLOSED, live parks and resumes without
-/// loss once OpenSearch is back.
+/// OpenSearch down: HTTP 503 `search_unavailable`, REQ CLOSED; live, which cannot read the
+/// mirror state either, delivers nothing meanwhile and resumes without loss once OpenSearch is
+/// back. (A step that fails after the state was read parks the reader: the fake tests that.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn os_down_is_unavailable_and_parks_live() {
@@ -1554,7 +1614,7 @@ async fn os_down_is_unavailable_and_parks_live() {
   let proxy = Proxy::start(&url).await;
   let mut fixture = OsFixture::new(&url, &proxy.url, LAG).await;
   let first = event("kappa one", 1, unix_now(), &[]);
-  fixture.mirrored(2, &[(first.clone(), 2)]).await;
+  fixture.publish(2, &[(first.clone(), 2)]).await;
   let mut live = fixture.gate.ws("192.0.2.5").await.unwrap();
   assert_eq!(
     gate_wire(
@@ -1579,22 +1639,12 @@ async fn os_down_is_unavailable_and_parks_live() {
     json!(["CLOSED", "x", "error: search unavailable"])
   );
 
-  // A live step while OpenSearch is down parks the reader; nothing is delivered or lost.
+  // The mirror moves while OpenSearch is down for serve: nothing is delivered or lost.
   let second = event("kappa two", 1, unix_now(), &[]);
   fixture
-    .publish(3, &[(first.clone(), 2), (second.clone(), 3)])
+    .mirror(3, &[(first.clone(), 2), (second.clone(), 3)])
     .await;
-  timeout(LONG, async {
-    while metric(
-      &fixture.gate.scrape().await,
-      "argus_serve_live_reader_parked",
-    ) != Some(1.)
-    {
-      tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-  })
-  .await
-  .unwrap();
+  fixture.gate.app.views.poll_now().await;
   let scrape = fixture.gate.scrape().await;
   assert!(
     metric(&scrape, "argus_serve_os_errors_total{kind=\"unreachable\"}").unwrap_or(0.)
@@ -1608,7 +1658,7 @@ async fn os_down_is_unavailable_and_parks_live() {
       .is_err()
   );
 
-  // A parked reader resumes at the next generation (as after a tantivy read failure).
+  // Back: live continues from where it was.
   proxy.set(true);
   let third = event("kappa three", 1, unix_now(), &[]);
   fixture
@@ -1762,6 +1812,11 @@ async fn os_live_step_latency() {
       delta("argus_serve_live_match_seconds_sum"),
       delta("argus_serve_live_match_seconds_count"),
       delta("argus_serve_live_stage_seconds_total{stage=\"percolate\"}"),
+      ["prepare", "roundtrip", "enqueue"].map(|stage| {
+        delta(&format!(
+          "argus_serve_live_stage_seconds_total{{stage=\"{stage}\"}}"
+        )) * 1000.
+      }),
     ));
   }
   for reader in readers {
@@ -1772,7 +1827,8 @@ async fn os_live_step_latency() {
   let percolate: Vec<f64> = samples.iter().map(|s| s.2 * 1000.).collect();
   eprintln!(
     "subscriptions={subs} steps={steps} events/step={per_step} registration={:.1}s \
-     leaves={} step_ms p50={:.1} max={:.1} percolate_ms={:?} complete_steps={}",
+     leaves={} step_ms p50={:.1} max={:.1} percolate_ms={:?} complete_steps={} \
+     prepare/roundtrip/enqueue_ms={:?}",
     registration.as_secs_f64(),
     fixture.os().leaves.referenced(),
     latencies[latencies.len() / 2],
@@ -1782,6 +1838,10 @@ async fn os_live_step_latency() {
       .map(|ms| (ms * 10.).round() / 10.)
       .collect::<Vec<_>>(),
     samples.iter().map(|s| s.1).sum::<f64>(),
+    samples
+      .iter()
+      .map(|s| s.3.map(|ms| ms.round()))
+      .collect::<Vec<_>>(),
   );
   assert!(
     latencies[latencies.len() - 1] < 500.,
@@ -1847,7 +1907,7 @@ async fn os_offset_pages_and_count() {
       (event(&text, 1, 1_700_000_100 + n, &[]), 2 + n)
     })
     .collect();
-  fixture.mirrored(2, &events).await;
+  fixture.publish(2, &events).await;
   let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
   let mut page = async |sub: &str, q: &str, limit: u64| -> Vec<EventId> {
     ws.send(Message::text(

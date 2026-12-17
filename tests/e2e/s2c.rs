@@ -643,8 +643,7 @@ fn assert_never_published(env: &Fixture, victims: &[Event]) {
 
 #[test]
 fn unconfirmed_extra_kind5_allows_startup_and_retains_original_and_tombstone() {
-  let mut env = Fixture::with_req_limits(1, 10_000, 10_000, 500, None);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::with_req_limits(1, 10_000, 10_000, 500, None);
   let signer = Signer::new(7);
   let historical = env.now - 40 * DAY;
   let victims = gap_set(&env, env.now - 2, 2);
@@ -720,8 +719,7 @@ fn unconfirmed_extra_kind5_allows_startup_and_retains_original_and_tombstone() {
 }
 
 fn incomplete_kind5_keeps_bootstrap_closed(neg_failure: bool) {
-  let mut env = Fixture::with_req_limits(1, 10_000, 10_000, 500, None);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::with_req_limits(1, 10_000, 10_000, 500, None);
   let signer = Signer::new(7);
   let victim = signer.event(1, env.now - 2, 0, vec![]);
   let survivor = signer.event(1, env.now - 2, 1, vec![]);
@@ -842,7 +840,7 @@ fn missing_positive_kind5_keeps_startup_closed_even_after_eose() {
 #[test]
 fn startup_staging_survives_subscription_loss_and_sigkill() {
   let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("artemis_capacity = 4\nsnapshot_retention_seconds = 3600");
+  env.settings("artemis_capacity = 4");
   let b = env.b.as_ref().unwrap();
   let hold_b = b.proxy.hold(Response, |f| f[0] == "EOSE" && f[1] == "live");
   let sources = [(A, &env.a, 1000, 100), (B, b, 1000, 100)];
@@ -1024,7 +1022,7 @@ fn replacing_metadata_invalidates_monthly_checkpoint_with_same_index_identity() 
       .then_some(())
   });
   ingest.kill();
-  let before = env.working_payload();
+  let before = env.stored_payload();
   assert!(!kind5_sources(&env.meta().read().unwrap(), original.id).is_empty());
   let mut record =
     serde_json::from_slice::<Value>(&fs::read(&checkpoint).unwrap()).unwrap_or_else(|_| json!({}));
@@ -1044,7 +1042,7 @@ fn replacing_metadata_invalidates_monthly_checkpoint_with_same_index_identity() 
       None,
     )
     .wait_success();
-  let after = env.working_payload();
+  let after = env.stored_payload();
   assert_eq!(before.store_id, after.store_id);
   assert_eq!(before.batch, after.batch);
   assert!(kind5_sources(&env.meta().read().unwrap(), original.id).is_empty());
@@ -1254,8 +1252,7 @@ fn monthly_scan_time_budget_yields_to_unvisited_windows_without_removal() {
 // subscription compares the walked range by NEG before it goes on (P8 on a reconnect), so the
 // victim is never published. (Replaces the earlier test that discarded completed child windows.)
 fn bootstrap_subscription_loss_rechecks_the_walked_range() {
-  let mut env = Fixture::new(1, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::new(1, 10_000, 10_000);
   let signer = Signer::new(7);
   let base = env.now - 20 * DAY;
   let history: Vec<_> = (0..1200u64)
@@ -1339,8 +1336,7 @@ fn restarted_ingest_replays_staged_profile_before_spool() {
   let mut inverted_seq = Vec::new();
   for attempt in 1..=5 {
     let single = attempt == 5;
-    let mut env = Fixture::new(if single { 1 } else { 2 }, 10_000, 10_000);
-    env.settings("snapshot_retention_seconds = 3600");
+    let env = Fixture::new(if single { 1 } else { 2 }, 10_000, 10_000);
     let mut sources = vec![(A, &env.a, 1000, 100, &[0, 1][..])];
     if let Some(b) = &env.b {
       sources.push((B, b, 1000, 100, &[0, 1][..]));
@@ -1480,8 +1476,7 @@ fn staging_replays_as_a_group_before_recovery_with_default_batch_time() {
 
 #[test]
 fn staging_archives_excluded_kind_after_source_is_narrowed() {
-  let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::new(2, 10_000, 10_000);
   let b = env.b.as_ref().unwrap();
   let hold_b = b.proxy.hold(Response, |f| f[0] == "EOSE" && f[1] == "live");
   let launch = |kinds: &[u16]| {

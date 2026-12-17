@@ -22,4 +22,7 @@ tracing.workspace = true
 serde.workspace = true
 sha2.workspace = true
 zstd.workspace = true
+redb.workspace = true
+hex.workspace = true
+thiserror.workspace = true
 libc = "=0.2.191"

@@ -1,12 +1,12 @@
 use std::{
-  collections::{BTreeMap, BTreeSet, btree_map::Entry},
+  collections::{BTreeMap, BTreeSet},
   fs::{self, File, OpenOptions},
   path::{Path, PathBuf},
+  sync::{Arc, atomic::Ordering},
   time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use argus_index::{CommitPayload, Fields, IndexDocument};
 use argus_meta::{BatchRecord, Kind5Receipt, MetaDb, PinnedFile, Snapshot};
 use argus_nostr::EventId;
 use argus_obs::{BackupFailure, IngestResult, Metrics};
@@ -19,21 +19,20 @@ use argus_rules::{
   Batch, Denylist, ExclusionReason, INVALID_TTL, IndexOp, Input, Invalid, MetaOp, Operation,
   Replacement,
 };
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, index::SegmentId};
 
 use crate::{
+  archive::Archive,
   backup, checkpoint,
   export::{self, Backup, ExportJob},
+  files,
   open::open_metadata,
-  publication,
-  state::{View, id_term, locate},
+  state::View,
+  store::{self, CommitPayload, Reader, Store},
 };
 
 pub struct Options {
   pub root: PathBuf,
   pub backup: PathBuf,
-  pub signal: PathBuf,
-  pub retention: Duration,
 }
 
 #[derive(Default)]
@@ -42,6 +41,8 @@ pub enum Recovery<'a> {
   Normal,
   Restore(&'a Path),
   AcceptLoss,
+  /// Install an events.redb copy and replay the journal archive and meta.redb's journal.
+  RestoreEvents(&'a Path),
 }
 
 pub enum Startup {
@@ -52,16 +53,34 @@ pub enum Startup {
 /// How many rows (or IDs) a long writer request reads between two polls of its stop condition.
 pub(crate) const POLL_ROWS: usize = 256;
 
+/// The most `gone` rows one maintenance pass prunes.
+const GONE_PRUNE_ROWS: usize = 10_000;
+
+/// Where the store is after a commit, for the mirror.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Committed {
+  pub store_id: String,
+  pub batch: u64,
+  pub max_seq: u64,
+}
+
 pub struct Writer {
   opts: Options,
-  fields: Fields,
-  reader: IndexReader,
-  writer: IndexWriter<IndexDocument>,
+  store: Store,
   db: MetaDb,
   payload: CommitPayload,
+  archive: Archive,
   /// The export this process restored the metadata from.
   restored_from: Option<PathBuf>,
-  // Release process ownership after Tantivy and redb finish dropping.
+  committed: tokio::sync::watch::Sender<Committed>,
+  /// The `max_seq` the mirror has written to OpenSearch; none while no mirror runs.
+  mirrored: Option<Box<dyn Fn() -> u64 + Send>>,
+  /// How long `gone` rows are kept for the mirror.
+  gone_retention: Duration,
+  /// After a failed archive append, the next try waits until then: each try reads every record
+  /// meta.redb keeps, and that grows while the archive fails.
+  archive_retry_at: Option<std::time::Instant>,
+  // Release process ownership after redb finishes dropping.
   _lock: File,
 }
 
@@ -86,95 +105,89 @@ impl Writer {
     lock
       .try_lock()
       .context("another ingest owns the data directory")?;
-    let working = opts.root.join("index");
-    let snapshots = opts.root.join("snapshots");
+    let events = opts.root.join(store::FILE);
     let meta = opts.root.join("meta.redb");
     let safety = opts.root.join("SAFE_MODE");
-    let fields = Fields::default();
-    let published = publication::current(&snapshots)?;
-    let index_exists = working.join("meta.json").try_exists()?;
-    if !index_exists && (published.is_some() || meta.try_exists()?) {
-      bail!("working index is missing; rebuild from source");
+    if let Recovery::RestoreEvents(copy) = recovery {
+      crate::events_copy::restore(&opts.root, &opts.backup, copy, metrics)?;
     }
-    if !index_exists && !matches!(recovery, Recovery::Normal) {
-      bail!("metadata recovery requires a working index");
+    let events_exist = events.try_exists()?;
+    if !events_exist {
+      if opts.root.join("index").join("meta.json").try_exists()? {
+        bail!(
+          "the store has a tantivy index and no events.redb: stop ingest and run \
+           `argus events-migrate`, after `argus meta-migrate` if meta.redb has metadata schema 1 \
+           (docs/operations.md)"
+        );
+      }
+      if meta.try_exists()? {
+        bail!(
+          "events.redb is missing: restore it with `argus ingest --restore-events <copy>` \
+           (docs/operations.md)"
+        );
+      }
+      ensure!(
+        matches!(recovery, Recovery::Normal),
+        "metadata recovery requires an events.redb"
+      );
     }
-    let index = if index_exists {
-      Index::open(crate::directory::WorkingDirectory::open(&working)?)?
-    } else {
-      fs::create_dir_all(&working)?;
-      let index = Index::create(
-        crate::directory::WorkingDirectory::open(&working)?,
-        fields.schema.clone(),
-        Default::default(),
-      )?;
-      publication::sync_dir(&opts.root)?;
-      index
-    };
-    fields.register(&index)?;
-    let mut payload = CommitPayload::read(&index)?;
-    ensure!(
-      published.is_none_or(|g| g <= payload.batch),
-      "working index is older than CURRENT"
-    );
-    let reader: IndexReader = index
-      .reader_builder()
-      .reload_policy(ReloadPolicy::Manual)
-      .try_into()?;
     let latched = safety.try_exists()?;
     if latched && matches!(recovery, Recovery::Normal) {
       return Self::safe(&opts.root, lock, metrics);
     }
-    let initialized = payload.store_id.is_some();
+    let store = if events_exist {
+      match open_events(&events, metrics) {
+        Ok(store) => store,
+        Err(error) => {
+          tracing::warn!(error = %format_args!("{error:#}"), phase = "events_open_failed");
+          return Self::safe(&opts.root, lock, metrics);
+        }
+      }
+    } else {
+      // events.redb first: a stop before meta.redb exists leaves a store at batch 0, which the
+      // next start initializes the metadata for.
+      let payload = CommitPayload {
+        store_id: Some(store::new_store_id()?),
+        ..CommitPayload::default()
+      };
+      let store = Store::create(&events, &payload)?;
+      files::sync_dir(&opts.root)?;
+      after_initial_commit();
+      store
+    };
+    let payload = store.payload()?;
     let id = payload
       .store_id
       .clone()
-      .unwrap_or_else(|| SegmentId::generate_random().uuid_string());
-
-    let initial_writer = if !initialized {
-      ensure!(
-        payload.batch == 0 && published.is_none(),
-        "working index has no store identity"
-      );
-      match inspect_metadata(&meta, |snapshot| {
-        Ok((snapshot.identity()?, snapshot.last_batch()?))
-      }) {
-        Ok((Some(prior), 0)) => payload.store_id = Some(prior),
-        _ if !meta.try_exists()? || matches!(recovery, Recovery::AcceptLoss) => {
-          backup::initialize(&opts.root, &id, 0, None, [])?;
-          payload.store_id = Some(id.clone());
-        }
-        _ => return Self::safe(&opts.root, lock, metrics),
-      }
-      let mut writer = index.writer_with_num_threads(2, 96_000_000)?;
-      save_payload(&mut writer, &payload)?;
-      after_initial_commit();
-      Some(writer)
-    } else {
-      None
-    };
+      .context("events.redb has no store identity")?;
+    if payload.batch == 0 && !meta.try_exists()? {
+      backup::initialize(&opts.root, &id, 0, None, [])?;
+    }
     let mut restored_from = None;
     let (db, pending) = match open_metadata(
       &meta,
       &payload,
       metrics,
-      matches!(recovery, Recovery::Normal),
+      matches!(recovery, Recovery::Normal | Recovery::RestoreEvents(_)),
     ) {
       Ok(state) => state,
       // A schema 1 store is not damaged: it needs `argus meta-migrate`, offline. Neither safe mode
       // nor a failed check record would say that.
-      Err(error) if matches!(recovery, Recovery::Normal) && schema_one(&error) => {
+      Err(error)
+        if !matches!(recovery, Recovery::Restore(_) | Recovery::AcceptLoss)
+          && schema_one(&error) =>
+      {
         return Err(error.context(
           "meta.redb has metadata schema 1: stop ingest and run `argus meta-migrate` \
            (docs/operations.md)",
         ));
       }
-      Err(error) if matches!(recovery, Recovery::Normal) => {
+      Err(error) if !matches!(recovery, Recovery::Restore(_) | Recovery::AcceptLoss) => {
         tracing::warn!(error = %format_args!("{error:#}"), "cannot validate ingest metadata");
         return Self::safe(&opts.root, lock, metrics);
       }
       Err(error) => {
-        publication::atomic_write(&opts.root, "SAFE_MODE", b"1\n")?;
+        files::atomic_write(&opts.root, "SAFE_MODE", b"1\n")?;
         tracing::warn!(error = %format_args!("{error:#}"), "replacing unusable ingest metadata");
         let backup = match recovery {
           Recovery::Restore(path) => Some(path),
@@ -182,10 +195,11 @@ impl Writer {
             tracing::warn!("metadata loss accepted; deletions absent from the source may be lost");
             None
           }
-          Recovery::Normal => unreachable!(),
+          Recovery::Normal | Recovery::RestoreEvents(_) => unreachable!(),
         };
-        let searcher = reader.searcher();
-        let replacements = visible_replacements(&fields, &searcher);
+        let reader = store.read()?;
+        let replacements = visible_replacements(&reader)?;
+        drop(reader);
         let positions = payload.positions.iter().map(|(source, position)| {
           Ok(MetaOp::Position {
             source: source.clone(),
@@ -197,61 +211,54 @@ impl Writer {
           &id,
           payload.batch,
           backup,
-          replacements.chain(positions),
+          replacements.into_iter().map(Ok).chain(positions),
         )?;
         restored_from = backup.map(Path::to_owned);
         open_metadata(&meta, &payload, metrics, false)?
       }
     };
-
-    // The existing commit may be visible after a process died between
-    // Tantivy renaming meta.json and synchronizing the working directory.
-    publication::sync_dir(&working).context("sync adopted working index directory")?;
-    let writer = match initial_writer {
-      Some(writer) => writer,
-      None => index.writer_with_num_threads(2, 96_000_000)?,
-    };
-    if !pending.is_empty() {
-      // An interrupted commit can leave a delete component whose
-      // deterministic filename will be regenerated during replay.
-      let collected = writer.garbage_collect_files().wait()?;
-      ensure!(
-        collected.failed_to_delete_files.is_empty(),
-        "cannot clean up uncommitted working index components"
-      );
-    }
-    fs::create_dir_all(&snapshots)?;
-    publication::sync_dir(&opts.root)?;
+    // Journal records still in meta.redb at or below the store's batch were applied but maybe not
+    // archived (a crash between the events commit and the archive append).
+    let kept = db.read()?.first_journal()?;
+    let archive = Archive::open(&opts.root, &id, payload.batch, kept)?;
+    let (committed, _) = tokio::sync::watch::channel(Committed {
+      store_id: id,
+      batch: payload.batch,
+      max_seq: payload.max_seq,
+    });
     let mut state = Self {
       opts,
       _lock: lock,
-      fields,
-      reader,
-      writer,
+      store,
       db,
       payload,
+      archive,
       restored_from,
+      committed,
+      mirrored: None,
+      gone_retention: Duration::from_secs(7 * 86_400),
+      archive_retry_at: None,
     };
     metrics.ingest_journal_pending.set(pending.len() as i64);
     for record in pending {
       state.apply_record(&record)?;
     }
-    state.publish_and_prune(metrics)?;
+    state.publish_and_prune(None, metrics)?;
     if safety.try_exists()? {
       fs::remove_file(safety)?;
-      publication::sync_dir(&state.opts.root)?;
+      files::sync_dir(&state.opts.root)?;
     }
     metrics.ingest_safe_mode.set(0);
-    metrics.record_io_sizes(&state.opts.root, state.payload.batch)?;
+    metrics.record_io_sizes(&state.opts.root)?;
     Ok(Startup::Ready(Box::new(state)))
   }
 
   fn safe(root: &Path, lock: File, metrics: &Metrics) -> Result<Startup> {
-    publication::atomic_write(root, "SAFE_MODE", b"1\n")?;
+    files::atomic_write(root, "SAFE_MODE", b"1\n")?;
     metrics.ingest_safe_mode.set(1);
     tracing::warn!(
       argus_ingest_safe_mode = 1,
-      "metadata unavailable; restore an export or explicitly accept metadata loss"
+      "store unavailable; restore an export or an events copy, or explicitly accept metadata loss"
     );
     Ok(Startup::Safe { _lock: lock })
   }
@@ -260,25 +267,40 @@ impl Writer {
     &self.payload
   }
 
-  /// Release the writer in the order that leaves a clean store behind: the index writer first,
-  /// then the metadata file, which redb marks as cleanly closed so the next open does not repair
-  /// it, and the data directory lock last. Every commit is already durable and published, so
-  /// nothing is flushed here and no batch is half done.
+  /// The database the mirror and the copy read from (read transactions only).
+  pub fn database(&self) -> Arc<redb::Database> {
+    self.store.database()
+  }
+
+  /// Where the store is, after every commit.
+  pub fn committed(&self) -> tokio::sync::watch::Receiver<Committed> {
+    self.committed.subscribe()
+  }
+
+  /// The mirror's acknowledged `max_seq`, which bounds the pruning of `gone` rows.
+  pub fn set_mirrored(&mut self, mirrored: Box<dyn Fn() -> u64 + Send>) {
+    self.mirrored = Some(mirrored);
+  }
+
+  pub fn set_gone_retention(&mut self, retention: Duration) {
+    self.gone_retention = retention;
+  }
+
+  /// Release the writer in the order that leaves a clean store behind: events.redb, then the
+  /// metadata file, which redb marks as cleanly closed so the next open does not repair it, and
+  /// the data directory lock last. Every reader of [`Writer::database`] must be gone (the mirror
+  /// and the copy are joined first). Every commit is already durable.
   pub fn close(self) -> Result<()> {
     let Self {
-      opts: _,
-      fields: _,
-      reader,
-      writer,
-      db,
-      payload: _,
-      restored_from: _,
-      _lock,
+      store, db, _lock, ..
     } = self;
-    drop(writer);
-    drop(reader);
     checkpoint("shutdown_close");
     let started = Instant::now();
+    if let Err(error) = store.close() {
+      tracing::error!(phase = "events_close_skipped", error = %format_args!("{error:#}"));
+      db.close()?;
+      return Err(error);
+    }
     tracing::info!(phase = "meta_close_started");
     db.close()?;
     tracing::info!(
@@ -348,6 +370,26 @@ impl Writer {
         Err(reason)
       }
     }
+  }
+
+  /// Start a copy of events.redb into the backup volume on a thread of its own.
+  pub fn start_events_copy(&self, stop: fn() -> bool) -> std::io::Result<crate::EventsCopy> {
+    crate::EventsCopy::spawn(
+      self.store.database(),
+      self.opts.backup.join(crate::events_copy::DIR),
+      stop,
+    )
+  }
+
+  /// The newest complete events copy of this store: its batch and creation time.
+  pub fn newest_events_copy(&self) -> Option<(u64, u64)> {
+    let store = self.payload.store_id.as_deref()?;
+    crate::events_copy::copies(&self.opts.backup.join(crate::events_copy::DIR))
+      .ok()?
+      .into_iter()
+      .filter(|copy| copy.manifest.store_id == store)
+      .map(|copy| (copy.manifest.batch, copy.manifest.created_at))
+      .max()
   }
 
   /// Whether a complete export of this store was already made on `day`.
@@ -437,58 +479,35 @@ impl Writer {
       Ok(Some(snapshot))
     };
     let db = self.db.read()?;
-    let searcher = self.reader.searcher();
     if request.kind != Some(5) {
-      use std::ops::Bound::Included;
-      use tantivy::{
-        Term,
-        collector::{Count, DocSetCollector},
-        query::{BooleanQuery, Occur, Query, RangeQuery, TermQuery},
-        schema::IndexRecordOption::Basic,
-      };
-      let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
-        (
-          Occur::Must,
-          Box::new(TermQuery::new(
-            Term::from_field_text(self.fields.source, request.source_id.expose()),
-            Basic,
-          )),
-        ),
-        (
-          Occur::Must,
-          Box::new(RangeQuery::new(
-            Included(Term::from_field_u64(
-              self.fields.created_at,
-              request.window.since,
-            )),
-            Included(Term::from_field_u64(
-              self.fields.created_at,
-              request.window.until,
-            )),
-          )),
-        ),
-      ];
-      if let Some(kind) = request.kind {
-        clauses.push((
-          Occur::Must,
-          Box::new(TermQuery::new(
-            Term::from_field_u64(self.fields.kind, kind.into()),
-            Basic,
-          )),
-        ));
+      let reader = self.store.read()?;
+      let mut rows = 0usize;
+      let mut over_limit = false;
+      let mut stopped = false;
+      reader.source_window(
+        &request.source_id,
+        request.window.since,
+        request.window.until,
+        request.kind,
+        |created_at, id| {
+          if rows.is_multiple_of(POLL_ROWS) && stop() {
+            stopped = true;
+            return Ok(false);
+          }
+          rows += 1;
+          if rows > limit {
+            over_limit = true;
+            return Ok(false);
+          }
+          snapshot.items.push((created_at, id));
+          Ok(true)
+        },
+      )?;
+      if stopped {
+        return Ok(None);
       }
-      let query = BooleanQuery::new(clauses);
-      // The count reads only the postings, not a stored document.
-      if searcher.search(&query, &Count)? > limit {
+      if over_limit {
         return over(snapshot);
-      }
-      let addresses = searcher.search(&query, &DocSetCollector)?;
-      for (row, address) in addresses.into_iter().enumerate() {
-        if row % POLL_ROWS == 0 && stop() {
-          return Ok(None);
-        }
-        let event = self.fields.stored_event(&searcher, address)?;
-        snapshot.items.push((event.created_at, event.id));
       }
     }
     if request.kind.is_none_or(|kind| kind == 5) {
@@ -543,7 +562,7 @@ impl Writer {
     judge_version: u64,
     stop: &dyn Fn() -> bool,
   ) -> Result<Option<Resolution>> {
-    let searcher = self.reader.searcher();
+    let reader = self.store.read()?;
     let db = self.db.read()?;
     let mut result = Resolution::default();
     for (row, &id) in ids.iter().enumerate() {
@@ -562,12 +581,12 @@ impl Writer {
         result
           .excluded
           .push((id, SkipReason::Excluded(exclusion.reason)));
-      } else if let Some(doc) = locate(&searcher, &self.fields, id)? {
+      } else if reader.contains(id)? {
         result.known.push(id);
         if load_originals {
           result
             .originals
-            .push(self.fields.stored_event(&searcher, doc)?);
+            .push(reader.event(id)?.context("document without its event")?);
         }
       }
       // A kind 5 event is never "known" here: schema 2 keeps no original to replay, so one that
@@ -640,28 +659,28 @@ impl Writer {
       basis.generation <= self.payload.batch && max_seq <= self.payload.max_seq,
       "invalid reconciliation basis"
     );
-    let searcher = self.reader.searcher();
+    let reader = self.store.read()?;
     let view = View {
-      fields: &self.fields,
-      searcher: &searcher,
+      store: &reader,
       db: self.db.read()?,
     };
     let in_window = |created_at| (window.since..=window.until).contains(&created_at);
     let mut documents = BTreeMap::new();
     let mut other = BTreeSet::new();
     for &id in &absent {
-      if let Some(address) = locate(&searcher, &self.fields, id)? {
-        let doc = self.fields.stored_indexed_event(&searcher, address)?;
-        let seq = searcher
-          .segment_reader(address.segment_ord)
-          .fast_fields()
-          .u64("seq")?
-          .first(address.doc_id)
-          .context("missing document sequence")?;
-        if seq > max_seq || !in_window(doc.event.created_at) || !doc.sources.contains(&source) {
+      if let Some(row) = reader.doc(id)? {
+        if row.seq > max_seq
+          || !in_window(row.created_at)
+          || reader
+            .source_no(&source)
+            .is_none_or(|no| !row.sources.contains(&no))
+        {
           continue;
         }
-        documents.insert(id, doc);
+        documents.insert(
+          id,
+          reader.indexed(id)?.context("document without its event")?,
+        );
       } else if kind.is_none_or(|kind| kind == 5) {
         other.insert(id);
       }
@@ -763,10 +782,9 @@ impl Writer {
     now: u64,
     metrics: &Metrics,
   ) -> Result<()> {
-    let searcher = self.reader.searcher();
+    let reader = self.store.read()?;
     let view = View {
-      fields: &self.fields,
-      searcher: &searcher,
+      store: &reader,
       db: self.db.read()?,
     };
     let state = view.for_events(&changes.events, now)?;
@@ -860,7 +878,7 @@ impl Writer {
         .map(|(source, low)| Operation::Meta(MetaOp::History { source, low })),
     );
     drop(view);
-    drop(searcher);
+    drop(reader);
     crate::with_commit_cause(cause, cause_source.as_ref(), || {
       self.commit_operations(operations, metrics)
     })?;
@@ -883,10 +901,9 @@ impl Writer {
     stop: &dyn Fn() -> bool,
     metrics: &Metrics,
   ) -> Result<bool> {
-    let searcher = self.reader.searcher();
+    let reader = self.store.read()?;
     let view = View {
-      fields: &self.fields,
-      searcher: &searcher,
+      store: &reader,
       db: self.db.read()?,
     };
     let Some((state, actions)) = view.maintenance(denylist, version, now, limit.get(), stop)?
@@ -899,13 +916,30 @@ impl Writer {
       batch.apply(action, now);
     }
     drop(view);
-    drop(searcher);
+    drop(reader);
     self.commit_operations(batch.into_operations(), metrics)?;
     if !self.db.prune_expired(now, stop)? {
       return Ok(more);
     }
-    publication::collect(&self.opts.root.join("snapshots"), self.opts.retention, stop)?;
+    self.prune_gone(now)?;
     Ok(more)
+  }
+
+  /// Drop `gone` rows the mirror has written and that are older than the retention, raising the
+  /// floor of the log. Without a mirror, by age only.
+  fn prune_gone(&mut self, now: u64) -> Result<()> {
+    let through = self
+      .mirrored
+      .as_ref()
+      .map_or(u64::MAX, |mirrored| mirrored());
+    let before = now.saturating_sub(self.gone_retention.as_secs());
+    if let Some(next) = self
+      .store
+      .prune_gone(&self.payload, through, before, GONE_PRUNE_ROWS)?
+    {
+      self.payload = next;
+    }
+    Ok(())
   }
 
   fn commit_operations(&mut self, operations: Vec<Operation>, metrics: &Metrics) -> Result<()> {
@@ -927,106 +961,137 @@ impl Writer {
     checkpoint("after_redb");
     metrics.ingest_journal_pending.set(1);
     self.apply_record(&record)?;
-    self.publish_and_prune(metrics)?;
+    crate::armed_failure(record.number)?;
+    self.publish_and_prune(Some(record.number), metrics)?;
     metrics
       .ingest_commit_seconds
       .observe(started.elapsed().as_secs_f64());
-    metrics.record_io_sizes(&self.opts.root, self.payload.batch)?;
+    metrics.record_io_sizes(&self.opts.root)?;
     Ok(())
   }
 
   fn apply_record(&mut self, record: &BatchRecord) -> Result<()> {
-    let mut next = self.payload.clone();
-    ensure!(
-      next.batch.checked_add(1) == Some(record.number) && next.max_seq == record.base_seq,
-      "journal does not follow index commit"
-    );
-    next.batch = record.number;
-    let searcher = self.reader.searcher();
-    let mut origins = BTreeMap::<EventId, u64>::new();
-    for operation in &record.operations {
-      match operation {
-        Operation::Index(op) => {
-          next.max_seq = next.max_seq.checked_add(1).context("sequence exhausted")?;
-          match op {
-            IndexOp::Remove(id) => {
-              self.writer.delete_term(id_term(&self.fields, *id));
-            }
-            IndexOp::Put(doc) => {
-              let id = doc.event.id;
-              let origin = match origins.entry(id) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                  let previous = locate(&searcher, &self.fields, id)?
-                    .map(|address| -> Result<u64> {
-                      searcher
-                        .segment_reader(address.segment_ord)
-                        .fast_fields()
-                        .u64("origin_seq")?
-                        .first(address.doc_id)
-                        .context("missing origin sequence")
-                    })
-                    .transpose()?
-                    .unwrap_or(next.max_seq);
-                  *entry.insert(previous)
-                }
-              };
-              self.writer.delete_term(id_term(&self.fields, id));
-              self
-                .writer
-                .add_document(self.fields.document(doc, next.max_seq, origin)?)?;
-            }
-          }
-        }
-        Operation::Meta(MetaOp::Position { source, position }) => {
-          next.positions.insert(source.clone(), *position);
-        }
-        Operation::Meta(MetaOp::Spool { source, position }) => {
-          next.spool.insert(source.clone(), position.clone());
-        }
-        Operation::Meta(_) => (),
-      }
-    }
-    checkpoint("before_commit");
-    save_payload(&mut self.writer, &next)?;
-    checkpoint("after_commit");
-    self.payload = next;
-    self.reader.reload()?;
+    self.payload = self.store.apply(&self.payload, record, unix_now())?;
     Ok(())
   }
 
-  fn publish_and_prune(&self, metrics: &Metrics) -> Result<()> {
-    let snapshots = self.opts.root.join("snapshots");
-    publication::publish(
-      &self.reader,
-      &self.opts.root.join("index"),
-      &snapshots,
-      &self.payload,
-      &self.opts.signal,
-    )?;
-    #[cfg(debug_assertions)]
-    let trace_prune = std::env::var_os("ARGUS_TEST_TRACE_PRUNE").is_some();
-    #[cfg(debug_assertions)]
-    if trace_prune {
-      trace_prune_marker("begin", self.payload.batch);
+  /// Tell the mirror, archive the applied journal records, prune them from meta.redb, metrics.
+  fn publish_and_prune(&mut self, record: Option<u64>, metrics: &Metrics) -> Result<()> {
+    self.committed.send_replace(Committed {
+      store_id: self.payload.store_id.clone().unwrap_or_default(),
+      batch: self.payload.batch,
+      max_seq: self.payload.max_seq,
+    });
+    if self.archive_journal(metrics) {
+      // Only a commit stops here: the prune at open has no new record.
+      if record.is_some() {
+        checkpoint("before_prune");
+      }
+      #[cfg(debug_assertions)]
+      let trace_prune = std::env::var_os("ARGUS_TEST_TRACE_PRUNE").is_some();
+      #[cfg(debug_assertions)]
+      if trace_prune {
+        trace_prune_marker("begin", self.payload.batch);
+      }
+      self.db.prune_through(self.payload.batch)?;
+      #[cfg(debug_assertions)]
+      if trace_prune {
+        trace_prune_marker("end", self.payload.batch);
+      }
+      metrics.ingest_journal_pending.set(0);
+    } else {
+      // Applied, but kept in meta.redb until the archive has them.
+      metrics
+        .ingest_journal_pending
+        .set(self.payload.batch.saturating_sub(self.archive.last()) as i64);
     }
-    self.db.prune_through(self.payload.batch)?;
-    #[cfg(debug_assertions)]
-    if trace_prune {
-      trace_prune_marker("end", self.payload.batch);
-    }
-    metrics.ingest_journal_pending.set(0);
     metrics.ingest_seq.set(self.payload.max_seq as i64);
-    let searcher = self.reader.searcher();
-    for kind in argus_rules::INDEXED_KINDS {
-      let query = tantivy::query::TermQuery::new(
-        tantivy::Term::from_field_u64(self.fields.kind, kind.into()),
-        tantivy::schema::IndexRecordOption::Basic,
-      );
-      metrics.count_kind(kind, searcher.search(&query, &tantivy::collector::Count)?);
+    metrics.ingest_batch.set(self.payload.batch as i64);
+    // A kind whose last document went has no row: its gauge falls to 0.
+    let counts = self.store.read()?.kind_counts()?;
+    for kind in Metrics::COUNTED_KINDS {
+      metrics.count_kind(kind, counts.get(&kind).copied().unwrap_or(0) as usize);
     }
     Ok(())
   }
+
+  /// Append the journal records the archive does not have yet, up to the applied batch. False if
+  /// that failed: the records then stay in meta.redb's journal and the next commit tries again.
+  fn archive_journal(&mut self, metrics: &Metrics) -> bool {
+    let batch = self.payload.batch;
+    if self
+      .archive_retry_at
+      .is_some_and(|at| std::time::Instant::now() < at)
+    {
+      return false;
+    }
+    let result = (|| -> Result<()> {
+      let last = self.archive.last();
+      if last >= batch {
+        return Ok(());
+      }
+      let records: Vec<_> = self
+        .db
+        .read()?
+        .pending_after(last)?
+        .into_iter()
+        .filter(|record| record.number <= batch)
+        .collect();
+      if records
+        .first()
+        .is_none_or(|record| record.number != last + 1)
+      {
+        // Records the archive never got (meta.redb restored or replaced meanwhile): a restore
+        // needs a copy newer than this point.
+        metrics.journal_archive_gap.set(1);
+        tracing::warn!(
+          phase = "journal_archive_gap",
+          archived = last,
+          next = records.first().map(|record| record.number)
+        );
+      }
+      checkpoint("before_archive");
+      self.archive.append(&records, unix_now() / 86_400)?;
+      checkpoint("after_archive");
+      Ok(())
+    })();
+    match result {
+      Ok(()) => {
+        self.archive_retry_at = None;
+        true
+      }
+      Err(error) => {
+        self.archive_retry_at = Some(std::time::Instant::now() + Duration::from_secs(60));
+        metrics.journal_archive_failures_total.inc();
+        tracing::warn!(
+          phase = "journal_archive_failed",
+          error = %format_args!("{error:#}")
+        );
+        false
+      }
+    }
+  }
+
+  /// Bytes of the journal archive now.
+  pub fn archive_bytes(&self) -> u64 {
+    self.archive.bytes().unwrap_or(0)
+  }
+
+  /// After a verified events copy: drop the archive files only copies older than `older` need.
+  pub fn prune_archive(&mut self, older: u64, metrics: &Metrics) {
+    if let Err(error) = self.archive.prune(older) {
+      tracing::warn!(phase = "journal_archive_prune_failed", error = %format_args!("{error:#}"));
+    }
+    metrics
+      .journal_archive_bytes
+      .set(self.archive_bytes() as i64);
+  }
+}
+
+pub(crate) fn unix_now() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// What the parts of a split commit leave to its last one.
@@ -1134,6 +1199,11 @@ pub(crate) fn pinned_schema_one(pinned: &PinnedFile) -> bool {
   )
 }
 
+/// The store identity meta.redb records (read on a validated copy).
+pub(crate) fn meta_identity(path: &Path) -> Result<Option<String>> {
+  inspect_metadata(path, |snapshot| Ok(snapshot.identity()?))
+}
+
 fn inspect_metadata<T>(path: &Path, inspect: impl FnOnce(Snapshot) -> Result<T>) -> Result<T> {
   let pinned = PinnedFile::open(path, false).context("open metadata for read-only validation")?;
   inspect_pinned(&pinned, path, inspect)
@@ -1200,33 +1270,59 @@ pub(crate) fn pending_records(
   Ok(pending)
 }
 
-fn save_payload(writer: &mut IndexWriter<IndexDocument>, payload: &CommitPayload) -> Result<()> {
-  let mut prepared = writer.prepare_commit()?;
-  prepared.set_payload(&serde_json::to_string(payload)?);
-  prepared.commit()?;
-  Ok(())
+/// The replacement rows meta.redb needs: one per event with an address (replaceable and
+/// addressable kinds), from events.redb.
+fn visible_replacements(reader: &Reader) -> Result<Vec<MetaOp>> {
+  let mut rows = Vec::new();
+  reader.addressed(|event| {
+    if let Some(address) = event.address() {
+      rows.push(MetaOp::Replacement {
+        address,
+        replacement: Replacement::from(&event),
+      });
+    }
+    Ok(true)
+  })?;
+  Ok(rows)
 }
 
-fn visible_replacements<'a>(
-  fields: &'a Fields,
-  searcher: &'a Searcher,
-) -> impl Iterator<Item = Result<MetaOp, argus_meta::Error>> + 'a {
-  searcher
-    .segment_readers()
-    .iter()
-    .enumerate()
-    .flat_map(move |(ord, segment)| {
-      segment.doc_ids_alive().filter_map(move |doc| {
-        let event = match fields.stored_event(searcher, tantivy::DocAddress::new(ord as u32, doc)) {
-          Ok(event) => event,
-          Err(_) => return Some(Err(argus_meta::Error::Encoding)),
-        };
-        Some(Ok(MetaOp::Replacement {
-          address: event.address()?,
-          replacement: Replacement::from(&event),
-        }))
-      })
-    })
+/// Open events.redb, repairing it after an unclean close, with the phases logged.
+fn open_events(path: &Path, metrics: &Metrics) -> Result<Store> {
+  let started = Instant::now();
+  tracing::info!(
+    phase = "events_open_started",
+    file_bytes = fs::metadata(path).map(|stat| stat.len()).ok()
+  );
+  let guard = argus_obs::shutdown::OpenGuard::enter();
+  guard.exit_allowed(false);
+  let repaired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let observed = Arc::clone(&repaired);
+  let store = Store::open(path, move |progress| {
+    if !observed.swap(true, Ordering::Relaxed) {
+      tracing::info!(
+        phase = "events_repair_started",
+        note = "events.redb was not closed cleanly; redb scans all of it"
+      );
+    }
+    // A repair under way is an unclean file anyway: a stop may end the process.
+    argus_obs::shutdown::set_exit_allowed(progress < 0.9);
+    true
+  });
+  guard.exit_allowed(false);
+  let store = store?;
+  let repaired = repaired.load(Ordering::Relaxed);
+  if repaired {
+    metrics.events_repairs_total.inc();
+  }
+  metrics
+    .events_open_seconds
+    .set(started.elapsed().as_secs_f64());
+  tracing::info!(
+    phase = "events_open_finished",
+    repaired,
+    duration_ms = started.elapsed().as_millis() as u64
+  );
+  Ok(store)
 }
 
 fn result(judged: &Judged, operations: &[Operation]) -> IngestResult {
@@ -1291,8 +1387,6 @@ mod tests {
     let opts = Options {
       root: root.path().join("data"),
       backup: root.path().join("backup"),
-      signal: root.path().join("signal"),
-      retention: Duration::from_secs(10),
     };
     let metrics = Metrics::new(["source".into()], []).unwrap();
     let (mut parent, mut child) = UnixStream::pair().unwrap();
@@ -1335,8 +1429,6 @@ mod tests {
       Options {
         root: root.join("data"),
         backup: root.join("backup"),
-        signal: root.join("signal"),
-        retention: Duration::from_secs(10),
       },
       Recovery::Normal,
       metrics,
@@ -1393,15 +1485,12 @@ mod tests {
   }
 
   fn indexed(writer: &Writer, n: u8) -> bool {
-    locate(&writer.reader.searcher(), &writer.fields, id(n))
-      .unwrap()
-      .is_some()
+    writer.store.read().unwrap().contains(id(n)).unwrap()
   }
 
-  fn view<'a>(writer: &'a Writer, searcher: &'a Searcher) -> View<'a> {
+  fn view<'a>(writer: &Writer, reader: &'a Reader) -> View<'a> {
     View {
-      fields: &writer.fields,
-      searcher,
+      store: reader,
       db: writer.db.read().unwrap(),
     }
   }
@@ -1437,8 +1526,8 @@ mod tests {
 
     // Only the signer's target is loaded for the state of a deletion.
     commit(&mut writer, vec![note(4, signer)], NOW, &metrics);
-    let searcher = writer.reader.searcher();
-    let state = view(&writer, &searcher)
+    let reader = writer.store.read().unwrap();
+    let state = view(&writer, &reader)
       .for_events(&[judged(11, signer, 5, names(&[2, 3, 4]))], NOW)
       .unwrap();
     assert!(
@@ -1482,24 +1571,20 @@ mod tests {
     tags.push(vec!["a".into(), format!("30023:{}:post", signer.to_hex())]);
     let deletion = judged(100, signer, 5, tags);
 
-    let searcher = writer.reader.searcher();
-    let state = view(&writer, &searcher)
+    let reader = writer.store.read().unwrap();
+    let state = view(&writer, &reader)
       .for_events(std::slice::from_ref(&deletion), NOW + 100)
       .unwrap();
     assert!(state.documents.is_empty(), "a whole document was loaded");
     assert_eq!(state.summaries.len(), 42);
     for (&target, summary) in &state.summaries {
-      let address = locate(&searcher, &writer.fields, target).unwrap().unwrap();
-      let stored = writer
-        .fields
-        .stored_indexed_event(&searcher, address)
-        .unwrap();
+      let stored = reader.indexed(target).unwrap().unwrap();
       assert!(
         *summary == argus_rules::DocumentSummary::from(&stored),
         "the columns do not say what the document says"
       );
     }
-    drop(searcher);
+    drop(reader);
 
     commit(&mut writer, vec![deletion], NOW + 100, &metrics);
     let db = writer.db.read().unwrap();

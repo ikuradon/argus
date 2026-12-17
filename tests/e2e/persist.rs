@@ -26,8 +26,7 @@ fn normal_cli_connects_and_ingests_without_test_control() {
 // C16 §3.6: production approval file scope, revalidation, and replay.
 // Force a parent preflight split so each child has its own exact cap.
 fn approval_is_scoped_rechecks_current_state_and_cannot_be_replayed() {
-  let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 0");
+  let env = Fixture::new(2, 10_000, 10_000);
   let b = env.b.as_ref().unwrap();
   let mut ingest = env.start(&[(A, &env.a, 1000, 100), (B, b, 1000, 100)], json!({}));
   ready(&mut ingest, A);
@@ -105,13 +104,6 @@ fn approval_is_scoped_rechecks_current_state_and_cannot_be_replayed() {
   Relay::publish(&mut b.relay.socket(), &l[1]); // seq changed on B
   env.has(&l[1], B);
   assert!(env.snapshot().unwrap().seq(l[1].id) > seq);
-
-  let baseline = ingest.logged(0, "reconcile_started", |f| f["run"] == run)["basis_generation"]
-    .as_u64()
-    .unwrap();
-  wait("approval baseline directory retired", || {
-    env.generation(baseline).is_none().then_some(())
-  });
 
   for (source, since, until, ids) in [
     (B, left, left, removed.clone()),
@@ -404,8 +396,7 @@ fn panoptes_basis_contains_source_position_windows_exclusions_and_kind5_original
 // cannot transiently publish the victim before taking the full kind 5 history.
 fn allowed_kind5_bootstrap_fences_first_publication_and_cli_meta_loss_rebuild() {
   for rebuild in [false, true] {
-    let mut env = Fixture::new(2, 10_000, 10_000);
-    env.settings("snapshot_retention_seconds = 3600");
+    let env = Fixture::new(2, 10_000, 10_000);
     let b = env.b.as_ref().unwrap();
     let signer = Signer::new(7);
     let target = signer.event(1, env.now - 5, 0, vec![]);

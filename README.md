@@ -4,8 +4,8 @@ Nostr リレーの全文検索。上流のリレーの投稿を写し取り、�
 NIP-45 の COUNT、HTTP の API、WebUI で提供する。
 
 - **ingest** が上流のリレーと同期し（ライブ、COUNT と Negentropy による照合、kind 5 の削除依頼と上流の
-  削除の反映、消去のブレーキ）、検索の世代を公開する。
-- **argus-mirror** が公開した世代を **OpenSearch**（Sudachi・ICU の解析）に写す。
+  削除の反映、消去のブレーキ）、イベントを `events.redb` に書き、その確定を **OpenSearch**（Sudachi・ICU の
+  解析）に写す（ingest の中の mirror）。
 - **serve** が検索・COUNT・リアルタイム検索（OpenSearch の percolator）・WebUI を出し、検索以外の文を
   背後のリレーへ中継する入口にもなる。
 - 配備は Docker Compose だけ。日次のバックアップと週次のストアの検査は ingest の中で動く。
@@ -50,14 +50,14 @@ just e2e                   # Docker の e2e（strfry を使う）
 
 ```sh
 cargo build --locked -p argus
-./target/debug/argus --config <設定> ingest      # data_dir に書き、世代を公開する
+./target/debug/argus --config <設定> ingest      # data_dir の events.redb に書き、OpenSearch に写す
 ./target/debug/argus --config <設定> serve       # 既定は 127.0.0.1:8080（HTTP）と 8081（WebSocket）
 ```
 
 設定は [`deploy/argus.toml`](deploy/argus.toml) を元に、`data_dir`、`[[sources]]`（手元のリレー）、
-`[serve]` の待ち受けをループバックに変える（[設定の一覧](docs/configuration.md)）。検索を OpenSearch で
-試すには `deploy/opensearch/` のイメージを起動し、`ARGUS_SEARCH_BACKEND=opensearch` と
-`ARGUS_OPENSEARCH_URL` を渡して `argus mirror` も動かす。OpenSearch を使う試験は `ARGUS_OS_URL` に
+`[serve]` の待ち受けをループバックに変える（[設定の一覧](docs/configuration.md)）。serve は OpenSearch
+だけで検索するので、`deploy/opensearch/` のイメージを起動し、ingest と serve に `ARGUS_OPENSEARCH_URL` を
+渡す（ingest の mirror は URL を明示したときに動く）。OpenSearch を使う試験は `ARGUS_OS_URL` に
 使い捨ての OpenSearch を渡す（`cargo test --release -p argus-serve os_container -- --ignored`）。
 
 ## ライセンス

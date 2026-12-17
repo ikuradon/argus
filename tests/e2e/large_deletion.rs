@@ -108,8 +108,6 @@ fn reject_as_the_old_build_did(env: &Fixture, deletions: &[&Event]) {
     Options {
       root: env.data.clone(),
       backup: env.root().join("backup"),
-      signal: env.root().join("signal.sock"),
-      retention: std::time::Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,

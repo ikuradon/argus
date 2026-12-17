@@ -3,7 +3,7 @@
 //! The rows read are counted through the `stop` callback, which both the index search and the
 //! `k5_seen` range poll every 256 rows.
 
-use std::{cell::Cell, path::Path, time::Duration};
+use std::{cell::Cell, path::Path};
 
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_obs::Metrics;
@@ -56,8 +56,6 @@ fn open(root: &Path, metrics: &Metrics) -> Box<Writer> {
   let options = Options {
     root: root.join("data"),
     backup: root.join("backup"),
-    signal: root.join("generation.sock"),
-    retention: Duration::from_secs(600),
   };
   let Startup::Ready(writer) = Writer::open(options, Recovery::Normal, metrics).unwrap() else {
     panic!("the writer entered safe mode");

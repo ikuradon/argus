@@ -1,6 +1,6 @@
 //! `argus meta-migrate` with real binaries (docs/history/schema2.md). The previous release, of metadata
 //! schema 1, ingests the first part of a random stream of posts and kind 5 events, the current binary
-//! migrates the stopped store and ingests the rest. A second store ingests the whole stream with
+//! migrates the stopped store (`meta-migrate`, then `events-migrate`) and ingests the rest. A second store ingests the whole stream with
 //! the current binary only. Both must end with the same documents, tombstones (the blocked set)
 //! and kind 5 IDs per source, and a late target must stay blocked.
 //!
@@ -16,13 +16,11 @@ use std::{
   process::{Command, Output},
 };
 
-use argus_index::Fields;
 use argus_meta::MetaDb;
 use argus_nostr::{Address, Event, EventId, IdForm, Pubkey, Sensitive, Signature};
 use argus_proto::{SourcedEvent, Version, Via};
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::json;
-use tantivy::{Term, collector::DocSetCollector, query::TermQuery, schema::IndexRecordOption};
 use tempfile::TempDir;
 
 struct Store {
@@ -116,27 +114,17 @@ impl Store {
     self.succeed(binary, &["ingest", "--once"]);
   }
 
-  /// Which of `events` the current snapshot holds.
+  /// Which of `events` events.redb holds (the store stopped).
   fn documents(&self, events: &[Event]) -> Vec<bool> {
-    let current = argus_panoptes::current(&self.data.join("snapshots"))
-      .unwrap()
-      .unwrap();
-    let index = Fields::default()
-      .open_snapshot(self.data.join("snapshots").join(current.to_string()))
-      .unwrap();
-    let searcher = index.reader().unwrap().searcher();
-    events
+    let store = argus_panoptes::Store::open(&self.data.join("events.redb"), |_| true).unwrap();
+    let reader = store.read().unwrap();
+    let held = events
       .iter()
-      .map(|event| {
-        let query = TermQuery::new(
-          Term::from_field_bytes(Fields::default().id, event.id.as_bytes()),
-          IndexRecordOption::Basic,
-        );
-        let hits = searcher.search(&query, &DocSetCollector).unwrap().len();
-        assert!(hits <= 1);
-        hits == 1
-      })
-      .collect()
+      .map(|event| reader.contains(event.id).unwrap())
+      .collect();
+    drop(reader);
+    store.close().unwrap();
+    held
   }
 
   fn meta(&self) -> MetaDb {
@@ -283,7 +271,8 @@ fn a_store_migrated_between_releases_matches_a_new_store() {
     for step in &steps[..cut] {
       migrated.ingest(&old, step);
     }
-    // The current release refuses a schema 1 store and leaves it untouched: no safe mode.
+    // The current release refuses a store of the old release and leaves it untouched: no safe
+    // mode.
     let refused = migrated.run(&new, &["ingest", "--once"]);
     assert!(!refused.status.success());
     let said = format!(
@@ -307,6 +296,8 @@ fn a_store_migrated_between_releases_matches_a_new_store() {
     );
     // A second run changes nothing.
     migrated.succeed(&new, &["meta-migrate"]);
+    // The working index of the old release becomes events.redb.
+    migrated.succeed(&new, &["events-migrate"]);
     migrated.succeed(&new, &["meta-check"]);
     for step in &steps[cut..] {
       migrated.ingest(&new, step);

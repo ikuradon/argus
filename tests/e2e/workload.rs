@@ -327,7 +327,7 @@ fn rate_limits_are_per_source_for_events_and_requests() {
 // final membership and real publication latency while both inputs progress.
 fn live_p95_stays_within_budget_during_large_spool() {
   let mut env = Fixture::new(1, 10_000, 10_000);
-  env.settings("batch_events = 250\nspool_batch_events = 100\nsnapshot_retention_seconds = 3600");
+  env.settings("batch_events = 250\nspool_batch_events = 100");
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
   cpu_pressure();
@@ -381,24 +381,28 @@ fn live_p95_stays_within_budget_during_large_spool() {
       let mut version = base + 1;
       let mut rows = 0;
       let mut observed = vec![false; live.len()];
+      let mut follower = env.follower();
       while rows < offsets.len() || observed.iter().any(|seen| !*seen) {
-        let snapshot = wait("next published generation", || {
-          (env.current_generation()? >= version).then(|| env.generation(version).unwrap())
+        let (position, present) = wait("next committed batch", || {
+          follower.at(version).unwrap().map(|store| {
+            (
+              store.payload.spool.get(&spool_id).map_or(0, |p| p.offset),
+              live
+                .iter()
+                .map(|event| store.documents.contains_key(&event.id))
+                .collect::<Vec<_>>(),
+            )
+          })
         });
         let now = Instant::now();
-        let position = snapshot
-          .payload
-          .spool
-          .get(&spool_id)
-          .map_or(0, |p| p.offset);
         let count = if position == 0 {
           0
         } else {
           offsets.binary_search(&position).unwrap() + 1
         };
         assert!(rows <= count && (count - rows) <= 100);
-        for (i, event) in live.iter().enumerate() {
-          if !observed[i] && snapshot.document(event.id).is_some() {
+        for (i, &here) in present.iter().enumerate() {
+          if !observed[i] && here {
             assert!(
               count < offsets.len(),
               "live sample must coexist with pending spool"

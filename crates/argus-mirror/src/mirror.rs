@@ -1,55 +1,60 @@
-//! Keeps the event index equal to the published generations.
+//! Keeps the event index equal to events.redb, from inside ingest (plan §2.3, R3).
 //!
-//! - While the last mirrored generation is held, a new one is applied as a difference: index the
-//!   documents with `seq` above its `max_seq` (external version `seq`), delete the ids it lost.
-//! - Without it (start, restart, an abandoned batch) the generation the state names is opened
-//!   again and the difference taken from there. A batch begun after that state can have left
-//!   documents above its `max_seq` that no later generation has; those are looked up and deleted.
-//! - If that generation is collected, the mirror indexes `seq` above the state's `max_seq` and
-//!   then compares the ids of both sides, both ways.
+//! - The change feed: pages of whole batches, each read in one read transaction of events.redb:
+//!   the live documents put with a seq in the page (indexed with external version = their seq) and
+//!   the removals in it (`gone`, deleted with `external_gte` at their own seq, so a removal never
+//!   wins over a later put of the same id). The state document is written after each page.
+//! - Without a position (start, restart, an outage) the state OpenSearch holds is the position,
+//!   when it is of this store and not ahead of it. If the `gone` log no longer reaches back to it
+//!   (`gone_floor`), or a reconcile was asked for (`state/mirror-reconcile`), what is newer is
+//!   indexed and then the ids of both sides are compared.
 //! - A new index is built and the alias swapped to it when there is nothing to continue from, the
-//!   index has another mapping version, the store is another one or `max_seq` went back. It is
-//!   filled in `seq` order with the progress recorded, so a fill that stopped is taken up again,
-//!   and it follows the generations published meanwhile before the alias moves.
+//!   index has another mapping version, the store is another one, `max_seq` went back, or a
+//!   rebuild was asked for (`state/mirror-rebuild`). It is filled in `seq` order with the progress
+//!   recorded, so a fill that stopped is taken up again, and it follows the feed before the alias
+//!   moves.
 //!
-//! Requests OpenSearch could not take now are repeated in place, so a batch of a held generation
-//! is finished before a newer one is looked at. The state document is written only after every
-//! item of the batch was answered and the index refreshed, and again while there is nothing to
-//! mirror: serve takes an old `updated_at` for a mirror that is gone. While a step takes long
-//! (catch-up, reconcile, rebuild) the state the searched index already satisfies is written again,
-//! only `updated_at` newer, so that serve measures how far behind it is by `seq` alone.
-//!
-//! A held generation keeps segments Panoptes has merged away on disk. After OpenSearch has taken
-//! nothing for a long while it is given up, and both sides are compared once OpenSearch is back.
+//! Requests OpenSearch could not take now are repeated in place. The state document is written
+//! after every item of a page was answered and the index refreshed, and again while there is
+//! nothing to mirror: serve takes an old `updated_at` for a mirror that is gone. While a step
+//! takes long (catch-up, reconcile, rebuild) the state the searched index already satisfies is
+//! written again, only `updated_at` newer, so that serve measures how far behind it is by `seq`.
+//! The source document (`source_max_seq`) is not written here but by ingest's commit path.
 //!
 //! An item OpenSearch answers with a server error of its own is given up after a while and counted
 //! as rejected: one document must not stop the mirror. A 429 and the statuses that say the
 //! cluster is not there (502, 503, 504) are the cluster's and are repeated for as long as it takes.
+//!
+//! No read transaction of events.redb is held across an `.await`: every read builds owned data.
 
 use std::{
   cell::Cell,
   collections::HashMap,
-  fs,
-  path::{Path, PathBuf},
+  path::PathBuf,
   pin::Pin,
   sync::{Arc, atomic::AtomicUsize},
   time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Context;
-use argus_index::Fields;
 use argus_nostr::EventId;
 use argus_os::{BulkOp, BulkOutcome, Error, MirrorState, mapping};
-use argus_panoptes::current;
-use tantivy::DocAddress;
+use argus_panoptes::store::{CommitPayload, Reader};
+use redb::Database;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::{
   build::{RANGE, Work},
-  generation::{Generation, inode},
   metrics::Metrics,
   target::Target,
 };
+
+/// The request files in the data directory.
+pub const REBUILD_REQUEST: &str = "mirror-rebuild";
+pub const RECONCILE_REQUEST: &str = "mirror-reconcile";
+
+/// Seqs a feed page covers at most (whole batches; one larger batch is taken whole).
+const PAGE_SEQS: u64 = 4096;
 
 /// How often a long indexing run says how far it is.
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -57,8 +62,8 @@ const PROGRESS: Duration = Duration::from_secs(10);
 const REFRESH: &str = "1s";
 /// No refresh while a new index is filled: nothing searches it.
 const NO_REFRESH: &str = "-1";
-/// Differences a filled index takes, at most, to reach the published generation before the alias
-/// moves; what is published after the last one is taken afterwards.
+/// Rounds of the feed a filled index follows, at most, before the alias moves; what is committed
+/// after the last one is taken afterwards.
 const CATCH_UP_ROUNDS: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
@@ -77,13 +82,13 @@ pub(crate) struct Tuning {
   /// A document answered with a server error this often, or for this long, is skipped.
   pub item_attempts: u32,
   pub item_patience: Duration,
-  /// How long OpenSearch may keep failing before the held generations are given up.
+  /// How long OpenSearch may keep failing before the mirror gives its position up.
   pub outage_limit: Duration,
   /// Ids read per request of the id scan.
   pub scan_page: usize,
   pub backoff: Duration,
   pub max_backoff: Duration,
-  /// How often the published generation is looked up.
+  /// How often the store's header is looked at when no commit was announced.
   pub poll: Duration,
   /// How often the state is written again while nothing is new or a step is under way, and
   /// OpenSearch checked. Serve expects a state no older than 30 s.
@@ -119,7 +124,7 @@ pub(crate) enum Failure {
   Outage,
   /// OpenSearch refused a request in a way that repeating it cannot mend.
   Search(Error),
-  Generation(anyhow::Error),
+  Store(anyhow::Error),
 }
 
 impl std::fmt::Display for Failure {
@@ -128,7 +133,7 @@ impl std::fmt::Display for Failure {
       Self::IndexChanged => f.write_str("the event index was replaced or removed"),
       Self::Outage => f.write_str("OpenSearch kept failing"),
       Self::Search(error) => f.write_str(&describe(error)),
-      Self::Generation(error) => write!(f, "{error:#}"),
+      Self::Store(error) => write!(f, "{error:#}"),
     }
   }
 }
@@ -141,12 +146,12 @@ impl From<Error> for Failure {
 
 impl From<anyhow::Error> for Failure {
   fn from(error: anyhow::Error) -> Self {
-    Self::Generation(error)
+    Self::Store(error)
   }
 }
 
 /// An error without OpenSearch's reason text, which may quote a document.
-fn describe(error: &Error) -> String {
+pub(crate) fn describe(error: &Error) -> String {
   match error {
     Error::Status { status, kind, .. } => {
       format!(
@@ -158,39 +163,65 @@ fn describe(error: &Error) -> String {
   }
 }
 
-/// The generation the index is equal to, and where it was written.
+/// How far the store is: a batch and its `max_seq`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Position {
+  pub store_id: String,
+  pub batch: u64,
+  pub max_seq: u64,
+}
+
+/// Where the store is now, and from which seq its `gone` log is complete.
+struct Head {
+  position: Position,
+  gone_floor: u64,
+}
+
+impl Head {
+  fn of(payload: &CommitPayload) -> Self {
+    Self {
+      position: Position {
+        store_id: payload.store_id.clone().unwrap_or_default(),
+        batch: payload.batch,
+        max_seq: payload.max_seq,
+      },
+      gone_floor: payload.gone_floor,
+    }
+  }
+}
+
+/// The position the index is equal to, and where it was written.
 struct Held {
   index: String,
   uuid: String,
-  generation: Arc<Generation>,
+  position: Position,
 }
 
 pub(crate) struct Mirror<T> {
   pub target: T,
-  pub root: PathBuf,
-  fields: Fields,
+  db: Arc<Database>,
+  /// The data directory, where the request files are.
+  root: PathBuf,
   metrics: Arc<Metrics>,
   tuning: Tuning,
   held: Option<Held>,
-  /// `--backfill`: build a new index before anything else.
+  /// A rebuild was asked for (`--backfill` of old, or the request file).
   backfill: Cell<bool>,
   /// What the searched index satisfies while a step brings it further: the state the heartbeat
   /// repeats. Held while it is written, so it cannot land after a newer one.
   claim: Mutex<Option<MirrorState>>,
-  mirrored: Cell<Option<u64>>,
   /// When the rate limit lets the next request go.
   paced_until: Cell<Option<Instant>>,
   /// Since when OpenSearch has taken nothing.
   stalled_since: Cell<Option<Instant>>,
-  /// The held generations were given up: compare both sides next.
+  /// The position was given up: compare both sides next.
   after_outage: Cell<bool>,
-  /// When the oldest generation not yet mirrored was published.
-  behind_since: Cell<Option<SystemTime>>,
 }
 
 impl<T: Target> Mirror<T> {
   pub fn new(
     target: T,
+    db: Arc<Database>,
     root: PathBuf,
     metrics: Arc<Metrics>,
     tuning: Tuning,
@@ -198,22 +229,36 @@ impl<T: Target> Mirror<T> {
   ) -> Self {
     Self {
       target,
+      db,
       root,
-      fields: Fields::default(),
       metrics,
       tuning,
       held: None,
       backfill: Cell::new(backfill),
       claim: Mutex::new(None),
-      mirrored: Cell::new(None),
       paced_until: Cell::new(None),
       stalled_since: Cell::new(None),
       after_outage: Cell::new(false),
-      behind_since: Cell::new(None),
     }
   }
 
-  /// Follow the published generations. Never returns.
+  fn head(&self) -> Result<Head, Failure> {
+    Ok(Head::of(&Reader::of(&*self.db)?.payload()?))
+  }
+
+  fn requested(&self, name: &str) -> bool {
+    self.root.join(name).exists()
+  }
+
+  fn clear_request(&self, name: &str) {
+    match std::fs::remove_file(self.root.join(name)) {
+      Ok(()) => tracing::info!(request = name, "mirror request done"),
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+      Err(error) => tracing::warn!(request = name, %error, "cannot remove the mirror request"),
+    }
+  }
+
+  /// Follow the store. Never returns.
   pub async fn follow(&mut self) {
     let mut backoff = self.tuning.backoff;
     let mut checked: Option<Instant> = None;
@@ -237,18 +282,31 @@ impl<T: Target> Mirror<T> {
     }
   }
 
-  /// Bring the index to the published generation. False if it is there or there is none.
+  /// Bring the index to the store. False if it is there.
   pub async fn step(&mut self) -> Result<bool, Failure> {
-    self.observe_lag();
-    let Some(batch) = current(&self.root)? else {
-      return Ok(false);
-    };
-    if let Some(held) = &self.held
-      && held.generation.is_at(batch, inode(&self.root, batch)?)
+    let head = self.head()?;
+    if self.requested(REBUILD_REQUEST) && !self.backfill.get() {
+      tracing::info!("mirror: rebuild requested");
+      self.backfill.set(true);
+      self.held = None;
+    }
+    let reconcile = self.requested(RECONCILE_REQUEST);
+    if let Some(held) = &mut self.held
+      && !reconcile
+      && held.position.store_id == head.position.store_id
+      && held.position.max_seq == head.position.max_seq
     {
+      // Batches without a seq (positions, receipts) change nothing in the index.
+      if held.position.batch < head.position.batch {
+        held.position.batch = head.position.batch;
+        let state = state_of(&held.uuid, &held.position);
+        let position = held.position.clone();
+        *self.claim.lock().await = Some(state);
+        self.ack(&position);
+      }
       return Ok(false);
     }
-    // With nothing held, a generation is opened only once OpenSearch answers.
+    // With nothing held, the store is looked at only once OpenSearch answers.
     if self.held.is_none() {
       match self.target.alias_target().await {
         Err(error) if error.is_retryable() => {
@@ -258,30 +316,35 @@ impl<T: Target> Mirror<T> {
         _ => self.stalled_since.set(None),
       }
     }
-    let next = Arc::new(Generation::open(&self.fields, &self.root, batch)?);
-    // A failure past this point drops the held generation: the next step reconciles.
+    // A failure past this point drops the held position: the next step resumes from the state.
     let previous = self.held.take();
     *self.claim.lock().await = previous
       .as_ref()
-      .map(|held| state_of(&held.uuid, &held.generation))
-      .filter(|state| continues(state, &next));
+      .map(|held| state_of(&held.uuid, &held.position))
+      .filter(|state| continues(state, &head.position));
     let taken = self
       .kept_fresh(async {
         match previous {
-          None => self.resume(next).await,
+          None => self.resume(head).await,
           Some(held)
-            if next.store_id != held.generation.store_id
-              || next.max_seq < held.generation.max_seq
-              || next.batch < held.generation.batch =>
+            if head.position.store_id != held.position.store_id
+              || head.position.max_seq < held.position.max_seq =>
           {
-            let reason = if next.store_id != held.generation.store_id {
+            let reason = if head.position.store_id != held.position.store_id {
               "store_id"
             } else {
               "max_seq-regression"
             };
-            self.rebuild(next, reason).await
+            self.rebuild(head, reason).await
           }
-          Some(held) => self.advance(held, next, false).await,
+          Some(held) if reconcile => {
+            let position = self
+              .catch_up(&held.index, &held.uuid, held.position.max_seq)
+              .await?;
+            self.clear_request(RECONCILE_REQUEST);
+            Ok(Held { position, ..held })
+          }
+          Some(held) => self.advance(held).await,
         }
       })
       .await;
@@ -290,15 +353,16 @@ impl<T: Target> Mirror<T> {
     }
     let held = taken?;
     self.after_outage.set(false);
-    self.mirrored.set(Some(held.generation.batch));
-    self.behind_since.set(None);
+    self.held = Some(held);
+    Ok(true)
+  }
+
+  /// The index holds the store up to `position`.
+  fn ack(&self, position: &Position) {
     self
       .metrics
-      .generation
-      .set(held.generation.batch.min(i64::MAX as u64) as i64);
-    self.held = Some(held);
-    self.observe_lag();
-    Ok(true)
+      .progress
+      .acked(position.batch, position.max_seq);
   }
 
   /// Run `work`, writing the claimed state again every heartbeat meanwhile.
@@ -351,9 +415,9 @@ impl<T: Target> Mirror<T> {
   }
 
   /// While there is nothing to mirror: whether OpenSearch answers (the healthcheck asks, even
-  /// before the first publication), whether the index is still the one written, and a fresh
-  /// state for it.
-  async fn check(&mut self) {
+  /// before the first commit), whether the index is still the one written, and a fresh state for
+  /// it.
+  pub(crate) async fn check(&mut self) {
     if self.held.is_some() && self.stalled() {
       self.held = None;
       self.gave_up_held();
@@ -369,10 +433,13 @@ impl<T: Target> Mirror<T> {
           self.stalled_since.set(None);
           return;
         };
-        // One attempt: a new generation must not wait for this.
-        let state = state_of(&held.uuid, &held.generation);
+        // One attempt: a new commit must not wait for this.
+        let state = state_of(&held.uuid, &held.position);
         match self.target.put_state(&state).await {
-          Ok(()) => self.stalled_since.set(None),
+          Ok(()) => {
+            self.stalled_since.set(None);
+            self.ack(&held.position.clone());
+          }
           Err(error) => {
             self.note(&error);
             tracing::warn!(error = %describe(&error), "cannot write the mirror state");
@@ -396,7 +463,7 @@ impl<T: Target> Mirror<T> {
   }
 
   /// Continue from the state OpenSearch holds, or build a new index if it cannot be continued.
-  async fn resume(&self, next: Arc<Generation>) -> Result<Held, Failure> {
+  async fn resume(&self, head: Head) -> Result<Held, Failure> {
     // Production creates no index on a first write (`action.auto_create_index=false`).
     self
       .call("state index", async || {
@@ -429,21 +496,28 @@ impl<T: Target> Mirror<T> {
     } else {
       state
     };
-    if let Some(state) = state
-      .as_ref()
-      .filter(|state| state.store_id == next.store_id)
-    {
-      self.seed_lag(state);
+    if let Some(state) = state.as_ref().filter(|state| {
+      state.store_id == head.position.store_id && state.max_seq <= head.position.max_seq
+    }) {
+      // Measure the lag from where an earlier mirror got to (an index ahead of the store is
+      // rebuilt below and acknowledges nothing).
+      self.ack(&Position {
+        store_id: state.store_id.clone(),
+        batch: state.generation,
+        max_seq: state.max_seq,
+      });
     }
-    *self.claim.lock().await = state.clone().filter(|state| continues(state, &next));
+    *self.claim.lock().await = state
+      .clone()
+      .filter(|state| continues(state, &head.position));
     // A fill that died can have left the searched index without refresh; none is running now.
     if let (Some(index), Some(_)) = (&index, &uuid) {
       self.set_refresh(index, REFRESH).await?;
     }
     // A fill under way is finished first, whatever else would be done.
     let (_, following) = self.next_index().await?;
-    if self.unfinished(&following, &next).await?.is_some() {
-      return self.rebuild(next, "resume").await;
+    if self.unfinished(&following, &head.position).await?.is_some() {
+      return self.rebuild(head, "resume").await;
     }
     // An index made for another mapping cannot be written or searched as this one expects.
     let mapped = match (&index, &uuid) {
@@ -462,59 +536,59 @@ impl<T: Target> Mirror<T> {
       _ if mapped != Some(mapping::MAPPING_VERSION) => "mapping-version",
       (None, _, _) => "no-state",
       (Some(state), Some(_), Some(uuid)) if state.index_uuid != *uuid => "index-uuid",
-      (Some(state), _, _) if state.store_id != next.store_id => "store_id",
-      (Some(state), _, _) if next.max_seq < state.max_seq || next.batch < state.generation => {
+      (Some(state), _, _) if state.store_id != head.position.store_id => "store_id",
+      (Some(state), _, _)
+        if head.position.max_seq < state.max_seq || head.position.batch < state.generation =>
+      {
         "max_seq-regression"
       }
       (Some(state), Some(index), Some(uuid)) => {
         let (index, uuid) = (index.clone(), uuid.clone());
-        let held = match self.reopen(state).filter(|_| !self.after_outage.get()) {
-          Some(reached) => {
-            tracing::info!(
-              index,
-              generation = reached.batch,
-              "continuing from the generation of the mirror state"
-            );
-            let held = Held {
+        let from = Position {
+          store_id: state.store_id.clone(),
+          batch: state.generation,
+          max_seq: state.max_seq,
+        };
+        let reconcile = self.requested(RECONCILE_REQUEST);
+        let held = if self.after_outage.get()
+          || reconcile
+          || state.max_seq.saturating_add(1) < head.gone_floor
+        {
+          tracing::info!(
+            index,
+            after_seq = state.max_seq,
+            gone_floor = head.gone_floor,
+            "catching up with a reconcile"
+          );
+          let position = self.catch_up(&index, &uuid, state.max_seq).await?;
+          if reconcile {
+            self.clear_request(RECONCILE_REQUEST);
+          }
+          Held {
+            index,
+            uuid,
+            position,
+          }
+        } else {
+          tracing::info!(
+            index,
+            generation = state.generation,
+            max_seq = state.max_seq,
+            "continuing from the mirror state"
+          );
+          self
+            .advance(Held {
               index,
               uuid,
-              generation: Arc::new(reached),
-            };
-            self.advance(held, next, true).await?
-          }
-          None => self.catch_up(index, uuid, state.max_seq, next).await?,
+              position: from,
+            })
+            .await?
         };
         self.delete_leftovers(&held.index).await?;
         return Ok(held);
       }
     };
-    self.rebuild(next, reason).await
-  }
-
-  /// The generation `state` says the index is equal to, if it is still there as it was.
-  fn reopen(&self, state: &MirrorState) -> Option<Generation> {
-    let generation = Generation::open(&self.fields, &self.root, state.generation).ok()?;
-    (generation.store_id == state.store_id && generation.max_seq == state.max_seq)
-      .then_some(generation)
-  }
-
-  /// What a mirror before this one reached, so the lag is measured from there and not from
-  /// nothing.
-  fn seed_lag(&self, state: &MirrorState) {
-    self.mirrored.set(Some(state.generation));
-    self
-      .metrics
-      .generation
-      .set(state.generation.min(i64::MAX as u64) as i64);
-    // The directory is dated when the generation after it was published. Once it is collected,
-    // the last time the state was written is the closest there is (0: not recorded).
-    self.behind_since.set(
-      modified(&self.root.join(state.generation.to_string())).or_else(|| {
-        (state.updated_at > 0)
-          .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(state.updated_at))
-      }),
-    );
-    self.observe_lag();
+    self.rebuild(head, reason).await
   }
 
   async fn set_refresh(&self, index: &str, interval: &str) -> Result<(), Failure> {
@@ -538,12 +612,8 @@ impl<T: Target> Mirror<T> {
     Ok((old, mapping::events_index_name(version)))
   }
 
-  /// The progress of a fill of `index` that can be taken up with `next`.
-  async fn unfinished(
-    &self,
-    index: &str,
-    next: &Generation,
-  ) -> Result<Option<MirrorState>, Failure> {
+  /// The progress of a fill of `index` that can be taken up at `head`.
+  async fn unfinished(&self, index: &str, head: &Position) -> Result<Option<MirrorState>, Failure> {
     let Some(fill) = self.call("fill", async || self.target.fill().await).await? else {
       return Ok(None);
     };
@@ -551,9 +621,9 @@ impl<T: Target> Mirror<T> {
       .call("index", async || self.target.index_uuid(index).await)
       .await?;
     if uuid.as_deref() != Some(fill.index_uuid.as_str())
-      || fill.store_id != next.store_id
-      || next.max_seq < fill.max_seq
-      || next.batch < fill.generation
+      || fill.store_id != head.store_id
+      || head.max_seq < fill.max_seq
+      || head.batch < fill.generation
     {
       return Ok(None);
     }
@@ -565,12 +635,13 @@ impl<T: Target> Mirror<T> {
     Ok((mapped == Some(mapping::MAPPING_VERSION)).then_some(fill))
   }
 
-  /// Fill the next version of the event index from `next`, or go on filling it, and swap the
+  /// Fill the next version of the event index from the store, or go on filling it, and swap the
   /// alias to it.
-  async fn rebuild(&self, next: Arc<Generation>, reason: &'static str) -> Result<Held, Failure> {
+  async fn rebuild(&self, head: Head, reason: &'static str) -> Result<Held, Failure> {
     let (old, index) = self.next_index().await?;
     let started = Instant::now();
-    let (uuid, filled) = match self.unfinished(&index, &next).await? {
+    let target = head.position;
+    let (uuid, filled) = match self.unfinished(&index, &target).await? {
       Some(fill) => {
         tracing::info!("mirror: resuming fill of {index} from seq {}", fill.max_seq);
         (fill.index_uuid, Some(fill.max_seq))
@@ -587,12 +658,17 @@ impl<T: Target> Mirror<T> {
         let uuid = self
           .call("create", async || self.target.create_index(&index).await)
           .await?;
-        self.record_fill(&uuid, &next, 0).await?;
+        let start = Position {
+          max_seq: 0,
+          batch: 0,
+          ..target.clone()
+        };
+        self.record_fill(&uuid, &start).await?;
         (uuid, None)
       }
     };
     self.set_refresh(&index, NO_REFRESH).await?;
-    let done = self.fill(&index, &uuid, &next, filled.unwrap_or(0)).await;
+    let done = self.fill(&index, &uuid, &target, filled.unwrap_or(0)).await;
     // Restored however the fill ended.
     let restored = self.set_refresh(&index, REFRESH).await;
     let documents = done?;
@@ -605,11 +681,12 @@ impl<T: Target> Mirror<T> {
     {
       return Err(Failure::IndexChanged);
     }
-    // Documents an earlier run indexed may have been deleted since.
+    // Documents an earlier run indexed may have been removed since, beyond the gone log.
+    let mut reached = target.clone();
     if filled.is_some() {
-      self.reconcile(&index, &next).await?;
+      reached = self.reconcile(&index).await?;
     }
-    let reached = self.keep_up(&index, &uuid, next).await?;
+    let reached = self.keep_up(&index, &uuid, reached).await?;
     self
       .call("refresh", async || self.target.refresh(&index).await)
       .await?;
@@ -619,6 +696,7 @@ impl<T: Target> Mirror<T> {
     tracing::info!("mirror: alias swapped to {index}");
     // The index asked for is built; what fails from here on does not build it again.
     self.backfill.set(false);
+    self.clear_request(REBUILD_REQUEST);
     self.publish_state(&index, &uuid, &reached).await?;
     self
       .call("fill", async || self.target.delete_fill().await)
@@ -639,128 +717,136 @@ impl<T: Target> Mirror<T> {
     Ok(Held {
       index,
       uuid,
-      generation: reached,
+      position: reached,
     })
   }
 
-  /// Index the documents of `next` with `seq` above `filled`, ascending, recording how far it is.
-  /// Returns how many there were.
+  /// Index the documents with `seq` in `(filled, target.max_seq]`, ascending, recording how far it
+  /// is. Returns how many there were. Each chunk is read in a read transaction of its own; what
+  /// changes meanwhile has a seq above the target and comes through the feed afterwards.
   async fn fill(
     &self,
     index: &str,
     uuid: &str,
-    next: &Arc<Generation>,
-    filled: u64,
+    target: &Position,
+    mut filled: u64,
   ) -> Result<usize, Failure> {
-    let documents = next.by_seq(filled)?;
-    let progress = Progress::new(documents.len());
-    for chunk in documents.chunks(self.tuning.checkpoint_docs.max(1)) {
+    let total = Reader::of(&*self.db)?
+      .seqs(filled, target.max_seq, usize::MAX)?
+      .len();
+    let progress = Progress::new(total);
+    let mut documents = 0;
+    loop {
+      let chunk =
+        Reader::of(&*self.db)?.seqs(filled, target.max_seq, self.tuning.checkpoint_docs.max(1))?;
       let Some(&(reached, _)) = chunk.last() else {
         break;
       };
-      // Read from the doc store in its own order.
-      let mut addresses: Vec<_> = chunk.iter().map(|&(_, address)| address).collect();
-      addresses.sort_unstable();
+      documents += chunk.len();
+      self.index_documents(index, chunk, true, &progress).await?;
+      filled = reached;
+      let batch = Reader::of(&*self.db)?.batch_at(filled)?.unwrap_or(0);
       self
-        .index_documents(index, next, addresses, true, &progress)
+        .record_fill(
+          uuid,
+          &Position {
+            batch,
+            max_seq: filled,
+            ..target.clone()
+          },
+        )
         .await?;
-      self.record_fill(uuid, next, reached).await?;
     }
-    Ok(documents.len())
+    Ok(documents)
   }
 
-  /// Record that the index `uuid` holds every document of `generation` up to `seq` `filled`.
-  async fn record_fill(
-    &self,
-    uuid: &str,
-    generation: &Generation,
-    filled: u64,
-  ) -> Result<(), Failure> {
-    let fill = MirrorState {
-      max_seq: filled,
-      ..state_of(uuid, generation)
-    };
+  /// Record that the index `uuid` holds every document of the store up to `position`.
+  async fn record_fill(&self, uuid: &str, position: &Position) -> Result<(), Failure> {
+    let fill = state_of(uuid, position);
     self
       .call("fill", async || self.target.put_fill(&fill).await)
       .await?;
     Ok(())
   }
 
-  /// Apply what was published while the index was filled. Returns the generation it reached.
+  /// Follow the feed into a new index from `reached`, before its alias moves. Returns where it got.
   async fn keep_up(
     &self,
     index: &str,
     uuid: &str,
-    mut reached: Arc<Generation>,
-  ) -> Result<Arc<Generation>, Failure> {
+    mut reached: Position,
+  ) -> Result<Position, Failure> {
     // Exactly, so a start can continue from this if it dies before the state is written.
-    self.record_fill(uuid, &reached, reached.max_seq).await?;
+    self.record_fill(uuid, &reached).await?;
     for _ in 0..CATCH_UP_ROUNDS {
-      let Some(batch) = current(&self.root)? else {
-        break;
-      };
-      if reached.is_at(batch, inode(&self.root, batch)?) {
+      let head = self.head()?;
+      if head.position.store_id != reached.store_id || head.position.max_seq < reached.max_seq {
         break;
       }
-      let next = Arc::new(Generation::open(&self.fields, &self.root, batch)?);
-      // Another store or an older one: the next step builds again.
-      if next.store_id != reached.store_id
-        || next.max_seq < reached.max_seq
-        || next.batch < reached.batch
-      {
+      if head.position.max_seq == reached.max_seq {
+        reached.batch = reached.batch.max(head.position.batch);
         break;
       }
-      self.apply(index, &reached, &next, true).await?;
-      self.record_fill(uuid, &next, next.max_seq).await?;
-      reached = next;
+      while let Some((next, _)) = self.apply_page(index, &reached, true).await? {
+        reached = next;
+        self.record_fill(uuid, &reached).await?;
+      }
     }
     Ok(reached)
   }
 
-  /// Make an index equal to `from` equal to `next`. True if anything was sent.
-  async fn apply(
+  /// Apply the next feed page after `from` to `index`. The position it reached and whether it sent
+  /// anything; none if nothing is newer.
+  async fn apply_page(
     &self,
     index: &str,
-    from: &Generation,
-    next: &Arc<Generation>,
+    from: &Position,
     paced: bool,
-  ) -> Result<bool, Failure> {
-    let known = from.segment_ids();
-    let added = next.added(Some(from.max_seq), Some(&known))?;
-    let removed = from.removed(next)?;
-    let changed = !added.is_empty() || !removed.is_empty();
-    let progress = Progress::new(added.len());
+  ) -> Result<Option<(Position, bool)>, Failure> {
+    let Some(page) = Reader::of(&*self.db)?.page(
+      from.max_seq,
+      PAGE_SEQS,
+      self.tuning.batch_bytes.saturating_mul(2),
+    )?
+    else {
+      return Ok(None);
+    };
+    let changed = !page.puts.is_empty() || !page.deletes.is_empty();
+    let progress = Progress::new(page.puts.len());
     self
-      .index_documents(index, next, added, paced, &progress)
+      .index_documents(index, page.puts, paced, &progress)
       .await?;
-    self.delete(index, &removed, next.max_seq).await?;
-    Ok(changed)
+    self.delete(index, &page.deletes).await?;
+    Ok(Some((
+      Position {
+        batch: page.batch,
+        max_seq: page.end,
+        ..from.clone()
+      },
+      changed,
+    )))
   }
 
-  /// Without the last mirrored generation: what is newer than the state, then the ids of both.
-  async fn catch_up(
-    &self,
-    index: String,
-    uuid: String,
-    after: u64,
-    next: Arc<Generation>,
-  ) -> Result<Held, Failure> {
-    tracing::info!(index, after_seq = after, "catching up");
-    let documents = next.added(Some(after), None)?;
-    let progress = Progress::new(documents.len());
+  /// Without a position the feed can continue from: index what is newer than `after`, then compare
+  /// the ids of both sides. Returns the position reached.
+  async fn catch_up(&self, index: &str, uuid: &str, after: u64) -> Result<Position, Failure> {
+    let mut from = after;
+    let progress = Progress::new(0);
+    loop {
+      let chunk =
+        Reader::of(&*self.db)?.seqs(from, u64::MAX, self.tuning.checkpoint_docs.max(1))?;
+      let Some(&(reached, _)) = chunk.last() else {
+        break;
+      };
+      self.index_documents(index, chunk, true, &progress).await?;
+      from = reached;
+    }
+    let position = self.reconcile(index).await?;
     self
-      .index_documents(&index, &next, documents, true, &progress)
+      .call("refresh", async || self.target.refresh(index).await)
       .await?;
-    self.reconcile(&index, &next).await?;
-    self
-      .call("refresh", async || self.target.refresh(&index).await)
-      .await?;
-    self.publish_state(&index, &uuid, &next).await?;
-    Ok(Held {
-      index,
-      uuid,
-      generation: next,
-    })
+    self.publish_state(index, uuid, &position).await?;
+    Ok(position)
   }
 
   /// Delete what a rebuild that stopped left beside `index`: the new index before the alias swap,
@@ -782,14 +868,8 @@ impl<T: Target> Mirror<T> {
     Ok(())
   }
 
-  /// Apply the difference between the held generation and `next`. With `interrupted`, a batch
-  /// begun after the held generation may have reached the index in part.
-  async fn advance(
-    &self,
-    held: Held,
-    next: Arc<Generation>,
-    interrupted: bool,
-  ) -> Result<Held, Failure> {
+  /// Follow the feed from the held position to the store's head, a state per page.
+  async fn advance(&self, held: Held) -> Result<Held, Failure> {
     if !self
       .call("index", async || {
         self.is_target(&held.index, &held.uuid).await
@@ -798,34 +878,37 @@ impl<T: Target> Mirror<T> {
     {
       return Err(Failure::IndexChanged);
     }
-    let changed = self
-      .apply(&held.index, &held.generation, &next, false)
-      .await?;
-    let orphans = if interrupted {
+    let mut position = held.position.clone();
+    while let Some((next, changed)) = self.apply_page(&held.index, &position, false).await? {
+      if changed {
+        self
+          .call("refresh", async || self.target.refresh(&held.index).await)
+          .await?;
+      }
+      self.publish_state(&held.index, &held.uuid, &next).await?;
+      position = next;
+    }
+    // Batches without a seq after the last page.
+    let head = self.head()?;
+    if head.position.max_seq == position.max_seq && head.position.batch > position.batch {
+      position.batch = head.position.batch;
       self
-        .delete_orphans(&held.index, held.generation.max_seq, &next)
-        .await?
-    } else {
-      false
-    };
-    if changed || orphans {
+        .publish_state(&held.index, &held.uuid, &position)
+        .await?;
+    } else if position == held.position {
       self
-        .call("refresh", async || self.target.refresh(&held.index).await)
+        .publish_state(&held.index, &held.uuid, &position)
         .await?;
     }
-    self.publish_state(&held.index, &held.uuid, &next).await?;
-    Ok(Held {
-      generation: next,
-      ..held
-    })
+    Ok(Held { position, ..held })
   }
 
-  /// Say that the index is equal to `generation`, unless it was replaced meanwhile.
+  /// Say that the index is equal to the store at `position`, unless it was replaced meanwhile.
   async fn publish_state(
     &self,
     index: &str,
     uuid: &str,
-    generation: &Generation,
+    position: &Position,
   ) -> Result<(), Failure> {
     if !self
       .call("index", async || self.is_target(index, uuid).await)
@@ -837,7 +920,7 @@ impl<T: Target> Mirror<T> {
     *self.claim.lock().await = None;
     // Repeated whatever the error: the index is ready, and giving up would fill it again.
     let mut backoff = self.tuning.backoff;
-    while let Err(error) = self.target.put_state(&state_of(uuid, generation)).await {
+    while let Err(error) = self.target.put_state(&state_of(uuid, position)).await {
       self.note(&error);
       self.stall();
       tracing::warn!(error = %describe(&error), "cannot write the mirror state");
@@ -845,7 +928,8 @@ impl<T: Target> Mirror<T> {
     }
     self.stalled_since.set(None);
     self.metrics.opensearch_up.set(1);
-    *self.claim.lock().await = Some(state_of(uuid, generation));
+    *self.claim.lock().await = Some(state_of(uuid, position));
+    self.ack(position);
     Ok(())
   }
 
@@ -875,7 +959,6 @@ impl<T: Target> Mirror<T> {
         Ok(page) => {
           page.ids.into_iter().for_each(&mut each);
           scan.after = page.last;
-          self.observe_lag();
         }
         Err(error) => break Err(error),
       }
@@ -887,37 +970,21 @@ impl<T: Target> Mirror<T> {
     read
   }
 
-  /// Delete the documents with `seq` above `after` that `generation` does not have: ones a batch
-  /// begun after `after` indexed, of events deleted before `generation`. True if there were any.
-  async fn delete_orphans(
-    &self,
-    index: &str,
-    after: u64,
-    generation: &Generation,
-  ) -> Result<bool, Failure> {
-    let mut added = Vec::new();
-    self.scan(index, Some(after), |id| added.push(id)).await?;
-    let mut gone = Vec::new();
-    for id in added {
-      if generation.locate(*id.as_bytes())?.is_none() {
-        gone.push(id);
-      }
-    }
-    self.delete(index, &gone, generation.max_seq).await?;
-    Ok(!gone.is_empty())
-  }
-
-  /// Delete the documents `generation` does not have and index the ones only it has.
-  async fn reconcile(&self, index: &str, generation: &Arc<Generation>) -> Result<(), Failure> {
+  /// Delete the documents the store does not have and index the ones only it has, as of one read
+  /// transaction of events.redb. Returns the position of that transaction.
+  async fn reconcile(&self, index: &str) -> Result<Position, Failure> {
     self.metrics.reconciles.inc();
     if self.after_outage.get() {
       tracing::info!("mirror: reconcile after outage");
     }
     let started = Instant::now();
-    // Off this thread: it takes long on a large index, and the heartbeat must go on.
-    let local = tokio::task::spawn_blocking({
-      let generation = Arc::clone(generation);
-      move || generation.sorted_ids()
+    // Off this thread: it takes long on a large store, and the heartbeat must go on.
+    let (local, head) = tokio::task::spawn_blocking({
+      let db = Arc::clone(&self.db);
+      move || -> anyhow::Result<_> {
+        let reader = Reader::of(&*db)?;
+        Ok((reader.sorted_ids()?, Head::of(&reader.payload()?)))
+      }
     })
     .await
     .context("id reader stopped")??;
@@ -934,41 +1001,42 @@ impl<T: Target> Mirror<T> {
       .iter()
       .enumerate()
       .filter(|(at, _)| seen[at / 64] & (1 << (at % 64)) == 0)
-      .map(|(_, id)| *id)
+      .map(|(_, id)| EventId::from_bytes(*id))
       .collect();
     drop(local);
-    // A deletion is confirmed by the generation itself.
+    // A deletion is confirmed by the store as it is now: an id put since is kept.
+    let reader = Reader::of(&*self.db)?;
     let mut gone = Vec::with_capacity(extra.len());
     for id in extra {
-      if generation.locate(*id.as_bytes())?.is_none() {
-        gone.push(id);
+      if !reader.contains(id)? {
+        gone.push((head.position.max_seq, id));
       }
     }
     let mut absent = Vec::with_capacity(missing.len());
     for id in missing {
-      absent.extend(generation.locate(id)?);
+      if let Some(seq) = reader.seq(id)? {
+        absent.push((seq, id));
+      }
     }
+    drop(reader);
     tracing::info!(
       missing = absent.len(),
       extra = gone.len(),
       seconds = started.elapsed().as_secs_f64(),
       "ids reconciled"
     );
-    self.delete(index, &gone, generation.max_seq).await?;
+    self.delete(index, &gone).await?;
     let progress = Progress::new(absent.len());
-    self
-      .index_documents(index, generation, absent, true, &progress)
-      .await
+    self.index_documents(index, absent, true, &progress).await?;
+    Ok(head.position)
   }
 
-  /// Index `documents` of `generation`: built on their own threads, several requests in flight.
-  /// The order does not matter: the ids are distinct and each carries its version. `paced` writes
-  /// keep to the rate limit.
+  /// Index `documents` (seq, id): built on their own threads, several requests in flight. The
+  /// order does not matter: each carries its version. `paced` writes keep to the rate limit.
   async fn index_documents(
     &self,
     index: &str,
-    generation: &Arc<Generation>,
-    documents: Vec<DocAddress>,
+    documents: Vec<(u64, EventId)>,
     paced: bool,
     progress: &Progress,
   ) -> Result<(), Failure> {
@@ -977,8 +1045,7 @@ impl<T: Target> Mirror<T> {
       return Ok(());
     }
     let work = Arc::new(Work {
-      generation: Arc::clone(generation),
-      fields: self.fields.clone(),
+      db: Arc::clone(&self.db),
       metrics: Arc::clone(&self.metrics),
       documents,
       next: AtomicUsize::new(0),
@@ -1047,12 +1114,13 @@ impl<T: Target> Mirror<T> {
     tokio::time::sleep_until(at.into()).await;
   }
 
-  /// Delete `ids` at `version`, the `max_seq` of the generation that lost them.
-  async fn delete(&self, index: &str, ids: &[EventId], version: u64) -> Result<(), Failure> {
+  /// Delete each id at its version (`external_gte`): a removal at its own seq, or an id the store
+  /// no longer has at the store's `max_seq`.
+  async fn delete(&self, index: &str, ids: &[(u64, EventId)]) -> Result<(), Failure> {
     for chunk in ids.chunks(self.tuning.batch_ops.max(1)) {
       let batch = chunk
         .iter()
-        .map(|&id| BulkOp::Delete { id, version })
+        .map(|&(version, id)| BulkOp::Delete { id, version })
         .collect();
       self.send(index, batch).await?;
     }
@@ -1091,7 +1159,7 @@ impl<T: Target> Mirror<T> {
                 (BulkOp::Index { .. }, BulkOutcome::Done) => self.metrics.indexed.inc(),
                 (BulkOp::Delete { .. }, BulkOutcome::Done) => self.metrics.deleted.inc(),
                 // A newer version is there already, or the document is gone already.
-                (BulkOp::Index { .. }, BulkOutcome::VersionConflict)
+                (BulkOp::Index { .. } | BulkOp::Delete { .. }, BulkOutcome::VersionConflict)
                 | (BulkOp::Delete { .. }, BulkOutcome::NotFound) => {}
                 (_, BulkOutcome::Rejected(reason)) => self.metrics.reject(&item.id, &reason),
                 (_, outcome) => self.metrics.reject(&item.id, &format!("{outcome:?}")),
@@ -1120,8 +1188,6 @@ impl<T: Target> Mirror<T> {
           tracing::warn!(error = %describe(&error), "bulk request failed");
         }
       }
-      // Also the lag of a long fill.
-      self.observe_lag();
       if !batch.is_empty() {
         self.wait(&mut backoff).await?;
       }
@@ -1194,7 +1260,7 @@ impl<T: Target> Mirror<T> {
   }
 
   fn gave_up_held(&self) {
-    tracing::warn!("OpenSearch kept failing; the held generations are given up");
+    tracing::warn!("OpenSearch kept failing; the mirror gives up its position");
     self.metrics.held_dropped.inc();
     self.after_outage.set(true);
     // What is opened after it is held for as long again.
@@ -1211,39 +1277,8 @@ impl<T: Target> Mirror<T> {
   }
 
   async fn pause(&self, backoff: &mut Duration) {
-    self.observe_lag();
     tokio::time::sleep(*backoff).await;
     *backoff = (*backoff * 2).min(self.tuning.max_backoff);
-  }
-
-  fn observe_lag(&self) {
-    let Ok(Some(batch)) = current(&self.root) else {
-      return;
-    };
-    let mirrored = self.mirrored.get();
-    if mirrored == Some(batch) {
-      self.behind_since.set(None);
-      self.metrics.lag_seconds.set(0.0);
-      self.metrics.lag_generations.set(0);
-      return;
-    }
-    let since = self.behind_since.get().or_else(|| {
-      // Panoptes dates a generation's directory when it retires it, that is when the next one was
-      // published.
-      mirrored
-        .and_then(|batch| modified(&self.root.join(batch.to_string())))
-        .or_else(|| modified(&self.root.join("CURRENT")))
-    });
-    self.behind_since.set(since);
-    let seconds = since
-      .and_then(|since| since.elapsed().ok())
-      .unwrap_or_default()
-      .as_secs_f64();
-    self.metrics.lag_seconds.set(seconds);
-    self
-      .metrics
-      .lag_generations
-      .set(batch.abs_diff(mirrored.unwrap_or(0)).min(i64::MAX as u64) as i64);
   }
 }
 
@@ -1287,18 +1322,18 @@ impl Progress {
   }
 }
 
-/// Whether an index at `state` can be brought to `next`: the same store, not gone back.
-fn continues(state: &MirrorState, next: &Generation) -> bool {
-  state.store_id == next.store_id && state.max_seq <= next.max_seq && state.generation <= next.batch
+/// Whether an index at `state` can be brought to `head`: the same store, not gone back.
+fn continues(state: &MirrorState, head: &Position) -> bool {
+  state.store_id == head.store_id && state.max_seq <= head.max_seq && state.generation <= head.batch
 }
 
-/// The state that says, now, that the index `uuid` is equal to `generation`.
-fn state_of(uuid: &str, generation: &Generation) -> MirrorState {
+/// The state that says, now, that the index `uuid` holds the store up to `position`.
+fn state_of(uuid: &str, position: &Position) -> MirrorState {
   MirrorState {
-    store_id: generation.store_id.clone(),
+    store_id: position.store_id.clone(),
     index_uuid: uuid.to_owned(),
-    generation: generation.batch,
-    max_seq: generation.max_seq,
+    generation: position.batch,
+    max_seq: position.max_seq,
     updated_at: unix_now(),
   }
 }
@@ -1308,8 +1343,4 @@ pub(crate) fn unix_now() -> u64 {
     .duration_since(SystemTime::UNIX_EPOCH)
     .unwrap_or_default()
     .as_secs()
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-  fs::metadata(path).and_then(|info| info.modified()).ok()
 }

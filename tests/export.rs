@@ -13,9 +13,9 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use argus_index::{CommitPayload, Fields};
 use argus_meta::MetaDb;
 use argus_nostr::{Event, EventId, IdForm, Pubkey, Sensitive, Signature};
+use argus_panoptes::CommitPayload;
 use argus_proto::{SourcedEvent, Version, Via};
 use argus_rules::MetaOp;
 use secp256k1::{Keypair, Secp256k1, SecretKey};
@@ -110,13 +110,10 @@ impl Env {
   }
 
   fn payload(&self) -> CommitPayload {
-    let generation = argus_panoptes::current(&self.data.join("snapshots"))
-      .unwrap()
-      .unwrap();
-    let index = Fields::default()
-      .open_snapshot(self.data.join("snapshots").join(generation.to_string()))
-      .unwrap();
-    CommitPayload::read(&index).unwrap()
+    let store = argus_panoptes::Store::open(&self.data.join("events.redb"), |_| true).unwrap();
+    let payload = store.payload().unwrap();
+    store.close().unwrap();
+    payload
   }
 
   /// The rows a restore must give back, read from the store itself.
@@ -296,13 +293,15 @@ fn recovery_events() -> Vec<Event> {
   ]
 }
 
-/// The files directly in `dir` (not the contents of its directories), sorted by name.
+/// The files directly in `dir` (not the contents of its directories), sorted by name. The
+/// directory of the events.redb copies (`events/`) is left out: those are not exports.
 fn names(dir: &Path) -> Vec<String> {
   let Ok(entries) = fs::read_dir(dir) else {
     return Vec::new();
   };
   let mut names: Vec<String> = entries
     .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    .filter(|name| name != "events")
     .collect();
   names.sort();
   names

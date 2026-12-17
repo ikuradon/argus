@@ -1,6 +1,5 @@
 import { expect, searchBox, test } from './fixtures';
 // @ts-expect-error plain JS helper
-import { OS_URL } from './stack.mjs';
 
 test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
   test('a search shows results and the chips of the expression', async ({ page, app }) => {
@@ -24,15 +23,13 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await expect(page.getByTestId('empty')).not.toContainText(/削除|拒否|失効/);
   });
 
-  // relevance order pages with `offset:` over REQ (v3 §5); newest order with `until` over REQ, which
-  // needs the OpenSearch backend (tantivy answers in score order whatever sort: says). No search
-  // goes over HTTP.
+  // relevance order pages with `offset:` over REQ (v3 §5); newest order with `until` over REQ. No
+  // search goes over HTTP.
   for (const [order, suffix] of [
     ['relevance', ' sort:relevance'],
     ['newest', '']
   ] as const) {
     test(`"もっと見る" (${order}) continues without duplicates and ends cleanly`, async ({ page, app }) => {
-      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
       const http: string[] = [];
       page.on('request', (r) => {
         if (r.url().includes('/api/search')) http.push(r.url());
@@ -71,7 +68,6 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     });
 
     test(`changing the expression starts again from the first page (${order})`, async ({ page, app }) => {
-      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
       const http: string[] = [];
       page.on('request', (r) => {
         if (r.url().includes('/api/search')) http.push(r.url());

@@ -8,7 +8,7 @@
 //! * A restore of a version 1 export turns each `Deletion` row into the kind 5 IDs its sources
 //!   hold.
 
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path};
 
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_obs::Metrics;
@@ -63,8 +63,6 @@ fn options(root: &Path) -> Options {
   Options {
     root: root.join("data"),
     backup: root.join("backup"),
-    signal: root.join("generation.sock"),
-    retention: Duration::from_secs(600),
   }
 }
 

@@ -1,6 +1,6 @@
 //! A minimal `/metrics` listener: one thread, one request per connection, `Connection: close`.
 //!
-//! Used where a process has no HTTP server of its own (`argus mirror`, `argus ingest`). Every
+//! Used where a process has no HTTP server of its own (`argus ingest`, whose answer also carries the mirror registry). Every
 //! scrape calls `render`; `None` answers 500. Anything but `GET /metrics` answers 404.
 
 use std::{

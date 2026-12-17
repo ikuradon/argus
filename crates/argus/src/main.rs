@@ -31,24 +31,37 @@ enum Command {
     #[arg(long, conflicts_with = "accept_meta_loss")]
     restore_meta: Option<PathBuf>,
     /// Allow ingestion after loss of metadata
-    #[arg(long)]
+    #[arg(long, conflicts_with = "restore_events")]
     accept_meta_loss: bool,
+    /// Restore events.redb from a copy (its manifest `.json` or its `.redb`), then replay the
+    /// journal archive and meta.redb's journal
+    #[arg(long, conflicts_with_all = ["restore_meta", "accept_meta_loss"])]
+    restore_events: Option<PathBuf>,
     /// Serve `ingest.prom` and the weekly check at `/metrics` here (the monitoring network only)
     #[arg(long, env = "ARGUS_INGEST_METRICS_ADDR")]
     metrics_listen: Option<SocketAddr>,
   },
-  /// Mirror published generations into OpenSearch (`[opensearch]`), following them
+  /// Ask ingest's OpenSearch mirror for a rebuild or an id reconcile (it runs inside ingest)
   Mirror {
-    /// Build a new index from the current generation first, then follow
+    /// Build a new event index from events.redb and swap the alias to it
+    #[arg(long, conflicts_with = "reconcile")]
+    rebuild: bool,
+    /// Compare the ids of the event index with events.redb and mend the difference
     #[arg(long)]
-    backfill: bool,
-    /// Where `/metrics` listens (internal network only)
-    #[arg(
-      long,
-      env = "ARGUS_MIRROR_METRICS_ADDR",
-      default_value = "0.0.0.0:19191"
-    )]
-    metrics_listen: SocketAddr,
+    reconcile: bool,
+  },
+  /// Convert a stopped store from the tantivy index (state/index) to state/events.redb, check
+  /// it, and take its first copy
+  EventsMigrate {
+    /// Where the temporary bucket files go (about half the index size)
+    #[arg(long)]
+    spill_dir: Option<PathBuf>,
+    /// Threads reading the index
+    #[arg(long, default_value_t = 6)]
+    readers: usize,
+    /// Only take the first copy of an events.redb converted before
+    #[arg(long)]
+    copy_only: bool,
   },
   /// Check meta.redb on a copy and record the result. The store must be stopped
   MetaCheck,
@@ -78,34 +91,39 @@ enum Command {
 fn run(cli: Cli) -> anyhow::Result<()> {
   let config = Config::load(cli.config.as_deref())?;
   match cli.command {
-    Command::Serve => argus_serve::run(
-      &config.serve,
-      &config.opensearch,
-      &config.data_dir,
-      config.signal_socket.as_deref(),
-      config.snapshot_retention_seconds,
-    )?,
+    Command::Serve => argus_serve::run(&config.serve, &config.opensearch)?,
     Command::Ingest {
       once,
       restore_meta,
       accept_meta_loss,
+      restore_events,
       metrics_listen,
     } => {
       let recovery = if let Some(path) = restore_meta.as_deref() {
         Recovery::Restore(path)
+      } else if let Some(path) = restore_events.as_deref() {
+        Recovery::RestoreEvents(path)
       } else if accept_meta_loss {
         Recovery::AcceptLoss
       } else {
         Recovery::Normal
       };
       let long_running = matches!(recovery, Recovery::Normal) && !once;
+      // The mirror's metrics are answered with ingest's.
+      let mirror_metrics = std::sync::Arc::new(argus_mirror::Metrics::new()?);
+      let mirrored = config.opensearch.mirror_enabled();
       // Only a long-running ingest is scraped. A one-shot run beside it (a restore, a `--once`
       // drain started with `docker compose run`) must not fight it for the address.
       if let Some(address) = metrics_listen.filter(|_| long_running) {
         // Before the check and the open, so a scrape sees a weekly step in progress.
         let root = config.data_dir.clone();
+        let mirror_metrics = std::sync::Arc::clone(&mirror_metrics);
         let bound = argus_obs::metrics_http::listen(address, "ingest-metrics", move || {
-          argus_panoptes::weekly_check::ingest_metrics(&root)
+          let mut text = argus_panoptes::weekly_check::ingest_metrics(&root)?;
+          if mirrored && let Ok(mirror) = mirror_metrics.encode() {
+            text.push_str(&mirror);
+          }
+          Some(text)
         })?;
         tracing::info!(%bound, "ingest metrics listening");
       }
@@ -121,22 +139,38 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Duration::from_secs(config.shutdown_seconds.get()),
         once || !matches!(recovery, Recovery::Normal),
       )?;
-      argus_ingest::run(&config, recovery, once, None)?;
+      argus_ingest::run(&config, recovery, once, None, mirror_metrics)?;
       if argus_obs::shutdown::restart_requested() {
         restart()?;
       }
     }
-    Command::Mirror {
-      backfill,
-      metrics_listen,
+    Command::Mirror { rebuild, reconcile } => {
+      let name = if rebuild {
+        argus_mirror::REBUILD_REQUEST
+      } else if reconcile {
+        argus_mirror::RECONCILE_REQUEST
+      } else {
+        anyhow::bail!(
+          "the mirror runs inside ingest since R3: use `argus mirror --rebuild` or `--reconcile`"
+        );
+      };
+      argus_mirror::request(&config.data_dir, name)?;
+      tracing::info!(request = name, "mirror request written");
+    }
+    Command::EventsMigrate {
+      spill_dir,
+      readers,
+      copy_only,
     } => {
-      signals::install(Duration::from_secs(config.shutdown_seconds.get()), false)?;
-      argus_mirror::run(argus_mirror::Options {
-        snapshots: config.data_dir.join("snapshots"),
-        url: config.opensearch.url.clone(),
-        timeout: Duration::from_millis(config.opensearch.timeout_ms),
-        metrics_listen,
-        backfill,
+      argus_panoptes::migrate_events(&argus_panoptes::MigrateOptions {
+        root: config.data_dir.clone(),
+        backup: config
+          .backup_dir
+          .clone()
+          .unwrap_or_else(|| config.data_dir.with_extension("backup")),
+        spill: spill_dir,
+        readers,
+        copy_only,
       })?;
     }
     Command::MetaCheck => {
@@ -197,6 +231,13 @@ fn main() -> ExitCode {
   tracing::subscriber::set_global_default(json_logger()).expect("global logger initialized once");
   if let Err(error) = run(cli) {
     tracing::error!(error = %format_args!("{error:#}"), "Argus operation failed");
+    // events-migrate: the store is converted and in place, only its first copy is missing.
+    if error
+      .downcast_ref::<argus_panoptes::FirstCopyFailed>()
+      .is_some()
+    {
+      return ExitCode::from(2);
+    }
     return ExitCode::FAILURE;
   }
   ExitCode::SUCCESS

@@ -84,25 +84,21 @@ web-repro: _web-node
 web-audit: _web-node
   cd web && npm audit --omit=dev && npm audit signatures
 
-# Builds the UI and the binary that embeds it (ARGUS_REQUIRE_WEB=1), then drives it in Chromium.
-web-e2e: web-build
-  ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
-  cd web && npx playwright test
-
-# The same against a disposable OpenSearch (search_backend = "opensearch", fed by `argus mirror`), the
-# deployed backend: newest-order paging only runs here. The stack deletes the argus-* indices of that cluster.
-web-e2e-os os_url: web-build
+# Builds the UI and the binary that embeds it (ARGUS_REQUIRE_WEB=1), then drives it in Chromium
+# against a disposable OpenSearch like a deployment with OpenSearch (`ingest --once` fills it through its mirror). The
+# stack deletes the argus-* indices of that cluster.
+web-e2e os_url: web-build
   ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
   cd web && ARGUS_E2E_OS_URL={{os_url}} npx playwright test
 
 # The smoke subset in Firefox (needs `npx playwright install firefox`).
-web-e2e-firefox: web-build
+web-e2e-firefox os_url: web-build
   ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
-  cd web && ARGUS_FIREFOX=1 npx playwright test --project=firefox
+  cd web && ARGUS_E2E_OS_URL={{os_url}} ARGUS_FIREFOX=1 npx playwright test --project=firefox
 
-web-screens: web-build
+web-screens os_url: web-build
   ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
-  cd web && ARGUS_SCREENS_DIR={{justfile_directory()}}/docs/screens npx playwright test e2e/screens.spec.ts
+  cd web && ARGUS_E2E_OS_URL={{os_url}} ARGUS_SCREENS_DIR={{justfile_directory()}}/docs/screens npx playwright test e2e/screens.spec.ts
 
 web-embed-check: web-build
   bash tests/web-embed.sh
@@ -113,8 +109,8 @@ web-traefik:
 check-node-format: _web-node
   bash tools/format-extra.sh node
 
-# Everything, including the WebUI. `just check` stays Node-free.
-check-all: check check-node-format web-check web-test web-e2e web-embed-check
+# Everything, including the WebUI (against a disposable OpenSearch). `just check` stays Node-free.
+check-all os_url: check check-node-format web-check web-test (web-e2e os_url) web-embed-check
 
 check-s3r:
   node -e 'if (process.versions.node.split(".")[0] !== "24") throw Error("Node.js 24 is required")'
@@ -124,3 +120,12 @@ check-s3r:
 
 e2e:
   bash tests/e2e/run.sh
+
+# The tests that need OpenSearch, against a disposable cluster (the image of deploy/opensearch/):
+# the client and mapping, the mirror, and serve's search and live paths (release: serve's live tests
+# need it to prepare a step in time). They delete the argus-* indices of that cluster. `just check`
+# runs none of them. `os_live_step_latency` is a measurement, not a test, and is left out.
+check-os os_url:
+  ARGUS_OS_URL={{os_url}} cargo test --locked --release -p argus-os --test container -- --ignored
+  ARGUS_OS_URL={{os_url}} cargo test --locked --release -p argus-mirror container
+  ARGUS_OS_URL={{os_url}} cargo test --locked --release -p argus-serve os_container -- --ignored --skip os_live_step_latency

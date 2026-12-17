@@ -42,7 +42,9 @@
         ]
       },
       "canonical": "(foo OR bar) live:true mode:keyword",
-      "warnings": []
+      "warnings": [
+        "ignored_live"
+      ]
     },
     {
       "q": "(猫 live:false)",
@@ -66,7 +68,9 @@
         ]
       },
       "canonical": "猫 live:false",
-      "warnings": []
+      "warnings": [
+        "ignored_live"
+      ]
     },
     {
       "q": "foo \"live:true\"",
@@ -145,7 +149,9 @@
         ]
       },
       "canonical": "foo bar live:true",
-      "warnings": []
+      "warnings": [
+        "ignored_live"
+      ]
     },
     {
       "q": "foo OR bar baz",
@@ -643,7 +649,9 @@
         ]
       },
       "canonical": "(猫 OR 犬) sort:newest live:true",
-      "warnings": []
+      "warnings": [
+        "ignored_live"
+      ]
     },
     {
       "q": "foo OR bar live:true",
@@ -679,7 +687,9 @@
         ]
       },
       "canonical": "foo OR bar live:true",
-      "warnings": []
+      "warnings": [
+        "ignored_live"
+      ]
     },
     {
       "q": "猫 OR 犬 sort:relevance",

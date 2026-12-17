@@ -82,7 +82,7 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
     expect(nip11.headers.get('cache-control')).toBe('no-store');
     expect(
       ((await nip11.json()) as { limitation: { search_live_opt_in: boolean } }).limitation.search_live_opt_in
-    ).toBe(true);
+    ).toBe(false);
     const search = await fetch(`${app.origin}/api/search`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

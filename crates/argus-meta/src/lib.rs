@@ -1062,6 +1062,17 @@ impl Snapshot {
     Ok(table.get("last_batch")?.ok_or(Error::Encoding)?.value())
   }
 
+  /// The number of the oldest journal record still kept (applied or not), if any.
+  pub fn first_journal(&self) -> Result<Option<u64>, Error> {
+    Ok(
+      self
+        .0
+        .open_table(JOURNAL)?
+        .first()?
+        .map(|(key, _)| key.value()),
+    )
+  }
+
   pub fn pending_after(&self, committed: u64) -> Result<Vec<BatchRecord>, Error> {
     use std::ops::Bound::{Excluded, Unbounded};
     self

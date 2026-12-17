@@ -4,13 +4,8 @@
 //! before it wrote, and a stop between two parts is repaired by receiving the batch again, which
 //! nothing the finished parts wrote prevents.
 
-use std::{
-  fs,
-  path::Path,
-  time::{Duration, Instant},
-};
+use std::{path::Path, time::Instant};
 
-use argus_index::{CommitPayload, Fields};
 use argus_meta::MetaDb;
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_obs::Metrics;
@@ -70,8 +65,6 @@ fn open(root: &Path, metrics: &Metrics) -> Box<Writer> {
     Options {
       root: root.join("data"),
       backup: root.join("backup"),
-      signal: root.join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     metrics,
@@ -299,11 +292,6 @@ fn outcome(writer: &Writer, source: &SourceId) -> Outcome {
   }
 }
 
-fn published(root: &Path, generation: u64) -> CommitPayload {
-  let path = root.join("data/snapshots").join(generation.to_string());
-  CommitPayload::read(&Fields::default().open_snapshot(path).unwrap()).unwrap()
-}
-
 fn assert_complete(writer: &Writer, source: &SourceId) {
   let reached = outcome(writer, source);
   // The three deletion requests are all that is left to list.
@@ -339,11 +327,22 @@ fn parts_see_earlier_parts_and_only_the_last_one_moves_the_cursors() {
   let before = writer.payload().batch;
   writer.commit(batch(&source), NOW, &metrics).unwrap();
   assert_eq!(writer.payload().batch - before, 3);
-  for part in [1, 2] {
-    let payload = published(root.path(), before + part);
+  // The journal archive holds each part's record: only the last one carries positions.
+  let records = argus_panoptes::archived_records(
+    &root.path().join("data"),
+    writer.payload().store_id.as_deref(),
+    before,
+  )
+  .unwrap();
+  assert_eq!(records.len(), 3);
+  for (part, record) in records.iter().take(2).enumerate() {
     assert!(
-      payload.positions.is_empty() && payload.spool.is_empty(),
-      "part {part} moved a position"
+      record
+        .operations
+        .iter()
+        .all(|operation| matches!(operation, argus_rules::Operation::Index(_))),
+      "part {} moved a position",
+      part + 1
     );
   }
   assert_complete(&writer, &source);
@@ -364,16 +363,10 @@ fn a_stop_between_parts_converges_when_the_batch_is_received_again() {
     let root = tempfile::tempdir().unwrap();
     let mut writer = open(root.path(), &metrics);
     let before = writer.payload().batch;
-    // A file where the snapshot of that part goes: the commit stops there, with the part durable
-    // and nothing after it.
-    let blocker = root
-      .path()
-      .join("data/snapshots")
-      .join((before + parts).to_string());
-    fs::write(&blocker, []).unwrap();
+    // The commit stops right after that part is durable, with nothing after it.
+    argus_panoptes::fail_after_batch(Some(before + parts));
     assert!(writer.commit(batch(&source), NOW, &metrics).is_err());
     drop(writer);
-    fs::remove_file(blocker).unwrap();
 
     let mut writer = open(root.path(), &metrics);
     assert_eq!(writer.payload().batch - before, parts);
@@ -392,9 +385,8 @@ fn a_stop_between_parts_converges_when_the_batch_is_received_again() {
   }
 }
 
-/// Commit `changes` and stop after `parts` of them: a file where the snapshot of that part goes
-/// makes the commit fail there, with the part durable and nothing after it. Returns the writer
-/// opened again.
+/// Commit `changes` and stop after `parts` of them, with the part durable and nothing after it.
+/// Returns the writer opened again.
 fn stop_after(
   root: &Path,
   mut writer: Box<Writer>,
@@ -403,13 +395,9 @@ fn stop_after(
   metrics: &Metrics,
 ) -> Box<Writer> {
   let before = writer.payload().batch;
-  let blocker = root
-    .join("data/snapshots")
-    .join((before + parts).to_string());
-  fs::write(&blocker, []).unwrap();
+  argus_panoptes::fail_after_batch(Some(before + parts));
   assert!(writer.commit(changes, NOW, metrics).is_err());
   drop(writer);
-  fs::remove_file(blocker).unwrap();
   let writer = open(root, metrics);
   assert_eq!(writer.payload().batch - before, parts);
   writer

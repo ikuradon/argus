@@ -1,23 +1,26 @@
 #!/usr/bin/env node
-// Live (NIP-50 REQ live:true) load on a local stack with OpenSearch, like a deployment with
-// search_backend = "opensearch". Never point it at a production serve or a production
-// OpenSearch: it deletes the argus-* indices of the cluster it is given.
+// Live (NIP-50 REQ in newest order) load on a local stack with OpenSearch, like a deployment with
+// OpenSearch. Never point it at a production serve or a production OpenSearch: it deletes the argus-*
+// indices of the cluster it is given.
 //
 //   node tools/live-load.mjs --bin target/release/argus --os http://127.0.0.1:PORT \
-//     --subs 10000 [--per-conn 8] [--steady-rate 1] [--steady-seconds 120] [--burst 1000] \
+//     --subs 10000 [--per-conn 8] [--cap N] [--steady-rate 1] [--steady-seconds 120] [--burst 1000] \
 //     [--storm [--no-retry]] [--limit 20] [--out FILE]
+//
+// --cap sets max_total_subscriptions below --subs: the REQs over it are answered once and end with
+// CLOSED `live updates unavailable: subscription limit` (counted as refused, not expected to deliver).
 //
 // serve refuses max_total_subscriptions above 4,096 and reserves a fixed 64 MiB for subscription
 // memory (about 7,700 one-filter REQs). --subs above 4,096 needs a measurement-only build with a
 // wider range in Limits::new and a larger SUBSCRIPTION_BYTES (crates/argus-serve/src/resources.rs);
 // docs/history/v3-ui-design.md §2.1 says which rows used one.
 //
-// Phases: register the subscriptions (REQ with `limit` and live:true, paced), a steady event
+// Phases: register the subscriptions (REQ with `limit` in newest order, which stays open; paced), a steady event
 // rate, bursts, and optionally a storm (every connection closed and opened again at once, like a
 // serve restart; each comes back after 1–5 s and retries `initial request capacity` refusals like
 // the WebUI, or with --no-retry counts them as refused). Probe subscriptions with unique words give exact expected deliveries (misses are
 // counted); the other subscriptions use a Zipf-distributed vocabulary. Latency is from the end of
-// `argus ingest --once` (the generation is published) to the EVENT frame in the client.
+// `argus ingest --once` (the batch is committed and mirrored) to the EVENT frame in the client.
 // serve's CPU and RSS come from /proc; OpenSearch's from `docker stats` when --os-container is set.
 
 import { spawn } from 'node:child_process';
@@ -205,7 +208,7 @@ if (!isMainThread) {
   const subscribe = (c, s, fresh = true) => {
     subOf.set(s.id, s);
     if (fresh || !sent.has(s.id)) sent.set(s.id, wall());
-    const filter = { search: `${s.search} live:true`, limit: s.limit };
+    const filter = { search: s.search, limit: s.limit };
     if (since) filter.since = since;
     send(c.ws, JSON.stringify(['REQ', s.id, filter]));
   };
@@ -288,6 +291,7 @@ async function main() {
   const subs = Number(args.subs ?? 10000);
   const perConn = Number(args['per-conn'] ?? 8);
   const limit = Number(args.limit ?? 20);
+  const cap = Number(args.cap ?? subs);
   const steadyRate = Number(args['steady-rate'] ?? 1);
   const steadySeconds = Number(args['steady-seconds'] ?? 120);
   const burst = Number(args.burst ?? 1000);
@@ -350,7 +354,7 @@ async function main() {
   const data = join(dir, 'data');
   mkdirSync(data);
   mkdirSync(join(dir, 'backup'));
-  const [httpPort, wsPort, metricsPort, mirrorPort] = await freePorts(4);
+  const [httpPort, wsPort, metricsPort] = await freePorts(3);
   const cfg = join(dir, 'argus.toml');
   writeFileSync(join(dir, 'denylist.json'), '{"source":"load","pubkeys":[]}');
   writeFileSync(
@@ -359,8 +363,6 @@ async function main() {
 spool_dir = "${data}/spool"
 backup_dir = "${dir}/backup"
 denylist = "${dir}/denylist.json"
-signal_socket = "${dir}/gen.sock"
-snapshot_retention_seconds = 600
 maintenance_seconds = 60
 backfill_threads = 1
 monthly_night_utc = [17, 20]
@@ -379,11 +381,10 @@ http_connections_per_ip = 64
 ws_connections = ${Math.min(4096, connections + 64)}
 ws_connections_per_ip = 64
 max_subscriptions = ${perConn}
-max_total_subscriptions = ${subs}
-max_subscriptions_per_ip = ${Math.min(512, subs)}
+max_total_subscriptions = ${cap}
+max_subscriptions_per_ip = ${Math.min(512, cap)}
 max_message_length = 65536
 ws_max_lifetime = 86400
-search_backend = "opensearch"
 [opensearch]
 url = "${os}"
 timeout_ms = 5000
@@ -397,6 +398,7 @@ timeout_ms = 5000
       p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`argus ${a.join(' ')}: ${err}`))));
     });
   let batch = 0;
+  // `ingest --once` commits the spool and mirrors it into OpenSearch before it exits (R3).
   const publish = async (events) => {
     const file = join(dir, `events-${batch++}.jsonl`);
     writeFileSync(file, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
@@ -418,14 +420,8 @@ timeout_ms = 5000
   log(`corpus: 5000 events`);
   const corpus = [];
   for (let i = 0; i < 5000; i++) corpus.push(makeEvent(content(), now() - 600 - i * 60));
-  await publish(corpus);
-
   await fetch(`${os}/argus-*?expand_wildcards=all`, { method: 'DELETE' });
-  const mirror = spawn(bin, ['--config', cfg, 'mirror', '--backfill'], {
-    stdio: ['ignore', 'ignore', 'ignore'],
-    env: { ...process.env, ARGUS_MIRROR_METRICS_ADDR: `127.0.0.1:${mirrorPort}` }
-  });
-  await mirrored(mirrorPort);
+  await publish(corpus);
   const serve = spawn(bin, ['--config', cfg, 'serve'], { stdio: ['ignore', 'ignore', 'ignore'] });
   await waitReady(httpPort);
   log(`stack up (serve pid ${serve.pid}); ${subs} subscriptions on ${connections} connections, ${probes} probes`);
@@ -500,7 +496,7 @@ timeout_ms = 5000
     loop();
   }
 
-  const result = { subs, connections, perConn, probes, limit, phases: {} };
+  const result = { subs, cap, connections, perConn, probes, limit, phases: {} };
 
   // -------------------------------------------------------------------------- register ----
   /** Subscriptions the server refused (a CLOSED): not expected to deliver. */
@@ -535,6 +531,7 @@ timeout_ms = 5000
     const open = Number(/^argus_serve_open_subscriptions (\d+)/m.exec(await metrics(metricsPort))?.[1] ?? 0);
     result.phases[name] = {
       seconds: (wall() - started) / 1000,
+      eose: eose.length,
       eose_ms: stats(eose),
       closed,
       pending,
@@ -670,10 +667,8 @@ timeout_ms = 5000
   log(`result: ${out}`);
   for (const w of workers) await w.terminate();
   serve.kill('SIGTERM');
-  mirror.kill('SIGTERM');
   await sleep(2000);
   serve.kill('SIGKILL');
-  mirror.kill('SIGKILL');
   rmSync(dir, { recursive: true, force: true });
 }
 
@@ -795,20 +790,6 @@ async function waitReady(port) {
     }
     if (Date.now() - started > 30000) throw new Error('serve did not start');
     await sleep(200);
-  }
-}
-
-async function mirrored(port) {
-  const started = Date.now();
-  for (;;) {
-    try {
-      const text = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
-      if (/^argus_mirror_opensearch_up 1$/m.test(text) && /^argus_mirror_lag_generations 0$/m.test(text)) return;
-    } catch {
-      /* not yet */
-    }
-    if (Date.now() - started > 120000) throw new Error('mirror did not catch up');
-    await sleep(500);
   }
 }
 

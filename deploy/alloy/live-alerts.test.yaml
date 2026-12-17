@@ -5,7 +5,7 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
-      - series: 'argus_serve_reader_available{job="argus-serve",instance="waiting"}'
+      - series: 'argus_serve_search_available{job="argus-serve",instance="waiting"}'
         values: '1+0x5'
       - series: 'up{job="argus-serve",instance="waiting"}'
         values: '1+0x5'
@@ -29,7 +29,7 @@ tests:
         alertname: ArgusPublicLiveDeliveryParked
         exp_alerts: []
       - eval_time: 5m
-        alertname: ArgusReaderUnavailable
+        alertname: ArgusSearchUnavailable
         exp_alerts: []
       - eval_time: 5m
         alertname: ArgusLiveDeliveryInterrupted

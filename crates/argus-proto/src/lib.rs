@@ -1,5 +1,5 @@
 mod serve_config;
-pub use serve_config::{LiveAccess, OpenSearchConfig, SearchBackend, ServeConfig};
+pub use serve_config::{LiveAccess, MirrorMode, OpenSearchConfig, SearchBackend, ServeConfig};
 use std::collections::BTreeMap;
 use std::io::BufRead;
 

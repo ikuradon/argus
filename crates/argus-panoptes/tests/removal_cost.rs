@@ -95,8 +95,6 @@ fn a_post_removal_and_a_kind5_snapshot_cost_the_window_not_the_kind5_rows() {
     Options {
       root: root.path().join("data"),
       backup: root.path().join("backup"),
-      signal: root.path().join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,
@@ -200,8 +198,6 @@ fn a_removal_reads_kind5_rows_only_for_a_kind5_window_and_can_stop() {
     Options {
       root: root.path().join("data"),
       backup: root.path().join("backup"),
-      signal: root.path().join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,

@@ -13,11 +13,7 @@ use hyper::{HeaderMap, header::HeaderName};
 use ipnet::IpNet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use crate::{
-  Failure, Result,
-  generation::{Snapshot, WORK},
-  search::Budget,
-};
+use crate::{Failure, Result, search::Budget, view::WORK};
 
 pub(crate) const INITIAL_REQUESTS: usize = 1_024;
 pub(crate) const INITIAL_REQUESTS_PER_WS: usize = 32;
@@ -208,7 +204,6 @@ pub(crate) struct Limits {
   pub background_queries: Workers,
   pub ws_initial_queries: Arc<Semaphore>,
   pub live: LiveWorker,
-  pub delivery: Workers,
 }
 
 impl Limits {
@@ -259,9 +254,6 @@ impl Limits {
         && config.ws_max_lifetime > 0,
       "invalid serve limits"
     );
-    // Each writer can request one encoding at a time. Bound that queue by
-    // the admission budget without increasing concurrent encoders.
-    let delivery_pending = config.max_total_subscriptions + INITIAL_REQUESTS - 4;
     let ws_capacity = config.ws_connections;
     Ok(Arc::new(Self {
       http: AdmissionLimit::new(
@@ -299,7 +291,6 @@ impl Limits {
       // Leave four admission slots for HTTP continuations.
       ws_initial_queries: Arc::new(Semaphore::new(16)),
       live: LiveWorker::default(),
-      delivery: Workers::new(4, delivery_pending),
     }))
   }
 
@@ -928,23 +919,16 @@ pub(crate) struct LiveWorker {
 pub(crate) enum LiveWorkError {
   Unstarted,
   WorkerDeadline(Instant),
-  LeaseExpired,
   Failed(Failure),
 }
 
 struct LiveDeadline {
   work: Instant,
-  snapshot: Arc<Snapshot>,
 }
 
 impl LiveDeadline {
   fn first(&self) -> (Instant, LiveWorkError) {
-    let lease = self.snapshot.lease_end();
-    if lease <= self.work {
-      (lease, LiveWorkError::LeaseExpired)
-    } else {
-      (self.work, LiveWorkError::WorkerDeadline(self.work))
-    }
+    (self.work, LiveWorkError::WorkerDeadline(self.work))
   }
 
   fn expired(&self) -> Option<LiveWorkError> {
@@ -1022,12 +1006,10 @@ impl LiveWorker {
 
   pub async fn run<T: Send + 'static>(
     &self,
-    snapshot: Arc<Snapshot>,
     job: impl FnOnce(&mut Budget) -> Result<T> + Send + 'static,
   ) -> std::result::Result<T, LiveWorkError> {
     let bound = Arc::new(LiveDeadline {
       work: Instant::now() + WORK,
-      snapshot,
     });
     let (deadline, _) = bound.first();
     let mut id = 0;
@@ -1058,7 +1040,6 @@ impl LiveWorker {
     let mut join = tokio::task::spawn_blocking(move || {
       let mut budget = Budget::new(deadline);
       budget.cancelled = Some(cancelled);
-      budget.lease = Some(Arc::clone(&worker_bound.snapshot));
       invocation.invoke(&mut budget, &began, &worker_bound)
     });
     let result = tokio::time::timeout_at(deadline.into(), &mut join).await;

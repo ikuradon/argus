@@ -2,8 +2,6 @@ data_dir = "/var/lib/argus"
 spool_dir = "/var/lib/argus/spool"
 backup_dir = "/var/backups/argus"
 denylist = "/etc/argus-policy/denylist.json"
-signal_socket = "/run/argus/generation.sock"
-snapshot_retention_seconds = 600
 maintenance_seconds = 60
 backfill_threads = 1
 # 17:00–20:00 UTC = 翌日 02:00–05:00 JST
@@ -43,7 +41,10 @@ http_connections_per_ip = 64
 ws_connections = 4096
 ws_connections_per_ip = 64
 max_total_subscriptions = 4096
-max_subscriptions_per_ip = 512
+# Every newest-order REQ holds a live slot until CLOSE, and many NIP-50 clients and bots never send
+# one: an address holds at most 128 of the 4,096 (a browser tab uses one, plus one for a moment on
+# "もっと見る"). Over it a REQ is still answered, once, and ends with "live updates unavailable".
+max_subscriptions_per_ip = 128
 socket_buffer_bytes = 65536
 # Bounded graceful serve stop (below the 30 s stop_grace_period).
 shutdown_seconds = 20

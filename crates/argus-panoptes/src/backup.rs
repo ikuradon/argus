@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
   export::{self, EXPORT_VERSION, Manifest, RowCounts},
-  publication::sync_dir,
+  files::sync_dir,
 };
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -165,7 +165,7 @@ pub(crate) fn initialize(
   // identity and generation remain the same after metadata replacement.
   let schedule = root.join("reconcile-schedule");
   if schedule.try_exists()? {
-    crate::publication::atomic_write(root, "reconcile-schedule-reset", b"1\n")?;
+    crate::files::atomic_write(root, "reconcile-schedule-reset", b"1\n")?;
     fs::remove_dir_all(schedule).context("invalidate monthly progress")?;
     sync_dir(root)?;
   }

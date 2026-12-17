@@ -150,12 +150,10 @@ tests:
           - exp_labels: { job: argus-ingest, instance: h }
             exp_annotations:
               summary: Argus ingest has stopped updating metrics or its metrics endpoint is unreachable
-  # The last-event and reader-age alerts are held back the same way.
+  # The last-event alert is held back the same way.
   - interval: 1m
     input_series:
       - series: 'argus_ingest_last_event_age_seconds{job="argus-ingest",instance="h"}'
-        values: '2000+0x60'
-      - series: 'argus_serve_reader_age_seconds{job="argus-serve",instance="s"}'
         values: '2000+0x60'
       - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
         values: '0+0x9 1+0x20 0+0x30'
@@ -171,15 +169,6 @@ tests:
       - eval_time: 20m
         alertname: ArgusLastEventOld
         exp_alerts: []
-      - eval_time: 20m
-        alertname: ArgusReaderOld
-        exp_alerts: []
-      - eval_time: 5m
-        alertname: ArgusReaderOld
-        exp_alerts:
-          - exp_labels: { job: argus-serve, instance: s }
-            exp_annotations:
-              summary: Inspect Argus reader age and snapshot publication
   # A step that never ran: the collector is healthy but there is no maintenance series at all.
   # Nine days after the first sample the missed-run alert must fire; before the grace ends it must not.
   - interval: 1m

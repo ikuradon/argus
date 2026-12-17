@@ -1,27 +1,23 @@
 mod api;
 mod cursor;
 mod drain;
-mod generation;
 mod http;
+mod index;
 mod input;
 mod live;
-#[cfg(test)]
-mod measurements;
 mod metrics;
 mod nip05;
 mod os;
-#[cfg(test)]
-mod quote_oracle;
 mod relay;
 mod resources;
 mod search;
 #[cfg(test)]
 mod test_fixture;
+mod view;
 mod web;
 mod ws;
 
 use std::{
-  path::Path,
   sync::{Arc, atomic::AtomicU64},
   time::Duration,
 };
@@ -41,6 +37,8 @@ struct Failure {
 }
 
 impl Failure {
+  /// An internal failure (a worker lost, an event that cannot be encoded). The code keeps its
+  /// pre-R2 name on purpose: clients and dashboards match it; do not rename it.
   const UNAVAILABLE: Self = Self::new(503, "snapshot_unavailable", "error: snapshot unavailable");
   const EXPENSIVE: Self = Self::new(422, "query_too_expensive", "error: query too expensive");
   const BUSY: Self = Self::new(503, "busy", "error: search busy");
@@ -101,9 +99,9 @@ impl From<QueryError> for Failure {
 type Result<T> = std::result::Result<T, Failure>;
 
 struct Server {
-  generations: Arc<generation::GenerationManager>,
-  /// The OpenSearch backend, when `search_backend = "opensearch"`.
-  os: Option<Arc<os::OsBackend>>,
+  /// What the index holds now (the mirror's state, polled).
+  views: Arc<view::Views>,
+  os: Arc<os::OsBackend>,
   live: live::LiveHub,
   resolver: nip05::Nip05Resolver,
   /// The relay that receives everything but search (`upstream_url`, v3 §6).
@@ -111,12 +109,11 @@ struct Server {
   limits: Arc<resources::Limits>,
   metrics: Arc<metrics::Metrics>,
   cursor: cursor::CursorCodec,
-  delivery: ws::DeliveryCache,
   next_version: AtomicU64,
   drain: Arc<drain::Drain>,
   #[cfg(test)]
   before_initial_fifo: std::sync::Mutex<Option<test_fixture::Gate>>,
-  /// Stops the NIP-50 initial search on OpenSearch between its page and the page's recheck.
+  /// Stops the NIP-50 initial search between its page and the page's checks.
   #[cfg(test)]
   before_os_recheck: std::sync::Mutex<Option<test_fixture::Gate>>,
   #[cfg(test)]
@@ -136,25 +133,13 @@ struct Server {
   initial_worker_gates: std::sync::Mutex<std::collections::VecDeque<test_fixture::BlockingGate>>,
 }
 
-pub fn run(
-  config: &ServeConfig,
-  opensearch: &OpenSearchConfig,
-  data_dir: &Path,
-  signal: Option<&Path>,
-  retention_seconds: u64,
-) -> anyhow::Result<()> {
+pub fn run(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyhow::Result<()> {
   let runtime = tokio::runtime::Builder::new_multi_thread()
     .worker_threads(4)
     .max_blocking_threads(24)
     .enable_all()
     .build()?;
-  let result = runtime.block_on(run_server(
-    config,
-    opensearch,
-    data_dir,
-    signal,
-    retention_seconds,
-  ));
+  let result = runtime.block_on(run_server(config, opensearch));
   // Do not wait for blocking work that may never end: the shutdown bound has already been applied.
   runtime.shutdown_timeout(Duration::from_secs(1));
   result
@@ -178,24 +163,28 @@ fn metrics_listener_separate(config: &ServeConfig) -> bool {
       .all(|addr| *addr != metrics || addr.port() == 0)
 }
 
-/// The OpenSearch backend of `config`, and the backend info metric.
-fn os_backend(
+/// The OpenSearch client of `opensearch`. `search_backend` is deprecated: `tantivy` is refused
+/// (serve no longer reads the published generations), `opensearch` is logged.
+fn os_client(
   config: &ServeConfig,
   opensearch: &OpenSearchConfig,
-  metrics: &Arc<metrics::Metrics>,
-) -> anyhow::Result<Option<Arc<os::OsBackend>>> {
-  for (backend, name) in [
-    (SearchBackend::Tantivy, "tantivy"),
-    (SearchBackend::Opensearch, "opensearch"),
-  ] {
-    metrics
-      .search_backend
-      .with_label_values(&[name])
-      .set(i64::from(config.search_backend == backend));
+  metrics: &metrics::Metrics,
+) -> anyhow::Result<argus_os::Client> {
+  match config.search_backend {
+    Some(SearchBackend::Tantivy) => anyhow::bail!(
+      "search_backend = \"tantivy\" is no longer supported: serve searches OpenSearch only; \
+       remove the setting (ARGUS_SEARCH_BACKEND)"
+    ),
+    Some(SearchBackend::Opensearch) => tracing::warn!(
+      setting = "search_backend",
+      "search_backend is deprecated and has no effect: serve searches OpenSearch only"
+    ),
+    None => {}
   }
-  if config.search_backend != SearchBackend::Opensearch {
-    return Ok(None);
-  }
+  metrics
+    .search_backend
+    .with_label_values(&["opensearch"])
+    .set(1);
   let client = argus_os::Client::new(argus_os::Config {
     url: opensearch.url.clone(),
     timeout: Duration::from_millis(opensearch.timeout_ms),
@@ -203,14 +192,7 @@ fn os_backend(
   })
   .map_err(|_| anyhow::anyhow!("invalid OpenSearch URL"))?;
   tracing::info!(backend = "opensearch", "search backend");
-  Ok(Some(Arc::new(os::OsBackend::new(
-    client,
-    os::Lag {
-      seconds: config.mirror_lag_limit_seconds,
-      seq: config.mirror_lag_limit_seq,
-    },
-    Arc::clone(metrics),
-  ))))
+  Ok(client)
 }
 
 /// Begin a graceful shutdown and wait for it to complete within `bound`: stop accepting, let
@@ -260,24 +242,13 @@ impl Signals {
   }
 }
 
-async fn run_server(
-  config: &ServeConfig,
-  opensearch: &OpenSearchConfig,
-  data_dir: &Path,
-  signal: Option<&Path>,
-  retention_seconds: u64,
-) -> anyhow::Result<()> {
+async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyhow::Result<()> {
   // Before anything is bound or advertised: a stop right after the readiness line is a graceful one.
   let signals = Signals::register()?;
   if let Some(origin) = config.public_origin.as_deref() {
     web::csp(Some(origin)).map_err(|error| anyhow::anyhow!(error))?;
   }
   tracing::info!(web_stub = web::STUB, "WebUI assets");
-  let retention = Duration::from_secs(retention_seconds);
-  anyhow::ensure!(
-    retention >= generation::MIN_RETENTION,
-    "snapshot retention is too short for serve"
-  );
   anyhow::ensure!(
     metrics_listener_separate(config),
     "serve metrics must have a separate internal listener: loopback, or an address of its own \
@@ -287,32 +258,36 @@ async fn run_server(
     config.listen != config.ws_listen || config.listen.port() == 0,
     "serve HTTP and WebSocket listeners must be separate"
   );
-  let generations = Arc::new(generation::GenerationManager::new(
-    data_dir.join("snapshots"),
-    retention,
-  ));
   let nip05_deny = nip05::deny_list(&config.nip05_deny_cidrs)?;
   tracing::info!(entries = nip05_deny.len(), "NIP-05 deny list");
   let upstream = relay::Upstream::from_config(config)?;
   tracing::info!(entrance = upstream.is_some(), "upstream relay");
   let limits = resources::Limits::new(config.clone())?;
   let metrics = Arc::new(metrics::Metrics::new()?);
-  let os = os_backend(config, opensearch, &metrics)?;
+  let index = index::Index::Os(os_client(config, opensearch, &metrics)?);
+  let views = Arc::new(view::Views::new(
+    index.clone(),
+    view::Lag {
+      seconds: config.mirror_lag_limit_seconds,
+      seq: config.mirror_lag_limit_seq,
+    },
+    Arc::clone(&metrics),
+  ));
+  let os = Arc::new(os::OsBackend::new(index, Arc::clone(&metrics)));
   let server = Arc::new(Server {
     live: live::LiveHub::new(
-      Arc::clone(&generations),
+      Arc::clone(&views),
       Arc::clone(&limits),
       Arc::clone(&metrics),
-      os.clone(),
+      Arc::clone(&os),
     ),
-    generations,
+    views,
     os,
     limits,
     metrics,
     resolver: nip05::Nip05Resolver::new(nip05_deny),
     upstream,
     cursor: cursor::CursorCodec::new()?,
-    delivery: ws::DeliveryCache::default(),
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
     #[cfg(test)]
@@ -337,8 +312,6 @@ async fn run_server(
   let public = http::bind(config.listen, config.socket_buffer_bytes)?;
   let ws = http::bind(config.ws_listen, config.socket_buffer_bytes)?;
   let metrics = http::bind(config.metrics_listen, config.socket_buffer_bytes)?;
-  let hint = signal.map_or_else(|| data_dir.join("generation.sock"), Path::to_path_buf);
-  let hint = generation::HintSocket::bind(hint);
   http::bound(
     public.local_addr()?,
     ws.local_addr()?,
@@ -368,9 +341,9 @@ async fn run_server(
         result = http::listen(public, Arc::clone(&server), resources::Endpoint::Http) => result,
         result = http::listen(ws, Arc::clone(&server), resources::Endpoint::Ws) => result,
         result = http::metrics(metrics, Arc::clone(&server)) => result,
-        _ = server.generations.run(hint) => Ok(()),
+        _ = server.views.run() => Ok(()),
         _ = server.live.run() => Ok(()),
-        _ = os::run(server.os.as_deref()) => Ok(()),
+        _ = os::run(&server.os) => Ok(()),
     }
   };
   tokio::pin!(serving);
@@ -434,5 +407,38 @@ mod listener_tests {
         "{listen} {ws} {metrics}"
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod backend_tests {
+  use super::*;
+
+  /// An old `.env` with `ARGUS_SEARCH_BACKEND=tantivy` stops serve before it binds; `opensearch`
+  /// and unset both start on OpenSearch.
+  #[test]
+  fn search_backend_tantivy_is_refused() {
+    let metrics = metrics::Metrics::new().unwrap();
+    let opensearch = OpenSearchConfig::default();
+    let with = |backend| ServeConfig {
+      search_backend: backend,
+      ..ServeConfig::default()
+    };
+    let refused = os_client(&with(Some(SearchBackend::Tantivy)), &opensearch, &metrics);
+    assert!(
+      refused
+        .err()
+        .is_some_and(|error| error.to_string().contains("no longer supported"))
+    );
+    for backend in [None, Some(SearchBackend::Opensearch)] {
+      assert!(os_client(&with(backend), &opensearch, &metrics).is_ok());
+    }
+    assert_eq!(
+      metrics
+        .search_backend
+        .with_label_values(&["opensearch"])
+        .get(),
+      1
+    );
   }
 }

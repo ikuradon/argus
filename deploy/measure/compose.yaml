@@ -12,6 +12,8 @@ x-argus: &argus
   stop_grace_period: 60s
   environment:
     ARGUS_CONFIG: /etc/argus.toml
+    # Ingest mirrors events.redb into the stack's own OpenSearch; serve searches it.
+    ARGUS_OPENSEARCH_URL: http://opensearch:9200
 
 x-config: &config
   type: bind
@@ -38,9 +40,9 @@ x-ingest: &ingest
     - argus
   command: [ingest]
   user: '23101:23101'
-  cpus: 2
-  mem_limit: 4g
-  memswap_limit: 4g
+  cpus: 4
+  mem_limit: 6g
+  memswap_limit: 6g
   volumes:
     - *config
     - type: bind
@@ -60,13 +62,13 @@ x-ingest: &ingest
 services:
   ingest:
     <<: *ingest
-    networks: [relay]
+    networks: [relay, search]
 
   drain:
     <<: *ingest
     profiles: [tools]
     command: [ingest, --once]
-    network_mode: none
+    networks: [search]
 
   backfill:
     <<: *argus
@@ -90,15 +92,34 @@ services:
     memswap_limit: 8g
     ulimits:
       nofile: { soft: 16384, hard: 16384 }
-    network_mode: none
+    networks: [search]
     tmpfs:
       - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23102,gid=23102
     volumes:
       - <<: *config
         source: '${ARGUS_MEASURE_SERVE_CONFIG:-./argus.toml}'
+
+  # The stack's own OpenSearch, like the `--profile search` service of deploy/compose.yaml.
+  opensearch:
+    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.5.0-sudachi}
+    pull_policy: never
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ipc: private
+    init: true
+    stop_grace_period: 60s
+    environment:
+      OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g -XX:-HeapDumpOnOutOfMemoryError
+    cpus: 4
+    mem_limit: 2560m
+    memswap_limit: 2560m
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    networks: [search]
+    volumes:
       - type: bind
-        source: ./state/snapshots
-        target: /var/lib/argus/snapshots
+        source: ../opensearch/opensearch.yml
+        target: /usr/share/opensearch/config/opensearch.yml
         read_only: true
         bind: { create_host_path: false }
 
@@ -153,6 +174,8 @@ services:
         bind: { create_host_path: false }
 
 networks:
+  search:
+    internal: true
   relay:
     external: true
     name: '${ARGUS_RELAY_NETWORK:-relay_network}'

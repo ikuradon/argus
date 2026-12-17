@@ -65,6 +65,7 @@ publish() {
 }
 publish 3
 serve_started=1
+dc up -d opensearch
 dc up -d --force-recreate serve
 serve=$(dc ps -q serve)
 if [[ -z $nip05 ]]; then
@@ -75,13 +76,13 @@ if [[ -z $nip05 ]]; then
     }
 fi
 for ((attempt = 0; attempt < 30; attempt++)); do
-  if dc exec -T serve python3 -c 'from urllib.request import urlopen; assert b"argus_serve_reader_available 1\n" in urlopen("http://127.0.0.1:9090/metrics", timeout=1).read()' >/dev/null 2>&1; then
+  if dc exec -T serve python3 -c 'from urllib.request import urlopen; assert b"argus_serve_search_available 1\n" in urlopen("http://127.0.0.1:9090/metrics", timeout=1).read()' >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
 ((attempt < 30)) || {
-  echo 'serve did not adopt a reader' >&2
+  echo 'serve found no searchable index' >&2
   exit 1
 }
 (

@@ -7,10 +7,12 @@ Argus を Docker Compose で配備し、更新し、戻し、守り、見張る�
   `.env` の変数名で書く（既定値は `deploy/compose.yaml` の例の値）。
 - コマンドは配備ディレクトリ（`compose.yaml`・`argus.toml`・`.env`・`opensearch/` を置いた場所）で、
   root として実行する（`state/` は UID 23101 の所有でモード 0750）。
-- `opensearch` と `argus-mirror` は Compose のプロファイル `search` にある。全体を扱うコマンドには
-  `--profile search` を付ける。
-- 検索は OpenSearch で動かす（`.env` に `ARGUS_SEARCH_BACKEND=opensearch`）。この値が無いと serve は
-  コードの既定値の旧方式（tantivy）で動く（[構成 §6](architecture.md#6-tantivy-の現状)）。
+- `opensearch` は Compose のプロファイル `search` にある。全体を扱うコマンドには `--profile search` を付ける。
+  OpenSearch への写し（mirror）は R3 から ingest の中で動く（別のサービス `argus-mirror` は無い）。
+- イベントの正本は ingest の `state/events.redb`（R3 から。それまでの作業索引 `state/index` と公開世代
+  `state/snapshots` は R3 の戻しのために残すだけで、R3 の ingest は読みも書きもしない）。
+- serve は OpenSearch だけで検索する（events の alias と mirror の state を読む）。
+  `ARGUS_SEARCH_BACKEND` は要らない（`tantivy` を渡すと serve は起動しない。[構成 §6](architecture.md#6-tantivy-の現状)）。
 
 ## 1. 原則
 
@@ -33,23 +35,24 @@ Argus を Docker Compose で配備し、更新し、戻し、守り、見張る�
 
 | サービス | 起動 | 実行ユーザー | ネットワーク | 停止の猶予 |
 | --- | --- | --- | --- | --- |
-| `ingest` | 常時 | 23101:23101 | relay、metrics | 60 秒（自分の上限 45 秒） |
+| `ingest` | 常時 | 23101:23101 | relay、search、metrics | 60 秒（自分の上限 45 秒） |
 | `serve` | 常時 | 23102:23102 | backend、edge、search、metrics、upstream | 30 秒（自分の上限 20 秒） |
 | `opensearch` | `--profile search` | イメージの既定 | search | 60 秒 |
-| `argus-mirror` | `--profile search` | 23103:23103 | search、metrics | 60 秒 |
 | `backfill` | `--profile night` の一回限り | 23101:23101 | relay | 60 秒 |
+| `events-migrate` | `--profile migrate` の一回限り（R3 の変換） | 23101:23101 | なし | 60 秒 |
 
 どのサービスも capability を持たず、`no-new-privileges`、`ipc: private`、`init: true`。ログは
-json-file（10 MB × 3）。Argus の 4 つはルートファイルシステムも読み取り専用。spool のファイルは
+json-file（10 MB × 3）。Argus のサービスはルートファイルシステムも読み取り専用。spool のファイルは
 モード 0600 で作るので、ingest と backfill は同じ UID を使い、backfill は spool だけをマウントする。
 
 再起動の扱い:
 
 - **ingest**: 起動のたびに `meta.redb` の閉じ方を確かめ、きれいに閉じていなければ写しの全検査を
   経て開く。バックアップ用ボリュームがマウントされていない（marker が読めない）と起動しない
-  （`ArgusIngestStopped`）。マウントしてから `docker compose up -d ingest`。
+  （`ArgusIngestStopped`）。マウントしてから `docker compose up -d ingest`。ingest の中の mirror
+  （events.redb から OpenSearch への写し）は OpenSearch が応答しなくても ingest を止めず、最大 30 秒
+  間隔で再試行する。mirror のスレッドが落ちたら ingest が作り直す（`argus_mirror_restarts_total`）。
 - **serve**: 状態を持たないので、いつ起動し直してもよい。設定が不正なら起動せず、理由がログに出る。
-- **argus-mirror**: OpenSearch が応答しなくても終わらずに待つ（最大 30 秒間隔で再試行）。順序は問わない。
 
 ### 2.2 ネットワーク
 
@@ -58,8 +61,8 @@ json-file（10 MB × 3）。Argus の 4 つはルートファイルシステム�
 | relay | 外部（`ARGUS_RELAY_NETWORK`） | ingest、backfill、取り込み元のリレー | 取り込み |
 | edge | 外部（`ARGUS_EDGE_NETWORK`）、外へ出られる | serve | NIP-05 の外向き通信。serve の既定の経路 |
 | backend | 外部（`ARGUS_BACKEND_NETWORK`）、internal | 前段のリバースプロキシ、serve | 公開の HTTP（8080）と WebSocket（8081） |
-| search | Compose が作る、internal、ホストのアドレスなし（`isolated`） | serve、OpenSearch、argus-mirror | 検索と写し |
-| metrics | Compose が作る、internal | ingest、serve、argus-mirror | 指標の scrape。ホストはゲートウェイのアドレスを持つ |
+| search | Compose が作る、internal、ホストのアドレスなし（`isolated`） | serve、OpenSearch、ingest | 検索と写し |
+| metrics | Compose が作る、internal | ingest、serve | 指標の scrape。ホストはゲートウェイのアドレスを持つ |
 | upstream | Compose が作る（固定の名前 `ARGUS_UPSTREAM_NETWORK`）、internal、`isolated` | serve、入口の背後のリレー | 入口の中継 |
 
 - backend に参加するのは前段のリバースプロキシと serve だけにする。edge・upstream を serve と共有する
@@ -102,10 +105,9 @@ json-file（10 MB × 3）。Argus の 4 つはルートファイルシステム�
 | `argus.toml` | 全サービス（読み取り専用） | `deploy/argus.toml` を元にした設定 |
 | `resolver.conf` | serve（`/etc/resolv.conf`） | `nameserver <ARGUS_RESOLVER_IP>` |
 | `policy/denylist.json` | ingest（読み取り専用） | 拒否リスト |
-| `state/` | ingest（読み書き） | `meta.redb`、作業索引、spool、指標と検査の記録 |
-| `state/snapshots/` | serve、argus-mirror（読み取り専用） | 公開した世代 |
+| `state/` | ingest（読み書き） | `events.redb`（イベントの正本）、`meta.redb`、`journal-archive/`（確定の記録の保管）、spool、指標と検査の記録 |
 | `opensearch/` | `docker compose build` | `deploy/opensearch/`（OpenSearch のイメージ、`watch.sh`） |
-| `ARGUS_BACKUP_DIR` | ingest | 別ボリュームの上の日次の書き出し。marker `.argus-backup-volume` |
+| `ARGUS_BACKUP_DIR` | ingest | 別ボリュームの上の日次の書き出しと events.redb の日次の写し（`events/`、2 つ）。marker `.argus-backup-volume` |
 
 名前付きボリュームは `opensearch-data`（OpenSearch の索引）だけ。`docker compose down` は
 コンテナとネットワークを消すが、`state/` と `opensearch-data` は残る。
@@ -123,14 +125,17 @@ df -h "$(docker info --format '{{.DockerRootDir}}')"
 ip route                                        # .env のアドレスの範囲と重ならないこと
 ```
 
-- **メモリ**: 上限は ingest 4 GiB、serve 8 GiB、OpenSearch 2.5 GiB（ヒープ 1 GiB）、argus-mirror
-  2 GiB。OpenSearch のコンテナはヒープに加えて索引の大きさに応じたメモリを使い、温まった状態では
+- **メモリ**: 上限は ingest 6 GiB（mirror と events.redb の日次の写しを含む）、serve 8 GiB、OpenSearch
+  2.5 GiB（ヒープ 1 GiB）、一回限りの events-migrate 8 GiB。OpenSearch のコンテナはヒープに加えて索引の大きさに応じたメモリを使い、温まった状態では
   索引の大部分がページキャッシュに載る。上限に近づいていないかを §8.3 の見張りで確かめる。
-- **ディスク**: OpenSearch の索引は 100 万件あたり約 0.5〜0.6 GB（流し込みの直後はもう少し大きく、背景の
-  マージで縮む）。作り直し（[§6.7](#67-opensearch-の索引を作り直す)）の間は索引が 2 つになる。空きが
-  10 GB を切ると OpenSearch の索引が読み取り専用になる（`opensearch/opensearch.yml`）。
-- **Argus の状態ディスク**: argus-mirror は OpenSearch に書けない間も読みかけの世代を開いたままにする
-  ので、最大で作業索引 1 つ分ほど余計に使う（失敗が 30 分続くと手放す）。
+- **ディスク**: OpenSearch の索引（mapping の版 4、原本を `_source` に持つ）は 100 万件あたり約 0.75 GB。
+  流し込みの間とその直後は背景のマージが終わるまで一時的に約 1.7 倍になる（100 万件あたり最大約 1.3 GB）。作り直し（[§6.7](#67-opensearch-の索引を作り直す)）の間は古い索引と新しい索引の 2 つが載り、古い索引は
+  別名を切り替えた後に消える。空きが 10 GB を切ると OpenSearch の索引が読み取り専用になる
+  （`opensearch/opensearch.yml`）ので、作り直しの前に「新しい索引の最大（100 万件あたり約 1.3 GB）+ 10 GB」
+  以上の空きを確かめる。
+- **Argus の状態ディスク**: `state/` には events.redb（100 万件あたり約 1 GiB）、meta.redb、ジャーナルの保管
+  （`journal-archive/`、`journal_archive_max_bytes` を超えると写しを早めて縮める）が載る。バックアップ用
+  ボリュームには events.redb の写しが 2 つ（events.redb の約 2 倍）と日次の書き出しが載る。
 - **外部ネットワーク**: relay・edge・backend があり、取り込み元のリレーの名前が relay で引けること、
   backend に前段のプロキシだけが参加していることを `docker network inspect` で確かめる。
 
@@ -142,7 +147,6 @@ ip route                                        # .env のアドレスの範囲�
 
 ```sh
 install -d -o 23101 -g 23101 -m 0750 state state/spool
-install -d -o 23101 -g 23101 -m 0755 state/snapshots
 install -d -o root -g 23101 -m 0750 policy
 mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
   install -d -o 23101 -g 23101 -m 0750 "$ARGUS_BACKUP_DIR" &&
@@ -170,7 +174,6 @@ mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
   ARGUS_SERVE_EDGE_IP=<edge での serve のアドレス>
   ARGUS_RESOLVER_IP=<管理済みの resolver の IPv4>
   ARGUS_NIP05_DENY_CIDRS=<ホストのすべての公開アドレスと自組織の公開の範囲>
-  ARGUS_SEARCH_BACKEND=opensearch
   ARGUS_OPENSEARCH_IMAGE=argus-opensearch:3.5.0-sudachi
   ```
 
@@ -225,56 +228,64 @@ mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
   読み終えた範囲を NEG で確かめ直し（`history_recheck_started`・`history_rechecked`）、続きから読む。
 - 終わらない、同じ所で止まるときは [§9.4](#94-起動時の-kind-5-の履歴が進まない)。
 
-### 3.6 OpenSearch と argus-mirror を起動して索引を作る
+### 3.6 OpenSearch を起動して索引を作る（ingest の中の mirror）
+
+R3 から OpenSearch への写し（mirror）は ingest のスレッドで、events.redb の確定を順に索引へ書く。
+別のサービスは無い。ingest は `ARGUS_OPENSEARCH_URL` を Compose から受け取るので、`[opensearch] mirror`
+が既定の `auto` なら写す（[設定 §1.4](configuration.md#14-opensearch)）。OpenSearch が無い間も ingest は
+動き続け、mirror は最大 30 秒間隔で再試行する。
 
 流し込みはディスクと CPU を使う。利用の少ない時間帯に、最初は控えめな速さで始める（`.env` の
-`ARGUS_MIRROR_*`、[設定 §3.3](configuration.md#33-argus-mirror-の書き込みの速さ)。たとえば
+`ARGUS_MIRROR_*`、[設定 §3.3](configuration.md#33-mirror-の書き込みの速さ)。たとえば
 `ARGUS_MIRROR_BULK_CONCURRENCY=2`、`ARGUS_MIRROR_BUILDERS=2`、`ARGUS_MIRROR_MAX_DOCS_PER_SEC=2000`）。
 既定値は OpenSearch 4 CPU・ヒープ 1 GiB で拒否・breaker の作動・old GC が出ない程度の速さ。リソースの見張り（[§8.3](#83-opensearch-とホストの資源)）を先に動かしておく。
 
 ```sh
 docker compose --profile search up -d opensearch
 docker compose --profile search ps opensearch        # healthy になるまで待つ
-docker compose --profile search up -d argus-mirror
-docker compose --profile search logs -f argus-mirror
+docker compose logs -f ingest | grep -E 'mirror|indexing'
 ```
 
-- argus-mirror は索引が無ければ作り、現行の世代全体を流し込む。進み具合は `indexing`（`done`/`total`）、
-  終わりは `backfill complete` か `mirror: alias swapped to <索引名>`。
-- 止めるときは `docker compose --profile search stop argus-mirror`（負荷が残るなら `opensearch` も）。
-  再開は起動し直すだけ（`mirror: resuming fill of <索引名> from seq <番号>`。進み具合は 50,000 件ごとに
-  記録するので、最大 50,000 件を送り直す）。
-- 速さを変えるときは `.env` を直して `docker compose --profile search up -d argus-mirror`（`restart` では
-  `.env` の変更が反映されない）。
-- 止めていた間に写した世代が消えていれば、追いついた後に ID の突き合わせ（`ids reconciled`）が走る。
+- mirror は索引が無ければ作り、events.redb の全体を流し込む。進み具合は `indexing`（`done`/`total`）、
+  終わりは `mirror: alias swapped to <索引名>`。
+- 止めずに再開できる: ingest を止めると mirror も止まり、次の起動で続きから流す（`mirror: resuming fill of
+  <索引名> from seq <番号>`。進み具合は 50,000 件ごとに記録するので、最大 50,000 件を送り直す）。
+- 速さを変えるときは `.env` を直して `docker compose up -d ingest`（`restart` では `.env` の変更が
+  反映されない）。ingest の停止は [§5.1](#51-ingest-を止める) のとおり。
+- mirror が `gone_retention_days`（既定 7 日）より長く止まっていると、削除の記録が掃除された後なので、
+  追いついた後に ID の突き合わせ（`mirror: reconcile after outage`、`ids reconciled`）が走る。
 
 **写し終えたことを確かめる。**
 
 ```sh
-# Argus 側: 公開中の世代の文書数
+# Argus 側: events.redb の文書数と、確定した batch
 awk '/^argus_index_docs/ { s += $2 } END { print s }' state/ingest.prom
+grep '^argus_ingest_batch ' state/ingest.prom
 # OpenSearch 側
 docker compose --profile search exec opensearch curl -s 'http://127.0.0.1:9200/argus-events/_count'
-# mirror が写し終えた位置と、Argus の現行世代
+# mirror が写し終えた位置（state）と、ingest が確定した位置（source）
 docker compose --profile search exec opensearch \
   curl -s 'http://127.0.0.1:9200/argus-mirror-state/_doc/state'
-cat state/snapshots/CURRENT
+docker compose --profile search exec opensearch \
+  curl -s 'http://127.0.0.1:9200/argus-mirror-state/_doc/source'
 ```
 
-`argus_mirror_lag_seconds` が 5 以下で安定し、`argus_mirror_rejected_total` が 0 で、件数の差が
-取り込み中の分（直近の数世代）で説明できれば合格。何度か測って差が広がり続けたり固定で残ったり
-するなら、検索を公開しない（[§6.7](#67-opensearch-の索引を作り直す)）。
+ingest の `/metrics`（metrics ネットワーク、ポート 9091）の `argus_mirror_lag_seconds` が 5 以下で安定し、
+`argus_mirror_lag_generations` が 0 で、`argus_mirror_rejected_total` が 0 で、件数の差が取り込み中の分で
+説明できれば合格。何度か測って差が広がり続けたり固定で残ったりするなら、検索を公開せず、ID の
+突き合わせを頼む（[§6.7](#67-opensearch-の索引を作り直す)）。
 
 ### 3.7 serve を起動して直接確かめる
 
 ```sh
-grep '^ARGUS_SEARCH_BACKEND=opensearch$' .env
 docker compose config -q && docker compose up -d --no-deps serve
 docker compose ps serve
 ```
 
-最初の世代を読むまで `argus_serve_reader_available` は 0 で、healthcheck は `starting`（猶予の後は
-`unhealthy`）。ingest が最初の世代を公開した後に 1 と `healthy` になることを確かめる。
+mirror の state（`argus-mirror-state/_doc/state`）と mapping 4 以上の events の索引を読むまで
+`argus_serve_search_available` は 0 で、healthcheck は `starting`（猶予の後は `unhealthy`）。ingest の mirror が
+索引を作った後に 1 と `healthy` になることを確かめる。索引の mapping が 4 より古いと serve は
+`phase="search_index_too_old"` を記録して 503 `search_unavailable` で答える（[§6.7](#67-opensearch-の索引を作り直す)）。
 
 serve への直接の確認は、serve のネットワーク名前空間に一回限りの curl のコンテナ（`$CURL_IMAGE`、
 digest で固定）を加えて行う。
@@ -311,7 +322,7 @@ cat state/spool/backfill.prom
 ```
 
 - `backfill spool published` の `written`・`rejected`・`malformed`、spool の消化、
-  `argus_ingest_spool_pending`、`CURRENT` を突き合わせて窓ごとに記録し、成功した窓は流し直さない
+  `argus_ingest_spool_pending`、`argus_ingest_batch` を突き合わせて窓ごとに記録し、成功した窓は流し直さない
   （取り込みは冪等だが上流の負荷が増える）。
 - COUNT の事前の上限は 25 万、NEG は 50 万、1 回の呼び出しの予算は 900 秒。超えた・時間切れ・無応答の
   窓は境界を半分に分ける。最初は短い窓で、上流の遅延と spool の消化の速さを見て調整する。
@@ -364,24 +375,25 @@ cat state/spool/backfill.prom
 
 | したいこと | コマンド |
 | --- | --- |
-| 状態 | `docker compose --profile search ps`、`docker compose logs --since 20m ingest serve argus-mirror` |
+| 状態 | `docker compose --profile search ps`、`docker compose logs --since 20m ingest serve` |
 | 指標を見る | ホストから `curl -fsS http://<ARGUS_INGEST_METRICS_IP>:9091/metrics` など（[§8.1](#81-指標の口)） |
 | serve の再起動・更新 | [§5.3](#53-serve-を再起動更新する) |
 | ingest の更新 | [§5.2](#52-ingest-を更新する) |
 | 週次の検査を今すぐ | `just meta-check` の後に `docker compose up -d ingest` |
 | 全体を止める | `docker compose --profile search stop`（ingest は 60 秒の猶予で止まる） |
 
-**ホストの再起動。** Docker が `unless-stopped` のコンテナ（ingest、serve、OpenSearch、argus-mirror）を
-順序なしで起動する。serve は最初の世代を読めば healthy、ingest は marker を確かめて `meta.redb` を開く
-（きれいに閉じていれば速い経路、電源断などなら全検査の経路で数分）、argus-mirror は OpenSearch を
+**ホストの再起動。** Docker が `unless-stopped` のコンテナ（ingest、serve、OpenSearch）を
+順序なしで起動する。serve は OpenSearch の mirror の state を読めば healthy、ingest は marker を確かめて `meta.redb` を開く
+（きれいに閉じていれば速い経路、電源断などなら全検査の経路で数分）。ingest の中の mirror は OpenSearch を
 待ってから追従を続ける。確かめる:
 
 ```sh
-docker compose --profile search ps          # 4 つとも Up (healthy)
+docker compose --profile search ps          # 3 つとも Up (healthy)
 docker compose logs --since 15m ingest | grep -E '"phase":"(meta_validate_[a-z]+|writer_ready)"'
 ```
 
-ingest と serve は互いのプロセスに依存せず、公開世代だけでつながるので、どちらの順で起動し直してもよい。
+ingest と serve は互いのプロセスに依存せず、OpenSearch の索引と mirror の state だけでつながるので、どちらの順で
+起動し直してもよい。ingest が止まっている間も検索と live の購読は答え続ける（新しい投稿は出ない）。
 
 ## 5. 更新と戻し
 
@@ -392,7 +404,8 @@ ingest と serve は互いのプロセスに依存せず、公開世代だけで
 
 - **止まり方**: SIGTERM で、作りかけのバッチを次のバッチの境目で終え、照合中の窓を「未完了」として
   捨て（チェックポイントとソースの位置は確定していないデータを越えない）、`meta.redb` をきれいに閉じて
-  終了コード 0。確定したものはすべて公開済み。spool は消化位置から再開する。上流への待ち（レート、
+  終了コード 0。確定したものはすべて events.redb にある。mirror には `mirror_drain_seconds`（既定 15 秒）だけ
+  残りの確定を書かせ、書けなかった分は次の起動で書く。spool は消化位置から再開する。上流への待ち（レート、
   COUNT、NEG、取り寄せ）は 25 ms 以内に理由 `shutdown` で終わる。ログは `shutdown_started`、
   `meta_close_started`、`meta_close_finished`、`shutdown_finished` の順。
 - **上限**: 全体を `shutdown_seconds`（既定 45 秒）で区切る。超えると `shutdown_timeout`
@@ -479,10 +492,12 @@ docker compose up -d --no-deps serve
 - 止まり方: 公開の待ち受けをすぐ閉じ（前段からは 502・503、WebSocket の接続の失敗）、処理中の HTTP を
   終え、すべての WebSocket を Close 1001（`server shutting down`）で閉じて、終了コード 0。上限
   `shutdown_seconds`（既定 20 秒）を超えたら `shutdown_timeout` で 1。
-- 起動の後に `Argus serve listening` と `argus_serve_reader_available 1` を確かめる。live の購読は
+- 起動の後に `Argus serve listening` と `argus_serve_search_available 1` を確かめる。live の購読は
   クライアントが送り直して続く。発行済みのカーソルは使えなくなる（409 `cursor_expired`）。
 - `compose.yaml` を置き換えた後に、サービス名を付けない `docker compose up -d` を実行しない。serve の定義が
   変われば serve が、`ARGUS_IMAGE` が変われば ingest も作り直される。対象のサービス名を指定する。
+  serve だけを別のイメージにするときは `.env` の `ARGUS_SERVE_IMAGE` を使う（空なら `ARGUS_IMAGE`）。戻すときは
+  [§5.6](#56-戻す)。
 
 ### 5.4 起動時の kind 5 の確認を速める
 
@@ -502,16 +517,15 @@ docker compose up -d --no-deps serve
 - 有効・無効の切り替えは設定を書き換えて ingest を作り直す（起動時にだけ読む）。この行を持つ設定で、
   このキーを知らない古いイメージへ戻さない（先に行を外す）。
 
-### 5.5 OpenSearch と argus-mirror
+### 5.5 OpenSearch と mirror
 
-- **argus-mirror の更新**: Argus のイメージ（`ARGUS_IMAGE`）を替えて
-  `docker compose --profile search up -d --no-deps argus-mirror`。mapping の版が変わるリリースでは、
-  起動すると索引の作り直しが始まる（[§6.7](#67-opensearch-の索引を作り直す)）。作り直しの間は検索が
-  古い索引で答え、live の REQ が断られることがあるので、利用の少ない時間帯に行う。
+- **mirror の更新**: mirror は ingest の一部なので、ingest の更新（[§5.2](#52-ingest-を更新する)）と同じ。
+  mapping の版が変わるリリースでは、起動すると索引の作り直しが始まる（[§6.7](#67-opensearch-の索引を作り直す)）。
+  作り直しの間は検索が古い索引で答え、live の REQ が断られることがあるので、利用の少ない時間帯に行う。
 - **OpenSearch のヒープ**: `.env` の `ARGUS_OPENSEARCH_HEAP` と `ARGUS_OPENSEARCH_MEM_LIMIT` を組で
   替え（`1g`/`2560m`、`2g`/`3584m`、`4g`/`5632m`。上限はヒープ + 1.5 GiB）、
   `docker compose --profile search up -d --no-deps opensearch`。作り直す間、検索は 503
-  `search_unavailable` になり、mirror は待つ。
+  `search_unavailable` になり、mirror は待つ（ingest は止まらない）。
 - **OpenSearch のイメージ**: `deploy/opensearch/` を更新してビルドし、`ARGUS_OPENSEARCH_IMAGE` を替えて
   同じく作り直す。
 - アラート `deploy/alloy/opensearch-alerts.yaml` は、計画した停止の間は抑える。
@@ -520,12 +534,61 @@ docker compose up -d --no-deps serve
 
 - **イメージを戻す**: 戻す版が知らない設定のキー（新しく足したもの）を先に `argus.toml` から外し、
   `.env` の `ARGUS_IMAGE` を前の digest にして、ingest は [§5.1](#51-ingest-を止める) の手順で止めてから、
-  serve はそのまま作り直す。argus-mirror も `ARGUS_IMAGE` を使うので、前の版が同じ mapping の版を
-  知っていることを確かめる。
+  serve はそのまま作り直す。前の版が今の mapping の版を知らなければ、前の版の mirror は起動すると索引を
+  自分の版で作り直す（[§6.7](#67-opensearch-の索引を作り直す)。その間のディスクと検索への影響も同じ）。
+- **R3 より前（作業索引の ingest と別の argus-mirror）へ戻す**: イメージだけでは戻らない。`compose.yaml`
+  と `.env`（`ARGUS_MIRROR_IMAGE` などを含む）を R3 の更新の前の写しに戻す。
+  - R3 の ingest が最初のバッチを確定する前なら、`state/index` と `meta.redb` は変換の前のままなので、
+    前の版の ingest と argus-mirror を起動するだけ（`state/events.redb` は退避して残す）。
+  - 確定した後は、`meta.redb` が作業索引より先にいる。R3 の更新の直前（変換の前）の日次の書き出し
+    （[§5.7](#57-r3-へ移るevents-migrate) の手順 2 で `pre-r3/` に複製したもの）で前の版の `--restore-meta` をし
+    （[§6.5](#65-メタデータを復元する)。パスは `/var/backups/argus/pre-r3/<file>`）、作業索引に戻す。
+    `state/events.redb` は退避しておく（前の版は読まない）。R3 で取り込んだ分は
+    上流の取り直し（再接続の窓と月次の照合）で戻り、前の版の argus-mirror は索引の位置の後退を見て
+    OpenSearch の索引を作り直す。`state/index` と `state/snapshots` は R4 まで消さない。
 - **書式**: 前の版が今の `meta.redb` の schema と `state/reconcile-schedule` の書式を読めることを確かめる。
   schema 2 から schema 1 へは `meta-migrate` で残した古いファイルか、schema 1 の書き出しからの
   `--restore-meta` でしか戻れない。
-- 別の系列（`store_id`）の snapshots に切り替えるときは serve を起動し直す。カーソルは再起動で失効する。
+- 別の系列（`store_id`）に切り替えると、serve は mirror の state の `store_id` の変化を見て live の購読を閉じる。カーソルは再起動で失効する。
+
+### 5.7 R3 へ移る（events-migrate）
+
+作業索引（tantivy）を events.redb に一度だけ変換する。`store_id` と `seq` を引き継ぐので、OpenSearch の
+索引は作り直さない。夜間枠に、ingest を止めて行う（止めている間も検索と live は答える。新しい投稿は
+再接続の窓の取り戻しで拾う）。
+
+1. 前の版のイメージで `just meta-check`（ingest を止めて `meta.redb` を検査する）。0 で終わること。
+   `meta.redb` が schema 1 なら先に `meta-migrate`（[§5.2](#52-ingest-を更新する)）。
+2. 日次の書き出しを一つ取ってあること（[§6.3](#63-日次の書き出し)）を確かめ、その世代（データと manifest）を
+   `ARGUS_BACKUP_DIR/pre-r3/` に複製する（`cp -p`、所有者 23101:23101。戻しに使う。同じ UTC 日に R3 の ingest が
+   書き出すと、保持の規則がその日の世代を置き換えるので、元の場所のものは残らないことがある）。`state/` に
+   events.redb と作業の一時ファイルぶん（作業索引の約 2 倍）、バックアップ用ボリュームに events.redb の
+   写し 1 つぶんの空きがあることを確かめる。
+3. argus-mirror が ingest の最後の確定まで写したこと（`argus_mirror_lag_generations` が 0）を確かめ、
+   前の `compose.yaml` のまま argus-mirror を止めて消す（`docker compose --profile search rm -sf argus-mirror`。
+   OpenSearch は動かしたまま。追いつく前に消しても R3 の mirror が ID の突き合わせで埋めるが、そのぶん遅い）。それから `compose.yaml` を R3 のものにし（`argus-mirror` のサービスが無くなり、
+   ingest が search ネットワークに入る）、`.env` の `ARGUS_IMAGE` を R3 の digest にし、`ARGUS_MIRROR_IMAGE` を消す。
+4. 変換する（ネットワークなし、メモリ 8 GiB、CPU 6 の一回限りのコンテナ）:
+
+   ```sh
+   docker compose --profile migrate run --rm events-migrate
+   ```
+
+   読み、書き、照合（件数、`max_seq`・`batch`・`store_id`、1 万件の標本の内容、ソースごとの件数、redb の
+   整合性）を終えてから `events.redb` を置き、最初の写しをバックアップ用ボリュームの `events/` に取る。
+   照合に失敗すると終了コード 1 で何も残さない（作りかけの events.redb と一時ファイルも消す）。写しだけに失敗すると終了コード 2（events.redb は残る）で、
+   写しが取れるまで先へ進まない（`--copy-only` で写しだけを取り直す）。
+5. ingest を起動する（`docker compose up -d --no-deps ingest`）。ログで `writer_ready` と mirror の
+   `mirror started` を確かめ、ID の突き合わせを一度頼む:
+
+   ```sh
+   docker compose exec ingest argus mirror --reconcile
+   docker compose logs -f ingest | grep -E 'ids reconciled|mirror request done'
+   ```
+
+   `ids reconciled missing=0 extra=0` なら変換と索引は一致している。
+6. 検索、live の購読、`argus_mirror_lag_seconds`、`argus_ingest_events_copy_last_success_timestamp_seconds`
+   を確かめる。`state/index` と `state/snapshots` は R4 まで残す（戻しに使う）。
 
 ## 6. 検査・書き出し・復元
 
@@ -546,10 +609,10 @@ docker compose up -d --no-deps serve
 - **時間**: 夜間枠の始まりから `start_delay_seconds`（既定 5 分）後から、終わりの `margin_seconds`（既定
   90 分）前までに 1 回。月次の照合と同じ夜間枠を使い、止めた窓は再起動の後にやり直す。窓の中で ingest が
   動いていなければその週は飛ばす（成功の時刻は進まず、見逃しのアラートになる）。
-- **影響**: 止まっている間（要求から `writer_ready` まで）は新しい投稿の公開が遅れるだけで、serve は
-  最後の世代で答え続ける。検査は `meta.redb` の約 3 倍を読み書きする（時間はディスクの速さと `meta.redb` の大きさで決まる）。
+- **影響**: 止まっている間（要求から `writer_ready` まで）は新しい投稿の反映が遅れるだけで、serve は
+  OpenSearch の索引で答え続ける。検査は `meta.redb` の約 3 倍を読み書きする（時間はディスクの速さと `meta.redb` の大きさで決まる）。
   `argus_maintenance_meta_check_in_progress` が 1 の間は、最長 30 分だけ `ArgusIngestStopped`・
-  `ArgusLastEventOld`・`ArgusReaderOld` を抑え、healthcheck も healthy のままにする。
+  `ArgusLastEventOld` を抑え、healthcheck も healthy のままにする。
 - **途中で止まった検査**（`docker compose stop`、ホストの停止）は次の起動で失敗（`reason: interrupted`）と
   して数え、やり直さない。
 - **指標**: `argus_maintenance_meta_check_*`（回数、失敗、最後の成功・実行の時刻、結果、時間、
@@ -619,11 +682,12 @@ sha256 を比べてから manifest を送り、すべての送信に成功した
 自動の再起動で安全モードを解除しない。
 
 1. 必要なら公開を閉じる（[§9.1](#91-緊急に公開を閉じる)）。ingest を止め、データとバックアップを退避する。
-2. 使う世代を新しい順に選ぶ。manifest の `store_id` が作業索引の値と一致し、`batch` が作業索引の batch
-   以下であること。
+2. 使う世代を新しい順に選ぶ。manifest の `store_id` が events.redb の値と一致し、`batch` が events.redb の
+   batch 以下であること（events.redb の値は events.redb の写しの manifest か、止まる前の
+   `argus_ingest_batch` で見る）。
 
    ```sh
-   jq '.payload | fromjson | {store_id, batch}' state/index/meta.json
+   jq '{store_id, batch}' "$ARGUS_BACKUP_DIR/events/$(ls "$ARGUS_BACKUP_DIR/events" | grep '^events-.*\.json$' | sort | tail -n 1)"
    jq . "$ARGUS_BACKUP_DIR/$MANIFEST"
    (cd "$ARGUS_BACKUP_DIR" && echo "$(jq -r .sha256 "$MANIFEST")  $(jq -r .file "$MANIFEST")" | sha256sum --check)
    ```
@@ -638,8 +702,8 @@ sha256 を比べてから manifest を送り、すべての送信に成功した
    ```
 
 4. 常駐の ingest を夜間枠で起動する（kind 5 を取り直す）。復旧のログ、安全モードの解除、kind 5 の
-   照合し直し、`CURRENT` と検索を確かめる。OpenSearch の索引は自動の検知に頼らず、
-   [§6.7](#67-opensearch-の索引を作り直す) の手順で作り直す。
+   照合し直し、`argus_ingest_batch` と検索を確かめる。OpenSearch の索引は ID の突き合わせ
+   （[§6.7](#67-opensearch-の索引を作り直す) の `mirror --reconcile`）で確かめる。
 
 - `batch` が 0 で `rows` がすべて 0 の初期の書き出しには墓標の履歴が無い。kind 5 の取り直しと、上流に
   残っていない削除の照合を公開の前に行う。
@@ -650,72 +714,97 @@ sha256 を比べてから manifest を送り、すべての送信に成功した
   触れない）に取り出し、`chown 23101:23101`、sha256 を確かめてから、そのパスで同じく復元する。媒体を
   作り直した場合は先に marker を置く（[§3.2](#32-ディレクトリとバックアップ用ボリューム)）。
 
-### 6.6 作業索引を失ったとき
+### 6.6 events.redb を失ったとき
 
-1. 公開を閉じ、ingest と serve を止め、`meta.redb`・残っている snapshots・書き出しを退避する。
-2. `CURRENT` が指す完全な世代が残っていれば、壊れた `state/index` を退避し、世代の内容を独立した作業索引
-   として複製する（ハードリンクは使わない。ingest の書き込みが世代にも及ぶため）。
+ingest は UTC の 1 日に 1 回、events.redb の写しを `ARGUS_BACKUP_DIR/events/` に取る（`events-<日番号>-<batch>.redb`
+と manifest `events-<日番号>-<batch>.json`、日番号は UNIX 時刻の日数 8 桁、batch は 20 桁。新しい 2 つを残す）。確定のたびに、その確定の記録（ジャーナル）を
+`state/journal-archive/` に追記してから `meta.redb` から消す。写しにジャーナルの保管を足せば、失った時点の
+events.redb に戻る。
+
+- **写しの指標とアラート**: `argus_ingest_events_copy_last_success_timestamp_seconds`、
+  `argus_ingest_events_copy_failures_total`（停止の要求で中断した写しは数えない。`ArgusEventsCopyStale`: 36 時間成功が無い）。保管は
+  `argus_ingest_journal_archive_bytes`、`argus_ingest_journal_archive_failures_total`、
+  `argus_ingest_journal_archive_gap`（`ArgusJournalArchiveLarge`）。保管が `journal_archive_max_bytes` を超えると、
+  最新の写しが 1 時間より古ければ日次を待たずに写しを取り、古い保管を消す。保管の書き込みに失敗しても
+  取り込みは止まらない（記録は `meta.redb` に残り、1 分後からの確定で書き直す）。
+- **写しは事後に検査する**: 写しは redb の整合性の検査と sha256 を済ませてから manifest を置く。manifest の
+  無い写しと `.events-*.tmp` は作りかけで、次の写しが始めに消す（失敗した写しは自分の `.tmp` を消す）。
+
+**戻す（S7）。**
+
+1. 公開を閉じる必要は無い（serve は OpenSearch で答え続ける）。ingest を止め、壊れた `state/events.redb` を
+   退避する（`mv state/events.redb state/events.redb.broken`）。
+2. 新しい写しから戻す。`--restore-events` は sha256、redb の整合性、`store_id`（`meta.redb` の値）を確かめ、
+   写しを置いてからジャーナルの保管と `meta.redb` の未消化の記録を順に再生して終わる。
 
    ```sh
-   (
-     set -e
-     test ! -e state/index && test ! -L state/index || exit 1
-     generation=$(cat state/snapshots/CURRENT)
-     case "$generation" in ''|*[!0-9]*) exit 1 ;; esac
-     snapshot="state/snapshots/$generation"
-     test -f "$snapshot/meta.json"
-     work=$(mktemp -d state/.index-rebuild.XXXXXX)
-     cp -R -- "$snapshot/." "$work/"
-     chown -R 23101:23101 "$work"
-     chmod -R u+rwX "$work"
-     chmod 0755 "$work"
-     mv -T -- "$work" state/index
-   )
+   ls "$ARGUS_BACKUP_DIR/events/"
+   docker compose run --rm -T --no-deps ingest ingest --once \
+     --restore-events "/var/backups/argus/events/events-<日番号>-<batch>.json"
+   docker compose up -d --no-deps ingest
    ```
 
-3. ingest を夜間枠の条件で起動し、`writer_ready`、安全モードの解除、ジャーナルの再生を確かめる。
-4. 作業索引とすべての世代を失った場合は、空のデータ領域から始める（kind 5 の全履歴を先に取り直し、
+3. 新しい写しが使えない（壊れている、保管にその後の記録が欠けている）と拒否する。古い方の写しで同じく
+   戻す。保管は古い方の写しより後の記録を残しているので、どちらからでも同じ位置まで戻る。
+4. 両方とも使えなければ、判断を記録したうえで空のデータ領域から始める（kind 5 の全履歴を先に取り直し、
    backfill で全件を流す）。上流に残っていない削除の記録がある場合は、墓標の引き継ぎ方を決めるまで
-   公開しない。新しいストアは `store_id` が変わるので、argus-mirror が OpenSearch の索引を作り直す。
+   公開しない。新しいストアは `store_id` が変わるので、mirror が OpenSearch の索引を作り直す。
+
+起動の後の mirror は、写しと同じ `store_id` と、OpenSearch の state 以上の位置を見て、そのまま続きから写す。
+
+**`state/` を丸ごと失ったとき**（バックアップ用ボリュームは無事）。`--restore-events` は `meta.redb` の
+`store_id` を、`--restore-meta` は events.redb を前提にするので、順に置く: 新しい写しの `.redb` を
+`state/events.redb` として手で置き（manifest の sha256 を `sha256sum` で確かめ、`chown 23101:23101`）、
+[§6.5](#65-メタデータを復元する) の手順 3 で `meta.redb` を復元する。書き出しは、manifest の `batch` が写しの
+`batch` 以下のうち最も新しいものを使う（写しより新しい書き出しは「does not match the working index」で
+拒否される。失敗した復元は `SAFE_MODE` を残すので、正しい組で復元し直す）。写しより後の確定はジャーナルの保管とともに
+失われているので、backfill と kind 5 の取り直しで埋め、mirror の突き合わせ（[§6.7](#67-opensearch-の索引を作り直す)）で
+索引を合わせる。
 
 **Unicode の表の更新。** `unicode-normalization`・`unicode-segmentation`・`unicode-script` の固定版と
 `rust-toolchain.toml` の Rust が正規化・分割・引用の畳み込みを決める。どれかを上げて `argus-text` の
-`unicode_tables_are_pinned` が落ちたら、`argus_index::SCHEMA_VERSION` を上げて作り直す（上の 4 と同じ
-全件の取り込み）。
+`unicode_tables_are_pinned` が落ちたら、OpenSearch の mapping の版を上げて索引を作り直す
+（[§6.7](#67-opensearch-の索引を作り直す)）。
 
 ### 6.7 OpenSearch の索引を作り直す
 
-**自動。** 次の場合、argus-mirror は操作なしで次の版の索引（`argus-events-v<N>`）を作る:
+**自動。** 次の場合、ingest の mirror は操作なしで次の版の索引（`argus-events-v<N>`）を作る:
 ストアが入れ替わった（`store_id` の変化）、過去に戻った、mapping の版が変わった。開始は
 `mirror: rebuild <理由> into <索引名>`、完了は `mirror: alias swapped to <索引名>`。追いつくまで別名
 `argus-events` は古い索引を指し、付け替えた後に古い索引を消す。途中で止めても続きから。
 
 その間の影響: 検索は古い索引の内容で答える（新しい投稿が出ない。ストアが入れ替わった場合は結果が
-大きく欠けうる）。live の REQ は古い索引の遅れが `mirror_lag_limit_seq` 以内の間は受け、超えると
-`error: search index behind` で断る（ストアが入れ替わった場合はすぐ断る）。`ArgusMirrorLag` が鳴る。
+大きく欠けうる）。新しい順の REQ は古い索引の遅れが `mirror_lag_limit_seq` 以内の間は live で続き、超えると一度きりで答えて
+`live updates unavailable: search index behind` で閉じる（ストアが入れ替わった場合はすぐ）。`ArgusMirrorLag` が鳴る。
 ディスクには新旧 2 つの索引が載る。復元や mapping の版が変わるリリースは事前に分かるので、利用の少ない
-時間帯に行う。書き込みの速さは [§3.6](#36-opensearch-と-argus-mirror-を起動して索引を作る) と同じ指定が効く。
+時間帯に行う。書き込みの速さは [§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) と同じ指定が効く。
 
 **手で。** 件数が合わない、バックアップから Argus の状態を復元した、などのとき。
 
 ```sh
-docker compose --profile search stop argus-mirror
-docker compose --profile search run --rm --no-deps argus-mirror mirror --backfill
-# "mirror: alias swapped to" が出たら Ctrl-C
-docker compose --profile search up -d argus-mirror
+docker compose exec ingest argus mirror --rebuild      # 次の版の索引へ作り直す
+docker compose exec ingest argus mirror --reconcile    # ID の突き合わせだけ
+docker compose logs -f ingest | grep -E 'mirror|indexing|ids reconciled'
 ```
 
-`--backfill` は一度きりの操作で、`compose.yaml` の `command` には書かない。途中で止めたら
-`up -d argus-mirror` で続きから。終わったら [§3.6](#36-opensearch-と-argus-mirror-を起動して索引を作る) の件数の
-確認をする。
+ingest が止まっているときは `exec` の代わりに `docker compose run --rm --no-deps ingest mirror --rebuild`
+（`--reconcile`）。動いている ingest の横で `run` を使うと、監視用ネットワークの固定アドレスがぶつかって
+コンテナが起動しない。
 
-**完全にやり直す。** argus-mirror と opensearch のコンテナと OpenSearch のデータのボリュームを消して
-から、[§3.6](#36-opensearch-と-argus-mirror-を起動して索引を作る) を実行する。その間、検索は 503 になる。
+どちらも `state/` に要求のファイル（`mirror-rebuild`・`mirror-reconcile`）を置くだけで、ingest が動いていれば
+mirror の次の一歩で、止まっていれば次の起動で行い、終わるとファイルを消す（`mirror request done`）。
+作り直しは途中で止めても続きから。突き合わせは両方向の差を消して `ids reconciled missing=<件数> extra=<件数>`
+を出す。終わったら [§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) の件数の確認をする。
+
+**完全にやり直す。** opensearch のコンテナと OpenSearch のデータのボリュームを消して
+から、[§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) を実行する。その間、検索は 503 になる
+（ingest は止めなくてよい）。
 
 ```sh
-docker compose --profile search rm -sf argus-mirror opensearch
+docker compose --profile search rm -sf opensearch
 docker volume ls --filter name=opensearch-data          # 実際の名前を確かめる
 docker volume rm <project>_opensearch-data
+docker compose --profile search up -d opensearch
 ```
 
 ## 7. 取り込みの管理
@@ -751,7 +840,7 @@ mv -T "$out" policy/denylist.json
 ```
 
 同じディレクトリで新しく作って原子的に置き換える。反映の確認は `denylist_reloaded`、削除の処理、
-`CURRENT` の更新、検索から消えたこと（除外が複数のバッチに分かれる場合は、最初の世代で確認を終えない）。
+`argus_ingest_batch` の前進、検索から消えたこと（除外が複数のバッチに分かれる場合は、最初のバッチで確認を終えない）。
 緊急に隠すときは先に公開を閉じる（[§9.1](#91-緊急に公開を閉じる)）。
 
 鍵をリストから外すと、定期の保守がその作者の拒否による除外の記録を消す（索引から消した投稿そのものは
@@ -772,7 +861,7 @@ ingest と同じネットワーク・名前解決・認証の条件で、設定�
 - 確かめられない、または運用中に欠けを見つけたら、`docker compose stop ingest`、そのソースの
   `req_limit` の行を外し、`docker compose up -d --no-deps --force-recreate ingest`。外している間は返らない
   ID から不在を決めず、出どころの削除を保留する（上流の管理者の削除は反映されない）。保証を失っていた
-  期間に決まった削除が疑わしければ、対象の世代と上流を照合し直す。
+  期間に決まった削除が疑わしければ、対象の期間を上流と照合し直す。
 - 戻すのは、原因を直して上の確認をやり直した後。
 
 ### 7.3 消去の上限の承認
@@ -798,15 +887,15 @@ ingest と同じネットワーク・名前解決・認証の条件で、設定�
    fi
    ```
 
-3. 同じ run の次の窓は `approval_applied` と世代の採用を確かめてから置く。期限切れや拒否のときは新しい
+3. 同じ run の次の窓は `approval_applied` とその確定（`argus_ingest_batch` の前進）を確かめてから置く。期限切れや拒否のときは新しい
    pending を確かめる。ingest を起動し直した後は、新しい照合で作られた候補を使う。上流に再び現れた
    項目は残る。
 
 ### 7.4 上流の削除が反映される時期
 
 - **kind 5（削除依頼）**: 受けた時点で反映する（ライブ、照合、起動の履歴のどれで届いても）。
-- **上流の管理者の削除**（kind 5 なしに上流から消えたもの）: 照合で不在が確定し、その世代を serve が
-  採用した時点で消える。直近 1 日は毎時、30 日は日次、それより古いものは月次（夜間枠、数晩かかりうる）。
+- **上流の管理者の削除**（kind 5 なしに上流から消えたもの）: 照合で不在が確定し、その確定を ingest の mirror が
+  OpenSearch に写した時点で検索から消える。直近 1 日は毎時、30 日は日次、それより古いものは月次（夜間枠、数晩かかりうる）。
   ingest の起動時の照合も過去 30 日を見る。急ぐときは照合の時刻を待たず、[§9.1](#91-緊急に公開を閉じる) で
   閉じる。
 - 月次の照合を早めるには、ingest を止めている間に `touch state/reconcile-schedule-reset` を置く。次の
@@ -829,10 +918,9 @@ ingest と同じネットワーク・名前解決・認証の条件で、設定�
 | job | アドレス | 中身 |
 | --- | --- | --- |
 | `argus-serve` | `<ARGUS_SERVE_METRICS_IP>:9090` | serve の指標 |
-| `argus-ingest` | `<ARGUS_INGEST_METRICS_IP>:9091` | ingest が最後に書いた `ingest.prom`、その書き込み時刻 `argus_ingest_metrics_file_mtime_seconds`、週次の検査の `argus_maintenance_*` |
-| `argus-mirror` | `<ARGUS_MIRROR_METRICS_IP>:19191` | mirror の指標 |
+| `argus-ingest` | `<ARGUS_INGEST_METRICS_IP>:9091` | ingest が最後に書いた `ingest.prom`、その書き込み時刻 `argus_ingest_metrics_file_mtime_seconds`、週次の検査の `argus_maintenance_*`、ingest の中の mirror の `argus_mirror_*` |
 
-どれも metrics ネットワークにだけある。監視（Alloy）はホストのネットワークから 3 つを scrape する
+どれも metrics ネットワークにだけある。監視（Alloy）はホストのネットワークから 2 つを scrape する
 （`deploy/alloy/scrape.alloy`、説明は [deploy/alloy/README.md](../deploy/alloy/README.md)）。ingest が止まると
 scrape が失敗し（`up == 0`）、動いていても書けなくなれば `argus_ingest_metrics_file_mtime_seconds` が
 進まない。`ArgusIngestStopped` はその両方を拾う。ラベルに利用者のアドレス・URL・検索語・鍵・本文・
@@ -844,13 +932,12 @@ scrape が失敗し（`up == 0`）、動いていても書けなくなれば `ar
 
 | ファイル | 主なアラート |
 | --- | --- |
-| `alerts.yaml` | 取り込み（`ArgusIngestStopped`、`ArgusLastEventOld`、`ArgusHourlyReconcileOverdue`、`ArgusIngestSafeMode`、`ArgusRemovalDeferred`）、serve（`ArgusReaderUnavailable`、`ArgusReaderOld`、`ArgusLiveDeliveryParked`、`ArgusLiveDeliveryInterrupted`、`ArgusInitialWorkerUnhealthy`、`ArgusSubscriptionCapacityFull`・`Rejected`）、公開の経路の Traefik の指標（`ArgusPublic5xx`、`ArgusSearchP95`）、検査と書き出し（§6） |
+| `alerts.yaml` | 取り込み（`ArgusIngestStopped`、`ArgusLastEventOld`、`ArgusHourlyReconcileOverdue`、`ArgusIngestSafeMode`、`ArgusRemovalDeferred`）、serve（`ArgusSearchUnavailable`、`ArgusLiveDeliveryParked`、`ArgusLiveDeliveryInterrupted`、`ArgusInitialWorkerUnhealthy`、`ArgusSubscriptionCapacityFull`・`Rejected`）、公開の経路の Traefik の指標（`ArgusPublic5xx`、`ArgusSearchP95`）、検査と書き出し、events.redb の写しとジャーナルの保管（`ArgusEventsCopyStale`、`ArgusJournalArchiveLarge`。§6） |
 | `opensearch-alerts.yaml` | `ArgusOpenSearchDown`、`ArgusMirrorDown`、`ArgusMirrorLag`、`ArgusMirrorRejected`、`ArgusMirrorBulkErrors`、`ArgusSearchBackendErrors`、`ArgusSearchIndexBehind` |
 | `public-alerts.yaml` | 外からの合成監視（`public-probe.alloy`）: `ArgusPublicNip11Unavailable`、`ArgusPublicSearchUnavailable`、`ArgusPublicLive*` など |
 
 - `public-alerts.yaml` は公開している間だけ取り込み、計画した閉鎖では外す（`alerts.yaml` の `ArgusPublic5xx`・`ArgusSearchP95` は常に取り込んだままにする。閉鎖の間は `argus-closed` の router が答えるので、これらの router には要求が来ない）。
 - `opensearch-alerts.yaml` は索引の流し込みが終わってから取り込む。
-- reader の古さだけで障害と決めず、`CURRENT`、再読込の失敗、reader の有無と合わせて見る。
 
 ### 8.3 OpenSearch とホストの資源
 
@@ -876,7 +963,8 @@ docker compose --profile search exec opensearch curl -s \
 | mirror の遅れ | `argus_mirror_lag_seconds` が 60 秒超 |
 | 検索 | p95 が 300 ms 超、503 |
 
-当たったら argus-mirror を止め（書き込みが止まる）、それでも続くならヒープと上限を見直す（[§5.5](#55-opensearch-と-argus-mirror)）。
+当たったら mirror の書き込みを絞り（`.env` の `ARGUS_MIRROR_MAX_DOCS_PER_SEC` などを下げて
+`docker compose up -d ingest`）、急ぐなら OpenSearch を止める（mirror は待ち、ingest は止まらない）。それでも続くならヒープと上限を見直す（[§5.5](#55-opensearch-と-mirror)）。
 
 ## 9. 障害の対応
 
@@ -891,30 +979,31 @@ docker compose --profile search exec opensearch curl -s \
 2. 外から新しい検索・NIP-11・Upgrade が 418 になることを確かめ、すぐ `docker compose stop -t 0 serve` で
    既存の WebSocket と送りかけの応答を切る（serve は状態を持たないので `-t 0` でよい。ingest には使わない）。
    反映を確かめられないときも serve を止めてから調べる。他のホストが応答していることを確かめる。
-3. 再開は、公開ファイルを外したまま serve を起動し、採用世代と除外を確かめてから
+3. 再開は、公開ファイルを外したまま serve を起動し、mirror の state の位置と除外を確かめてから
    [§3.9](#39-公開する前段のリバースプロキシ) の手順でファイルを戻す。
 
 ### 9.2 安全モード
 
-`ArgusIngestSafeMode`、ログの `SAFE_MODE`、`argus_ingest_safe_mode 1`。ingest は書かずに待ち、serve は最後の
-世代で答え続ける。原因（ログの `meta_open_failed` など）を確かめ、[§6.5](#65-メタデータを復元する) か
-[§6.6](#66-作業索引を失ったとき) で直す。必要なら公開を閉じる。
+`ArgusIngestSafeMode`、ログの `SAFE_MODE`、`argus_ingest_safe_mode 1`。ingest は書かずに待ち、serve は
+OpenSearch の索引で答え続ける。原因（ログの `meta_open_failed` など）を確かめ、[§6.5](#65-メタデータを復元する) か
+[§6.6](#66-eventsredb-を失ったとき) で直す。必要なら公開を閉じる。
 
 ### 9.3 serve が healthy にならない・検索が 503
 
-- `argus_serve_reader_available 0`（`ArgusReaderUnavailable`）: 世代を読めていない。`state/snapshots/CURRENT`、
-  ingest の状態、`argus_serve_reload_failure_seconds` を見る。
+- `argus_serve_search_available 0`（`ArgusSearchUnavailable`）: mirror の state か mapping 4 以上の events の
+  索引を読めていない。ログの `phase="search_index_too_old"`（§6.7 で作り直す）、`argus_serve_os_errors_total{kind}`、
+  `argus-mirror-state/_doc/state` と alias（§3.6）を見る。
 - 503 `search_unavailable`・`ArgusSearchBackendErrors`: OpenSearch に届かない・遅い。
   `docker compose --profile search ps opensearch`、ヒープと GC（§8.3）、`argus_serve_os_errors_total{kind}`。
-- live の REQ が `error: search index behind`（`ArgusSearchIndexBehind`・`ArgusMirrorLag`）: argus-mirror が
-  遅れている・止まっている。`argus_mirror_lag_seconds`、argus-mirror のログ、作り直し中でないか
-  （§6.7）。
+- 新しい順の REQ が `live updates unavailable: search index behind` で閉じる（`ArgusSearchIndexBehind`・`ArgusMirrorLag`）: ingest の mirror が
+  遅れている・止まっている（ingest が止まっていれば、起動して追いつくまで）。`argus_mirror_lag_seconds`、
+  `argus_mirror_restarts_total`、ingest のログの `mirror_*`、作り直し中でないか（§6.7）。
 - `argus_mirror_rejected_total` が 0 より大きい（`ArgusMirrorRejected`）: OpenSearch が受け付けない文書が
-  あり、その文書は検索に出ない。`docker compose --profile search logs argus-mirror` の `document skipped`
-  （ID と理由）を確かめる。指標は argus-mirror を起動し直すと 0 に戻るが、文書が受け付けられたわけでは
+  あり、その文書は検索に出ない。`docker compose logs ingest` の `document skipped`
+  （ID と理由）を確かめる。指標は ingest を起動し直すと 0 に戻るが、文書が受け付けられたわけでは
   ない。
-- 旧方式の `tantivy` へ切り替える手順はこのガイドに置かない（取り除く予定のため）。過去の切り替えの
-  記録は [history/runbook-opensearch.md](history/runbook-opensearch.md)。
+- serve は旧方式の `tantivy` では動かない。過去の切り替えの記録は
+  [history/runbook-opensearch.md](history/runbook-opensearch.md)。
 
 ### 9.4 起動時の kind 5 の履歴が進まない
 
@@ -954,14 +1043,15 @@ docker compose --profile search exec opensearch curl -s \
 ### 9.6 live の配信が止まった
 
 - `ArgusLiveDeliveryParked`: 最古の live の購読の待ちが 300 秒に達した。`argus_serve_live_park_oldest_seconds`
-  とログ `live_reader_parked`（batch、位置、購読の数）を見て、`CURRENT`、世代の読み取り、OpenSearch の
-  percolate の失敗を調べる。次の世代で照合が進めば解ける。
+  とログ `live_reader_parked`（batch、位置、購読の数）を見て、OpenSearch からの読み出し（`_source.event`）と
+  percolate の失敗を調べる。mirror の次の位置で照合が進めば解ける。
 - `ArgusLiveDeliveryInterrupted`: `live_park_max` を超えて接続を閉じた（`argus_serve_live_park_expired_total`、
   ログ `live_park_expired`）。クライアントは再接続して購読し直す。
 - `ArgusInitialWorkerUnhealthy`: 最初の検索の worker が取り消しの後も止まらない（ログ `worker_stuck`）。
   新しい WebSocket の最初の検索は理由付きの `CLOSED` になる。原因を確かめてから serve を起動し直し、
   ゲージが 0 に戻ることを確かめる。
-- `ArgusSubscriptionCapacityFull`・`Rejected`: 購読の全体が満ちている。使用数（`argus_serve_open_subscriptions`、
+- `ArgusSubscriptionCapacityFull`・`Rejected`: 購読の全体が満ちている（新しい REQ は一度きりで答えて
+  `live updates unavailable: subscription limit` で閉じる。検索は止まらない）。使用数（`argus_serve_open_subscriptions`、
   `argus_serve_live_replacement_credits`）、実効の上限（NIP-11）、`argus_serve_rate_limited_total` の
   `subscription_limit_global` を見る。上限を上げるなら負荷を測ってから。
 

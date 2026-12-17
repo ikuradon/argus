@@ -1,22 +1,24 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   fs,
+  process::Command,
 };
 
-use argus_index::CommitPayload;
 use argus_nostr::{Event, Sensitive};
+use argus_panoptes::CommitPayload;
 use argus_rules::{IndexOp, MetaOp, Operation};
 use serde_json::json;
 
 use super::*;
 
-const PHASES: [&str; 6] = [
+const PHASES: [&str; 7] = [
   "before_redb",
   "after_redb",
   "before_commit",
   "after_commit",
-  "before_current",
-  "after_current",
+  "before_archive",
+  "after_archive",
+  "before_prune",
 ];
 
 #[derive(Clone, Copy)]
@@ -78,18 +80,14 @@ fn crash(phase: &str, change: Change) {
   ingest.logged(log, phase, |f| f["message"] == "test checkpoint");
   ingest.kill();
 
+  // meta.redb's journal holds the record from after_redb on, events.redb from after_commit on.
   let durable = phase != "before_redb";
-  let working = matches!(phase, "after_commit" | "before_current" | "after_current");
-  let published = phase == "after_current";
-  assert_eq!(
-    &env.working_payload(),
-    if working { &target } else { &before }
-  );
+  let applied = !matches!(phase, "before_redb" | "after_redb" | "before_commit");
   let snapshot = env.snapshot().unwrap();
-  assert_eq!(&snapshot.payload, if published { &target } else { &before });
+  assert_eq!(&snapshot.payload, if applied { &target } else { &before });
   assert_eq!(
     snapshot.ids(A),
-    if published {
+    if applied {
       expected.clone()
     } else {
       BTreeSet::from([first.id])
@@ -254,9 +252,9 @@ fn successful_calls(trace: &str) -> Vec<(&str, String)> {
 }
 
 #[test]
-// C15/C16, §3.2. The real process fsyncs the removal journal, working index
-// and publication in order and prunes only after CURRENT is durable.
-fn reconcile_removal_syncs_index_and_current_before_pruning() {
+// C15/C16, §3.2. The real process fsyncs the removal journal, events.redb and the journal archive
+// in order and prunes the journal only after the archive is durable.
+fn reconcile_removal_syncs_store_and_archive_before_pruning() {
   let env = Fixture::new(1, 10_000, 10_000);
   let trace = env.root().join("reconcile.strace");
   let mut ingest = env.launch(
@@ -276,25 +274,17 @@ fn reconcile_removal_syncs_index_and_current_before_pruning() {
   let calls = successful_calls(&calls[start..]);
   let data = env.data.to_str().unwrap();
   let generation = env.current_generation().unwrap();
-  let snapshots = format!("{data}/snapshots");
-  let destination = format!("\"{snapshots}/{generation}\"");
-  let with_fd = |path: &str| format!("<{path}>");
+  let with_fd = |path: &str| format!("<{path}");
   let is_sync = |call: &str| call.starts_with("fsync(") || call.starts_with("fdatasync(");
-  let is_rename = |call: &str| call.starts_with("rename");
   let mut tail = calls.iter();
   let mut find = |needle: &str, kind: &dyn Fn(&str) -> bool| {
     tail
       .find(|(_, call)| call.contains(needle) && kind(call))
       .unwrap_or_else(|| panic!("{needle} missing in the expected order: {calls:?}"))
   };
-  find(&with_fd(&format!("{data}/meta.redb")), &is_sync);
-  find(&format!("\"{data}/index/meta.json\""), &is_rename);
-  find(&with_fd(&format!("{data}/index")), &is_sync);
-  find(&destination, &is_rename);
-  find(&with_fd(&snapshots), &is_sync);
-  find(&with_fd(&format!("{snapshots}/.CURRENT.tmp")), &is_sync);
-  find(&format!("\"{snapshots}/CURRENT\""), &is_rename);
-  find(&with_fd(&snapshots), &is_sync);
+  find(&with_fd(&format!("{data}/meta.redb>")), &is_sync);
+  find(&with_fd(&format!("{data}/events.redb>")), &is_sync);
+  find(&with_fd(&format!("{data}/journal-archive/")), &is_sync);
   let begin = format!("argus prune begin {generation}\\n");
   let end = format!("argus prune end {generation}\\n");
   let (writer, _) = find(&begin, &|call| call.starts_with("write("));
@@ -305,7 +295,7 @@ fn reconcile_removal_syncs_index_and_current_before_pruning() {
       did_finish = true;
       break;
     }
-    did_sync |= is_sync(call) && call.contains(&with_fd(&format!("{data}/meta.redb")));
+    did_sync |= is_sync(call) && call.contains(&with_fd(&format!("{data}/meta.redb>")));
   }
   assert!(
     did_sync && did_finish,
@@ -324,4 +314,58 @@ fn reconcile_removal_syncs_index_and_current_before_pruning() {
         );
       })
   });
+}
+
+/// `--restore-events` is one-shot like `--restore-meta`: it ends after the replay, `--once` or not,
+/// so the runbook's next step (`up -d ingest`) finds the data directory free.
+#[test]
+fn restore_events_ends_by_itself_and_gives_the_store_back() {
+  let env = Fixture::new(1, 64, 64);
+  let signer = Signer::new(9);
+  let first = signer.event(1, env.now - 20, 0, vec![]);
+  let second = signer.event(1, env.now - 10, 1, vec![]);
+  env.spool(&[env.sourced(&first, "local-spool", env.now)]);
+  env.launch(&[], None, &["--once"], None).wait_success();
+  let config = env.root().join("migrate.toml");
+  fs::write(
+    &config,
+    format!(
+      "data_dir = {:?}\nbackup_dir = {:?}\n",
+      env.data,
+      env.root().join("backup")
+    ),
+  )
+  .unwrap();
+  let copied = Command::new(env!("CARGO_BIN_EXE_argus"))
+    .arg("--config")
+    .arg(&config)
+    .args(["events-migrate", "--copy-only"])
+    .env_remove("ARGUS_DATA_DIR")
+    .output()
+    .unwrap();
+  assert!(copied.status.success(), "{copied:?}");
+  // After the copy: only the journal archive holds this commit.
+  env.spool(&[env.sourced(&second, "local-spool", env.now)]);
+  env.launch(&[], None, &["--once"], None).wait_success();
+  let expected = env.stored_payload();
+  let documents = env.snapshot().unwrap().documents();
+  assert!(documents.contains_key(&second.id));
+
+  let events = env.data.join("events.redb");
+  fs::rename(&events, env.data.join("events.redb.broken")).unwrap();
+  let manifest = fs::read_dir(env.root().join("backup/events"))
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+    .unwrap();
+  env
+    .launch(
+      &[],
+      None,
+      &["--restore-events", manifest.to_str().unwrap()],
+      None,
+    )
+    .wait_success();
+  assert_eq!(env.stored_payload(), expected);
+  assert!(env.snapshot().unwrap().documents() == documents);
 }

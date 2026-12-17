@@ -32,15 +32,15 @@ use tokio_tungstenite::{
 use crate::relay::Claim;
 use crate::{
   Failure, Result, Server,
-  generation::{Snapshot, WORK},
   input::preflight,
   live::{FilterQuery, LiveHub, QuerySet},
   resources::{
     CommandRate, Connection, INITIAL_CAPACITY, INITIAL_REQUESTS_PER_WS, INITIAL_WAIT_EXCEEDED,
     INITIAL_WORKER_UNHEALTHY, InitialRequest, Limits, SubscriptionMemory, SubscriptionSlot,
-    WS_CODEC_BASE_BYTES, deadline,
+    WS_CODEC_BASE_BYTES,
   },
-  search::{Admission, QueryContext, QueryPath, QueryWorkScope},
+  search::{Admission, QueryPath, QueryWorkScope},
+  view::WORK,
 };
 
 const ACTIVE: u8 = 0;
@@ -56,7 +56,17 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Connections without a live subscription still close after `IDLE_TIMEOUT`.
 const LIVE_PING_AFTER: Duration = Duration::from_secs(120);
 const INITIAL_WAIT: Duration = Duration::from_secs(10);
-const LIVE_OPT_IN_REQUIRED: &str = "live updates require live:true";
+/// The completion of a search that does not stay open after EOSE: relevance order or an
+/// `offset:` page. Not an error: the search answered in full.
+const ONCE_ORDER: &str = "live updates only in newest order without offset:";
+/// The completion of a REQ whose every filter has an `until` in the past (an older page).
+const ONCE_ENDED: &str = "live updates only without an until in the past";
+/// A newest-order search answered in full that could not stay open (no live slot, or the index
+/// behind). Not an error either: the client may search again later for new posts.
+const LIVE_UNAVAILABLE_GLOBAL: &str = "live updates unavailable: subscription limit";
+const LIVE_UNAVAILABLE_IP: &str = "live updates unavailable: client subscription limit";
+const LIVE_UNAVAILABLE_CONNECTION: &str = "live updates unavailable: connection subscription limit";
+const LIVE_UNAVAILABLE_BEHIND: &str = "live updates unavailable: search index behind";
 const LIVE_PARK_INTERRUPTED: &str = "live delivery interrupted; please reconnect";
 const LIFETIME_REACHED: &str = "connection lifetime reached";
 const SERVER_SHUTTING_DOWN: &str = "server shutting down";
@@ -68,116 +78,6 @@ const MAX_CONTROL_BYTES: usize = 1024;
 const CODEC_FRAME_OVERHEAD: usize = 1024;
 pub(crate) const VERSION_OUTPUT_LIMIT: &str = "error: subscription output limit";
 const SEARCH_REQUIRED: &str = "unsupported: search required";
-const CACHE_BYTES: usize = 8 * 1024 * 1024;
-const CACHE_ENTRIES: usize = 1024;
-
-struct Delivery {
-  json: String,
-  expiration: Option<u64>,
-  _storage: OwnedSemaphorePermit,
-}
-
-#[derive(Default)]
-struct Cache {
-  generation: u64,
-  entries: HashMap<Admission, Arc<Delivery>>,
-}
-
-pub(crate) struct DeliveryCache {
-  cache: Mutex<Cache>,
-  storage: Arc<Semaphore>,
-}
-
-impl Default for DeliveryCache {
-  fn default() -> Self {
-    Self {
-      cache: Mutex::default(),
-      storage: Arc::new(Semaphore::new(CACHE_BYTES)),
-    }
-  }
-}
-
-impl DeliveryCache {
-  fn get(&self, generation: u64, admission: Admission) -> Option<Arc<Delivery>> {
-    let cache = self.cache.lock().unwrap();
-    (cache.generation == generation)
-      .then(|| cache.entries.get(&admission).cloned())
-      .flatten()
-  }
-
-  fn retain(
-    &self,
-    generation: u64,
-    admission: Admission,
-    json: String,
-    expiration: Option<u64>,
-  ) -> Result<Arc<Delivery>> {
-    let bytes = u32::try_from(json.capacity()).map_err(|_| Failure::LARGE)?;
-    let mut cache = self.cache.lock().unwrap();
-    if generation < cache.generation {
-      return Err(Failure::UNAVAILABLE);
-    }
-    if generation > cache.generation || cache.entries.len() == CACHE_ENTRIES {
-      cache.entries.clear();
-      cache.generation = generation;
-    }
-    if let Some(previous) = cache.entries.get(&admission) {
-      return Ok(Arc::clone(previous));
-    }
-    let storage = || Arc::clone(&self.storage).try_acquire_many_owned(bytes);
-    let permit = storage()
-      .or_else(|_| {
-        cache.entries.clear();
-        storage()
-      })
-      .map_err(|_| Failure::BUSY)?;
-    let event = Arc::new(Delivery {
-      json,
-      expiration,
-      _storage: permit,
-    });
-    cache.entries.insert(admission, Arc::clone(&event));
-    Ok(event)
-  }
-}
-
-async fn encode_event(
-  server: &Arc<Server>,
-  snapshot: &Arc<Snapshot>,
-  admission: Admission,
-  end: Instant,
-) -> Result<Option<Arc<Delivery>>> {
-  let generation = snapshot.generation.batch;
-  if let Some(event) = server.delivery.get(generation, admission) {
-    return Ok(Some(event));
-  }
-  let worker = Arc::clone(snapshot);
-  let shared = Arc::clone(server);
-  server
-    .limits
-    .delivery
-    .run(end, move |budget| {
-      if let Some(event) = shared.delivery.get(generation, admission) {
-        return Ok(Some(event));
-      }
-      let Some(event) = worker.event(
-        &shared.generations.fields,
-        admission,
-        shared.generations.now(),
-        budget,
-      )?
-      else {
-        return Ok(None);
-      };
-      let expiration = argus_rules::expiration(&event);
-      let json = serde_json::to_string(&event).map_err(|_| Failure::UNAVAILABLE)?;
-      shared
-        .delivery
-        .retain(generation, admission, json, expiration)
-        .map(Some)
-    })
-    .await
-}
 
 struct LiveSlot {
   _global: SubscriptionSlot,
@@ -358,14 +258,14 @@ impl Version {
     connection: Arc<Semaphore>,
     ip: std::net::IpAddr,
     intent: SearchIntent,
-  ) -> Result<()> {
+  ) -> Result<SearchIntent> {
     let _sending = self.sending.lock().unwrap();
     let credit = self.credit.lock().unwrap().take();
     if !self.active() {
       return Err(Failure::UNAVAILABLE);
     }
-    if intent == SearchIntent::Once {
-      return Ok(());
+    if intent != SearchIntent::Live {
+      return Ok(intent);
     }
     match output.server.limits.config.live_access {
       argus_proto::LiveAccess::Anyone => {}
@@ -381,14 +281,25 @@ impl Version {
     let slot = match inherited {
       Some(slot) => slot,
       None => {
-        let global = output.server.limits.subscription_slot(ip)?;
-        let connection = connection.try_acquire_owned().map_err(|_| {
-          Failure::new(
-            503,
-            "subscription_limit_connection",
-            "error: connection subscription limit",
-          )
-        })?;
+        // Live slots full: the search is still answered, once, and ends with a CLOSED saying why
+        // no new posts follow. The refusal is still counted (the capacity alert reads it).
+        let degrade = |code: &'static str, reason: &'static str| {
+          output.server.metrics.rejected(code);
+          Ok(SearchIntent::Once(reason))
+        };
+        let global = match output.server.limits.subscription_slot(ip) {
+          Ok(global) => global,
+          Err(error) if error.code == "subscription_limit_global" => {
+            return degrade(error.code, LIVE_UNAVAILABLE_GLOBAL);
+          }
+          Err(error) if error.code == "subscription_limit_ip" => {
+            return degrade(error.code, LIVE_UNAVAILABLE_IP);
+          }
+          Err(error) => return Err(error),
+        };
+        let Ok(connection) = connection.try_acquire_owned() else {
+          return degrade("subscription_limit_connection", LIVE_UNAVAILABLE_CONNECTION);
+        };
         LiveSlot {
           _global: global,
           _connection: connection,
@@ -397,7 +308,7 @@ impl Version {
     };
     *self.subscription.lock().unwrap() = Some(slot);
     output.server.metrics.subscriptions.inc();
-    Ok(())
+    Ok(SearchIntent::Live)
   }
 
   // Contend with the writer's single-frame start, including while it holds a reader guard.
@@ -462,12 +373,13 @@ impl Version {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchIntent {
-  Once,
+  /// Answered once, then `CLOSED` with this reason.
+  Once(&'static str),
   Live,
 }
 
 enum InitialFinish {
-  Once(SubscriptionMemory),
+  Once(SubscriptionMemory, &'static str),
   KeepLive,
 }
 
@@ -668,6 +580,9 @@ impl Output {
       Payload::Closed(_, _) | Payload::Wire(RelayMessage::Closed(_, _))
     );
     let bytes = match &payload {
+      // The events' JSON is shared by every subscription that gets them (one `Arc` per event of a
+      // search page or live step) and bounded by the frame limit; each EVENT reserves its own
+      // bytes when it is written.
       Payload::Batch(batch) => batch.admitted.capacity() * std::mem::size_of::<Admission>(),
       Payload::Wire(message) => message.to_json().len(),
       Payload::Raw(text, _) => text.len(),
@@ -1269,9 +1184,9 @@ impl Session {
         if request.active() {
           let (finish, queries) = match outcome.plan {
             InitialPlan::Live(queries) => (InitialFinish::KeepLive, Some(queries)),
-            InitialPlan::Once(memory) => (InitialFinish::Once(memory), None),
+            InitialPlan::Once(memory, reason) => (InitialFinish::Once(memory, reason), None),
           };
-          let frames = if matches!(finish, InitialFinish::Once(_)) {
+          let frames = if matches!(finish, InitialFinish::Once(..)) {
             2
           } else {
             1
@@ -1292,7 +1207,7 @@ impl Session {
                 output
                   .server
                   .live
-                  .register(&request, queries, outcome.position);
+                  .register(&request, queries, outcome.position, &outcome.store);
               }
             }
             Enqueue::Stale => {}
@@ -1382,15 +1297,17 @@ const COUNT_SEARCH_REQUIRED: Failure = Failure::new(
   "unsupported: COUNT needs search",
 );
 
-/// Counts what `filters` match: OpenSearch `_count` of the translated queries, or on the tantivy
-/// backend the documents of their candidate queries (a superset when a query checks raw text,
-/// quotes or tags per document). Expired, deleted and unpublished events may be counted.
+/// Counts what `filters` match: OpenSearch `_count` of the translated queries, bounded to P.
+/// Expired events and events outside the NIP-01 conditions OpenSearch cannot check may be
+/// counted.
 async fn count_search(
   output: &Output,
   filters: Vec<Filter>,
   admission_end: Instant,
   slots: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 ) -> Result<u64> {
+  use crate::os::within;
+
   let server = &output.server;
   let ((parsed, ids), end) = server
     .limits
@@ -1413,57 +1330,41 @@ async fn count_search(
   let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
     .await
     .map_err(|_| Failure::EXPENSIVE)??;
-  let snapshot = server.generations.selected(end)?;
-  let now = server.generations.now();
-  if let Some(os) = &server.os {
-    use crate::os::within;
-    let _slots = slots;
-    let bound = os.bound(&snapshot, now);
-    let context = argus_os::Context { now, keys: &keys };
-    let mut translations = Vec::with_capacity(parsed.len());
-    for (query, wire) in &parsed {
-      let mut pushed = wire.clone();
-      pushed.search = None;
-      pushed.limit = None;
-      let translation = argus_os::translate(query, &pushed, &context, bound.p).map_err(
-        |argus_os::TranslateError::Invalid { span }| match span {
-          Some(span) => Failure::INVALID.at(span),
-          None => Failure::INVALID,
-        },
-      )?;
-      within(end, os.check_leaves(&translation.leaves)).await??;
-      translations.push(translation);
-    }
-    return within(end, async {
-      os.count(&translations)
-        .await
-        .map_err(|error| os.os_failure(&error))
-    })
-    .await?;
+  let _slots = slots;
+  let os = &server.os;
+  let view = server.views.selected()?;
+  let now = server.views.now();
+  let context = argus_os::Context { now, keys: &keys };
+  let mut translations = Vec::with_capacity(parsed.len());
+  for (query, wire) in &parsed {
+    let translation =
+      argus_os::translate(query, &pushed(wire), &context, Some(view.max_seq)).map_err(invalid)?;
+    within(end, os.check_leaves(&translation.leaves)).await??;
+    translations.push(translation);
   }
-  let manager = Arc::clone(&server.generations);
-  let (count, _) = server
-    .limits
-    .background_queries
-    .run_initial(admission_end, Some(end), move |budget| {
-      let _slots = slots;
-      let context = QueryContext { now, keys: &keys };
-      let mut compiled = Vec::with_capacity(parsed.len());
-      for (query, wire) in parsed {
-        budget.check()?;
-        compiled.push(FilterQuery::new(&manager.fields, &query, wire, &context)?.compiled);
-      }
-      crate::search::count_candidates(&compiled, &snapshot.searcher)
-    })
-    .await?;
-  Ok(count)
+  within(end, async {
+    os.count(&translations)
+      .await
+      .map_err(|error| os.os_failure(&error))
+  })
+  .await?
 }
 
-const OFFSET_WITH_LIVE: Failure = Failure::new(
-  400,
-  "invalid_offset_live",
-  "invalid: offset: is a page of the first results, not with live:true",
-);
+/// The NIP-01 conditions of `wire` that OpenSearch checks (all but `search` and `limit`).
+fn pushed(wire: &Filter) -> Filter {
+  let mut pushed = wire.clone();
+  pushed.search = None;
+  pushed.limit = None;
+  pushed
+}
+
+fn invalid(error: argus_os::TranslateError) -> Failure {
+  let argus_os::TranslateError::Invalid { span } = error;
+  match span {
+    Some(span) => Failure::INVALID.at(span),
+    None => Failure::INVALID,
+  }
+}
 
 /// Results to skip and to return for one filter: `limit` (capped by `max_limit`) shrinks so that
 /// `offset:` pages never reach past [`argus_query::MAX_DEPTH`] results.
@@ -1496,17 +1397,24 @@ struct InitialSearch<'a> {
 
 enum InitialPlan {
   Live(Arc<QuerySet>),
-  Once(SubscriptionMemory),
+  Once(SubscriptionMemory, &'static str),
 }
 
 struct InitialOutcome {
   plan: InitialPlan,
   results: Vec<Admission>,
   position: u64,
+  /// The store `position` belongs to.
+  store: String,
   end: Instant,
 }
 
+/// The initial search of a REQ: each filter is searched with its NIP-01 conditions pushed down
+/// and bounded to P, every hit is checked (expiry, the conditions), and a live REQ registers its
+/// text leaves in the percolator before EOSE and continues from P.
 async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
+  use crate::os::{INDEX_BEHIND, MAX_EXTRA_PAGES, admit, page_size, select, within};
+
   let InitialSearch {
     output,
     version,
@@ -1521,9 +1429,11 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
   } = request;
   let server = &output.server;
   let parsing_pending = Arc::clone(pending);
-  let searching_pending = Arc::clone(pending);
   let metrics = Arc::clone(&server.metrics);
-  let ((parsed, ids, slots, mut memory, intent), end) = server
+  let now = server.views.now();
+  #[cfg(test)]
+  let test_server = Arc::clone(server);
+  let ((parsed, ids, _slots, mut memory, intent), end) = server
     .limits
     .background_queries
     .run_initial(admission_end, None, move |budget| {
@@ -1532,73 +1442,6 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         .initial_wait
         .observe(received.elapsed().as_secs_f64());
       let _work = QueryWorkScope::enter(&metrics, QueryPath::Registration);
-      let mut parsed = Vec::with_capacity(filters.len());
-      let mut ids = BTreeSet::new();
-      let mut live = None;
-      for filter in filters {
-        budget.check()?;
-        let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
-        let is_live = query.live.unwrap_or_default();
-        if is_live && query.offset.unwrap_or_default() > 0 {
-          return Err(OFFSET_WITH_LIVE);
-        }
-        if live
-          .replace(is_live)
-          .is_some_and(|previous| previous != is_live)
-        {
-          return Err(Failure::new(
-            400,
-            "inconsistent_live",
-            "invalid: inconsistent live setting",
-          ));
-        }
-        ids.extend(query.nip05.iter().cloned());
-        parsed.push((query, filter));
-      }
-      if ids.len() > 4 {
-        return Err(Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit"));
-      }
-      let intent = if live == Some(true) {
-        SearchIntent::Live
-      } else {
-        SearchIntent::Once
-      };
-      Ok((parsed, ids, slots, memory, intent))
-    })
-    .await?;
-  version.classify(output, live_slots, ip, intent)?;
-  let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
-    .await
-    .map_err(|_| Failure::EXPENSIVE)??;
-  if let Some(os) = &server.os {
-    return os_initial_search(OsInitial {
-      server,
-      os,
-      parsed,
-      keys,
-      intent,
-      memory,
-      _slots: slots,
-      _pending: searching_pending,
-      end,
-    })
-    .await;
-  }
-  let snapshot = server.generations.selected(end)?;
-  let now = server.generations.now();
-  let position = snapshot.max_seq;
-  let manager = Arc::clone(&server.generations);
-  #[cfg(test)]
-  let test_server = Arc::clone(server);
-  let options = server.limits.config.clone();
-  let metrics = Arc::clone(&server.metrics);
-  let ((plan, results), end) = server
-    .limits
-    .background_queries
-    .run_initial(admission_end, Some(end), move |budget| {
-      let _pending = searching_pending;
-      let _slots = slots;
-      let _work = QueryWorkScope::enter(&metrics, QueryPath::Registration);
       #[cfg(test)]
       {
         let gate = test_server.initial_worker_gates.lock().unwrap().pop_front();
@@ -1606,107 +1449,61 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
           gate.stop();
         }
       }
-      let context = QueryContext { now, keys: &keys };
-      let mut dedup = HashSet::new();
-      let mut filters = Vec::new();
-      let mut initial = Vec::new();
-      for (query, wire) in parsed {
-        let (offset, limit) = page_of(&query, &wire, &options);
+      let mut parsed = Vec::with_capacity(filters.len());
+      let mut ids = BTreeSet::new();
+      // A search in newest order stays open after EOSE; one filter in relevance order or with an
+      // `offset:` page makes the whole REQ a one-time search. So does a REQ whose every filter
+      // ends (`until`) in the past: an older page (a backdated post indexed later is not
+      // delivered). `live:` is accepted and ignored.
+      let mut intent = SearchIntent::Live;
+      let mut ended = true;
+      for filter in filters {
         budget.check()?;
-        let filter = FilterQuery::new(&manager.fields, &query, wire, &context)?;
-        budget.check()?;
-        memory.grow(filter.bytes)?;
-        let hits = filter.compiled.search(
-          &manager.fields,
-          &snapshot.searcher,
-          &context,
-          offset + limit,
-          true,
-          budget,
-        )?;
-        initial.extend(
-          hits
-            .into_iter()
-            .skip(offset)
-            .filter_map(|hit| dedup.insert(hit.admission.id).then_some(hit.admission)),
-        );
-        if intent == SearchIntent::Live {
-          filters.push(filter);
+        let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
+        if query.sort == Some(argus_query::Sort::Relevance) || query.offset.unwrap_or_default() > 0
+        {
+          intent = SearchIntent::Once(ONCE_ORDER);
         }
+        ended &= filter.until.is_some_and(|until| until < now);
+        ids.extend(query.nip05.iter().cloned());
+        parsed.push((query, filter));
       }
-      metrics.candidate.observe(budget.candidates as f64);
-      metrics.raw_bytes.observe(budget.raw_bytes as f64);
-      let plan = match intent {
-        SearchIntent::Live => InitialPlan::Live(Arc::new(QuerySet {
-          filters,
-          _memory: Some(memory),
-          _leaves: None,
-        })),
-        SearchIntent::Once => InitialPlan::Once(memory),
-      };
-      Ok((plan, initial))
+      if ids.len() > 4 {
+        return Err(Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit"));
+      }
+      if ended && intent == SearchIntent::Live {
+        intent = SearchIntent::Once(ONCE_ENDED);
+      }
+      Ok((parsed, ids, slots, memory, intent))
     })
     .await?;
-  Ok(InitialOutcome {
-    plan,
-    results,
-    position,
-    end,
-  })
-}
-
-struct OsInitial<'a> {
-  server: &'a Arc<crate::Server>,
-  os: &'a Arc<crate::os::OsBackend>,
-  parsed: Vec<(argus_query::ParsedQuery, Filter)>,
-  keys: crate::search::Keys,
-  intent: SearchIntent,
-  memory: SubscriptionMemory,
-  _slots: (OwnedSemaphorePermit, OwnedSemaphorePermit),
-  _pending: Arc<InitialRequest>,
-  end: Instant,
-}
-
-/// The initial search of a REQ on OpenSearch: each filter is searched with its wire filter pushed
-/// down and bounded to P, every hit is rechecked in the selected generation, and a live REQ
-/// registers its text leaves in the percolator before EOSE and continues from P.
-async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
-  use crate::os::{INDEX_BEHIND, MAX_EXTRA_PAGES, page_size, recheck, resolve, select, within};
-
-  let OsInitial {
-    server,
-    os,
-    parsed,
-    keys,
-    intent,
-    mut memory,
-    _slots,
-    _pending,
-    end,
-  } = request;
-  let live = intent == SearchIntent::Live;
-  let snapshot = server.generations.selected(end)?;
-  let now = server.generations.now();
-  let bound = os.bound(&snapshot, now);
-  if live && bound.behind {
-    return Err(INDEX_BEHIND);
+  let mut intent = version.classify(output, live_slots, ip, intent)?;
+  let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
+    .await
+    .map_err(|_| Failure::EXPENSIVE)??;
+  let _pending = Arc::clone(pending);
+  let os = &server.os;
+  let view = server.views.selected()?;
+  let now = server.views.now();
+  if intent == SearchIntent::Live && view.behind {
+    // Live delivery would continue from P while the index is behind: answer once instead and
+    // give the live slot back.
+    server.metrics.rejected(INDEX_BEHIND.code);
+    version.release();
+    intent = SearchIntent::Once(LIVE_UNAVAILABLE_BEHIND);
   }
-  let position = bound.p.unwrap_or(snapshot.max_seq);
+  let position = view.max_seq;
+  let store = view.store_id.clone();
+  drop(view);
   let options = server.limits.config.clone();
   let context = argus_os::Context { now, keys: &keys };
   let mut searches = Vec::with_capacity(parsed.len());
   let mut leaves = Vec::new();
   for (query, wire) in &parsed {
     let (offset, limit) = page_of(query, wire, &options);
-    let mut pushed = wire.clone();
-    pushed.search = None;
-    pushed.limit = None;
-    let translation = argus_os::translate(query, &pushed, &context, bound.p).map_err(
-      |argus_os::TranslateError::Invalid { span }| match span {
-        Some(span) => Failure::INVALID.at(span),
-        None => Failure::INVALID,
-      },
-    )?;
+    let pushed = pushed(wire);
+    let translation =
+      argus_os::translate(query, &pushed, &context, Some(position)).map_err(invalid)?;
     within(end, os.check_leaves(&translation.leaves)).await??;
     leaves.extend(translation.leaves.iter().cloned());
     let sort = if query.sort == Some(argus_query::Sort::Relevance) {
@@ -1741,8 +1538,6 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
       .await??;
       hits.extend(page.hits);
       let exhausted = page.exhausted;
-      let fields = server.generations.fields.clone();
-      let pinned = Arc::clone(&snapshot);
       let wire = Arc::clone(wire);
       let limit = *limit;
       #[cfg(test)]
@@ -1756,10 +1551,9 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
         .limits
         .background_queries
         .run(end, move |budget| {
-          let ids: Vec<_> = hits.iter().map(|hit| hit.id).collect();
-          let found = resolve(&fields, &pinned, &ids, budget)?;
-          let selection = select(&hits, exhausted, limit, |i, hit| {
-            Ok(recheck(&fields, &pinned, hit.id, found[i], &wire, now, budget)?.map(|(a, _)| a))
+          let selection = select(&hits, exhausted, limit, |_, hit| {
+            budget.check()?;
+            admit(hit, &wire, now)
           })?;
           Ok((hits, selection))
         })
@@ -1779,38 +1573,27 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
         .filter(|admission: &Admission| dedup.insert(admission.id)),
     );
   }
-  let plan = if live {
+  let plan = if let SearchIntent::Once(reason) = intent {
+    InitialPlan::Once(memory, reason)
+  } else {
     let guard = within(end, os.acquire(&leaves)).await??;
-    let fields = server.generations.fields.clone();
-    let metrics = Arc::clone(&server.metrics);
-    let filters = server
-      .limits
-      .background_queries
-      .run(end, move |budget| {
-        let _work = QueryWorkScope::enter(&metrics, QueryPath::Registration);
-        let context = QueryContext { now, keys: &keys };
-        let mut filters = Vec::with_capacity(parsed.len());
-        for (query, wire) in parsed {
-          budget.check()?;
-          let filter = FilterQuery::percolated(&fields, &query, wire, &context)?;
-          memory.grow(filter.bytes)?;
-          filters.push(filter);
-        }
-        Ok((filters, memory))
-      })
-      .await?;
+    let mut filters = Vec::with_capacity(parsed.len());
+    for (query, wire) in parsed {
+      let filter = FilterQuery::new(query, wire, &keys, now)?;
+      memory.grow(filter.bytes)?;
+      filters.push(filter);
+    }
     InitialPlan::Live(Arc::new(QuerySet {
-      filters: filters.0,
-      _memory: Some(filters.1),
+      filters,
+      _memory: Some(memory),
       _leaves: Some(guard),
     }))
-  } else {
-    InitialPlan::Once(memory)
   };
   Ok(InitialOutcome {
     plan,
     results,
     position,
+    store,
     end,
   })
 }
@@ -2146,119 +1929,65 @@ async fn write_batch(
   backing: &mut CodecBacking,
 ) -> bool {
   let version = batch.version;
-  let manager = &output.server.generations;
+  let views = &output.server.views;
   for admission in batch.admitted {
     if !version.active() {
       return true;
     }
-    let mut handled = false;
-    for _ in 0..2 {
-      let end = deadline();
-      let Ok(snapshot) = manager.selected(end) else {
-        version.fail(Failure::UNAVAILABLE.message);
-        return true;
-      };
-      let result = encode_event(&output.server, &snapshot, admission, end).await;
-      if !version.active() {
-        return true;
-      }
-      if !manager.is_selected(&snapshot) {
-        continue;
-      }
-      let event = match result {
-        Ok(Some(event)) => event,
-        Ok(None) => {
-          handled = true;
-          break;
-        }
-        Err(error) => {
-          version.fail(error.message);
-          return true;
-        }
-      };
-      let id = serde_json::to_string(&version.id).expect("subid is serializable");
-      let bytes = 11 + id.len() + event.json.len();
-      if bytes > MAX_PENDING_BYTES {
-        version.fail(Failure::LARGE.message);
-        return true;
-      }
-      #[cfg(test)]
-      {
-        let gate = output.server.before_ws_event_handoff.lock().unwrap().take();
-        if let Some(gate) = gate {
-          gate.stop().await;
-        }
-      }
-      let Some(growth) = backing.reserve_growth(bytes) else {
-        version.fail(VERSION_OUTPUT_LIMIT);
-        return true;
-      };
-      let Some(_reserve) = output.reserve(0, bytes) else {
-        return false;
-      };
-      use std::fmt::Write;
-      let mut message = String::with_capacity(bytes);
-      write!(&mut message, "[\"EVENT\",{id},{}]", event.json)
-        .expect("format EVENT into reserved storage");
-      let mut accepted = false;
-      if !send_text(sink, message, |publish| {
-        version.handoff(ACTIVE, || {
-          manager
-            .handoff(Some(&snapshot), |_, now| {
-              accepted = true;
-              if event.expiration.is_none_or(|end| end > now) {
-                version.start_frame(|| {
-                  // Hold the increase only if the frame reaches the codec.
-                  backing.extra.merge(growth);
-                  publish()
-                })?;
-              }
-              Ok(())
-            })
-            .unwrap_or(Ok(()))
-        })
-      })
-      .await
-      {
-        return false;
-      }
-      if accepted || !version.active() {
-        handled = true;
-        break;
+    let event = &admission.event;
+    let id = serde_json::to_string(&version.id).expect("subid is serializable");
+    let bytes = 11 + id.len() + event.json.len();
+    if bytes > MAX_PENDING_BYTES {
+      version.fail(Failure::LARGE.message);
+      return true;
+    }
+    #[cfg(test)]
+    {
+      let gate = output.server.before_ws_event_handoff.lock().unwrap().take();
+      if let Some(gate) = gate {
+        gate.stop().await;
       }
     }
-    if !handled {
-      version.fail(Failure::UNAVAILABLE.message);
+    let Some(growth) = backing.reserve_growth(bytes) else {
+      version.fail(VERSION_OUTPUT_LIMIT);
       return true;
+    };
+    let Some(_reserve) = output.reserve(0, bytes) else {
+      return false;
+    };
+    use std::fmt::Write;
+    let mut message = String::with_capacity(bytes);
+    write!(&mut message, "[\"EVENT\",{id},{}]", event.json)
+      .expect("format EVENT into reserved storage");
+    if !send_text(sink, message, |publish| {
+      version.handoff(ACTIVE, || {
+        // An event that expired while queued is not sent (NIP-40).
+        if event.expiration.is_none_or(|end| end > views.now()) {
+          version.start_frame(|| {
+            // Hold the increase only if the frame reaches the codec.
+            backing.extra.merge(growth);
+            publish()
+          })?;
+        }
+        Ok(())
+      })
+    })
+    .await
+    {
+      return false;
     }
   }
   if let Some((finish, _pending)) = batch.finish
     && version.active()
   {
-    let mut available = false;
     let sent = send_wire(
       sink,
       output,
       RelayMessage::Eose(version.id.clone()),
-      |publish| {
-        version.handoff(ACTIVE, || {
-          manager
-            .handoff(None, |_, _| {
-              available = true;
-              version.start_frame(publish)
-            })
-            .unwrap_or(Ok(()))
-        })
-      },
+      |publish| version.handoff(ACTIVE, || version.start_frame(publish)),
     )
     .await;
-    if !available {
-      version.fail(Failure::UNAVAILABLE.message);
-    }
-    if sent
-      && available
-      && let InitialFinish::Once(_memory) = finish
-    {
+    if sent && let InitialFinish::Once(_memory, reason) = finish {
       #[cfg(test)]
       {
         let gate = output.server.before_once_completion.lock().unwrap().take();
@@ -2269,7 +1998,7 @@ async fn write_batch(
       return send_wire(
         sink,
         output,
-        RelayMessage::Closed(version.id.clone(), sensitive(LIVE_OPT_IN_REQUIRED)),
+        RelayMessage::Closed(version.id.clone(), sensitive(reason)),
         |publish| {
           version.handoff(ACTIVE, || {
             let sent = version.start_frame(publish);
@@ -2538,8 +2267,7 @@ mod limits_tests {
 
   #[tokio::test]
   async fn s3r_live_replacement_credit_deadline_is_not_renewed() {
-    let directory = tempfile::tempdir().unwrap();
-    let server = crate::test_fixture::test_server(directory.path());
+    let server = crate::test_fixture::test_server();
     let connection = Arc::new(Semaphore::new(1));
     let slot = LiveSlot {
       _global: server
@@ -2589,8 +2317,7 @@ mod limits_tests {
 
   #[test]
   fn limits_control_queue_is_bounded() {
-    let root = tempfile::tempdir().unwrap();
-    let server = crate::test_fixture::test_server(root.path());
+    let server = crate::test_fixture::test_server();
     let (shutdown, stopped) = watch::channel(false);
     let output = Output {
       park_close: Arc::new(ParkClose {
@@ -2626,14 +2353,10 @@ mod limits_tests {
   /// them slowly never takes the output budget the searches of other clients share.
   #[tokio::test]
   async fn relayed_frames_take_the_connections_allowance_not_the_shared_budget() {
-    let root = tempfile::tempdir().unwrap();
-    let server = crate::test_fixture::test_server_with(
-      root.path(),
-      argus_proto::ServeConfig {
-        upstream_url: Some("ws://127.0.0.1:9/".into()),
-        ..argus_proto::ServeConfig::default()
-      },
-    );
+    let server = crate::test_fixture::test_server_with(argus_proto::ServeConfig {
+      upstream_url: Some("ws://127.0.0.1:9/".into()),
+      ..argus_proto::ServeConfig::default()
+    });
     let shared = server.limits.ws_output.available_permits();
     let output = Output {
       park_close: Arc::new(ParkClose {
@@ -2679,14 +2402,10 @@ mod limits_tests {
   async fn relayed_frames_of_a_retired_subscription_are_not_written() {
     use crate::relay::Ticket;
 
-    let root = tempfile::tempdir().unwrap();
-    let server = crate::test_fixture::test_server_with(
-      root.path(),
-      argus_proto::ServeConfig {
-        upstream_url: Some("ws://127.0.0.1:9/".into()),
-        ..argus_proto::ServeConfig::default()
-      },
-    );
+    let server = crate::test_fixture::test_server_with(argus_proto::ServeConfig {
+      upstream_url: Some("ws://127.0.0.1:9/".into()),
+      ..argus_proto::ServeConfig::default()
+    });
     let output = Arc::new(Output {
       park_close: Arc::new(ParkClose {
         delay: Duration::ZERO,

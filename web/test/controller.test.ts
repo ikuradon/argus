@@ -28,11 +28,22 @@ const ASTS: Record<string, Expr> = {
     type: 'and',
     children: [w('猫'), { type: 'predicate', predicate: { type: 'offset', value: 5 } }]
   },
+  '猫 offset:0': {
+    type: 'and',
+    children: [w('猫'), { type: 'predicate', predicate: { type: 'offset', value: 0 } }]
+  },
   'a OR b live:false': {
     type: 'or',
     children: [
       w('a'),
       { type: 'and', children: [w('b'), { type: 'predicate', predicate: { type: 'live', value: false } }] }
+    ]
+  },
+  'a OR b live:true': {
+    type: 'or',
+    children: [
+      w('a'),
+      { type: 'and', children: [w('b'), { type: 'predicate', predicate: { type: 'live', value: true } }] }
     ]
   }
 };
@@ -63,7 +74,7 @@ function make(sockets: FakeWS[] = []) {
     max_subscriptions: 8,
     max_subid_length: 64,
     max_message_length: 65536,
-    search_live_opt_in: true,
+    search_live_opt_in: false,
     search_live_access: 'anyone',
     ws_max_lifetime: 3600
   };
@@ -85,7 +96,7 @@ function makeRelay(respond: Parameters<typeof relaySockets>[0]) {
     max_subscriptions: 8,
     max_subid_length: 64,
     max_message_length: 65536,
-    search_live_opt_in: true,
+    search_live_opt_in: false,
     search_live_access: 'anyone',
     ws_max_lifetime: 3600
   };
@@ -211,14 +222,14 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     return { s, req: s.reqs()[0] as [string, string, Record<string, unknown>] };
   };
 
-  it('a newest search is one REQ with live:true (no HTTP search); EOSE makes it ready; live posts join at the top', async () => {
+  it('a newest search is one REQ (no live:true, no HTTP search); EOSE makes it ready; live posts join at the top', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
     c.input = 'a OR b';
     await c.search();
     expect(c.status).toBe('loading');
     const { s, req } = await open(sockets);
-    expect(req[2]).toEqual({ search: 'a OR b live:true', limit: 20 });
+    expect(req[2]).toEqual({ search: 'a OR b', limit: 20 });
     expect(calls.filter((x) => x.url === '/api/search')).toEqual([]);
     s.recv('EVENT', req[1], ev(2));
     s.recv('EVENT', req[1], ev(1));
@@ -240,20 +251,32 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     c.dispose();
   });
 
-  it('the switch off sends no live:true (one-shot), and live:false typed in the box turns it off', async () => {
+  it('the switch off: the same REQ, closed by the page at EOSE; a typed live: is dropped and ignored', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
-    c.input = 'a OR b live:false';
+    c.keepLive = false;
+    c.input = 'a OR b live:true';
     await c.search();
     expect(c.keepLive).toBe(false);
     expect(c.executedQuery).toBe('a OR b');
-    const { req } = await open(sockets);
-    expect(req[2].search).toBe('a OR b');
+    const { s, req } = await open(sockets);
+    expect(req[2]).toEqual({ search: 'a OR b', limit: 20 });
     expect(c.liveOn).toBe(false);
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    expect(c.status).toBe('ready');
+    expect(s.sent.filter((m) => m[0] === 'CLOSE')).toEqual([['CLOSE', req[1]]]);
+    // live:false in the box does not turn the switch off either
+    c.keepLive = true;
+    c.input = 'a OR b live:false';
+    await c.search();
+    expect(c.keepLive).toBe(true);
+    expect(c.executedQuery).toBe('a OR b');
+    expect(c.liveOn).toBe(true);
     c.dispose();
   });
 
-  it('an expression with 5 operators cannot also carry live:true: the REQ is one-shot and the page says why', async () => {
+  it('an expression with 5 operators stays open too (nothing is appended to it)', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
     ASTS['kind:1 kind:2 kind:3 kind:4 kind:5'] = {
@@ -264,8 +287,61 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     await c.search();
     const { req } = await open(sockets);
     expect(req[2].search).toBe('kind:1 kind:2 kind:3 kind:4 kind:5');
+    expect(c.liveOn).toBe(true);
+    expect(c.liveNote).toBeNull();
+    c.dispose();
+  });
+
+  it('an offset: page is closed at EOSE even when the switch goes on while it loads; offset:0 stays open', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.keepLive = false;
+    c.input = '猫 offset:5';
+    await c.search();
+    const { s, req } = await open(sockets);
+    await c.setLive(true);
+    s.recv('EOSE', req[1]);
     expect(c.liveOn).toBe(false);
-    expect(c.liveNote).toContain('演算子');
+    expect(s.sent.filter((m) => m[0] === 'CLOSE')).toEqual([['CLOSE', req[1]]]);
+    // the first page (offset:0) is what the server keeps open, as without offset:
+    c.input = '猫 offset:0';
+    await c.search();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const second = s.reqs()[1] as [string, string, Record<string, unknown>];
+    s.recv('EOSE', second[1]);
+    expect(c.liveOn).toBe(true);
+    expect(c.liveState).toBe('live');
+    c.dispose();
+  });
+
+  it('the switch off clears the note that live slots were full', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await open(sockets);
+    s.recv('EOSE', req[1]);
+    s.recv('CLOSED', req[1], 'live updates unavailable: subscription limit');
+    expect(c.liveNote).toContain('リアルタイムの枠');
+    await c.setLive(false);
+    expect(c.liveNote).toBeNull();
+    c.dispose();
+  });
+
+  it('live slots full on the server: the results stay ready and the page says no new posts will come', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await open(sockets);
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    s.recv('CLOSED', req[1], 'live updates unavailable: subscription limit');
+    expect(c.status).toBe('ready');
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c1']);
+    expect(c.liveState).toBe('idle');
+    expect(c.liveNote).toContain('リアルタイムの枠');
+    expect(s.reqs().length).toBe(1);
     c.dispose();
   });
 
@@ -632,10 +708,11 @@ describe('newest order: failure paths', () => {
     c.dispose();
   });
 
-  it('the switch on while a one-shot loads subscribes after its EOSE', async () => {
+  it('the switch on while the first results load keeps that same REQ open after its EOSE', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
-    c.input = 'a OR b live:false';
+    c.keepLive = false;
+    c.input = 'a OR b';
     await c.search();
     const { s, req } = await first(sockets);
     expect(req[2].search).toBe('a OR b');
@@ -643,12 +720,11 @@ describe('newest order: failure paths', () => {
     s.recv('EVENT', req[1], ev(3));
     s.recv('EOSE', req[1]);
     expect(c.status).toBe('ready');
-    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
-    expect((s.reqs()[1] as Req)[2]).toEqual({
-      search: 'a OR b live:true',
-      limit: 20,
-      since: ev(3).created_at - 600
-    });
+    expect(c.liveOn).toBe(true);
+    s.recv('EVENT', req[1], ev(4));
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c4', 'c3']);
+    expect(s.reqs().length).toBe(1);
+    expect(closes(s)).toEqual([]);
     c.dispose();
   });
 

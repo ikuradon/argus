@@ -68,8 +68,6 @@ fn a_window_snapshot_costs_the_window_not_the_exclusion_table() {
     Options {
       root: root.path().join("data"),
       backup: root.path().join("backup"),
-      signal: root.path().join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,

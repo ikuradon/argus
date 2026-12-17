@@ -964,12 +964,9 @@ async fn run(
     };
     if let Some(text) = text {
       metrics.relay_message("to_upstream");
-      let sent = tokio::time::timeout(
-        crate::generation::WORK,
-        socket.send(Message::Text(text.into())),
-      )
-      .await
-      .is_ok_and(|result| result.is_ok());
+      let sent = tokio::time::timeout(crate::view::WORK, socket.send(Message::Text(text.into())))
+        .await
+        .is_ok_and(|result| result.is_ok());
       if !sent {
         break;
       }

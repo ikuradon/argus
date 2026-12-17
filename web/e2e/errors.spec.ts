@@ -14,7 +14,7 @@ type Frames = unknown[][];
 const answer = (id: string, events: unknown[]): Frames => [
   ...events.map((e) => ['EVENT', id, e]),
   ['EOSE', id],
-  ['CLOSED', id, 'live updates require live:true']
+  ['CLOSED', id, 'live updates only in newest order without offset:']
 ];
 const closed = (id: string, reason: string): Frames => [['CLOSED', id, reason]];
 

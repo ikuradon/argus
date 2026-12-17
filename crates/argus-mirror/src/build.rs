@@ -1,8 +1,9 @@
 //! Documents built on threads of their own, as bulk batches.
 //!
 //! Reading stored events and deriving their documents is the mirror's CPU work; it stays off the
-//! thread that sends the requests. Each builder takes ranges of consecutive documents, which the
-//! doc store reads in order.
+//! thread that sends the requests. Each builder takes ranges of documents (by seq) and reads them
+//! in a read transaction of its own; a document no longer at its seq (put again or removed since)
+//! is skipped, because the change feed brings its newer version or its removal.
 
 use std::sync::{
   Arc,
@@ -10,23 +11,24 @@ use std::sync::{
 };
 
 use anyhow::Result;
-use argus_index::Fields;
+use argus_nostr::EventId;
 use argus_os::{BulkOp, document};
-use tantivy::DocAddress;
+use argus_panoptes::store::Reader;
+use redb::Database;
 use tokio::sync::mpsc::Sender;
 
-use crate::{generation::Generation, metrics::Metrics};
+use crate::metrics::Metrics;
 
-/// Consecutive documents a builder takes at a time.
+/// Documents a builder takes at a time.
 pub(crate) const RANGE: usize = 256;
-/// What a document adds to a bulk request beside the stored event.
+/// What a document adds to a bulk request beside the stored event, which it carries twice: as
+/// `content` and the derived fields, and as the original in `_source`.
 const DOCUMENT_OVERHEAD: usize = 512;
 
 pub(crate) struct Work {
-  pub generation: Arc<Generation>,
-  pub fields: Fields,
+  pub db: Arc<Database>,
   pub metrics: Arc<Metrics>,
-  pub documents: Vec<DocAddress>,
+  pub documents: Vec<(u64, EventId)>,
   /// The first document no builder has taken.
   pub next: AtomicUsize,
   /// A batch is handed over when it holds about this much or this many operations.
@@ -45,12 +47,14 @@ impl Work {
         break;
       }
       let to = self.documents.len().min(from + RANGE);
-      for &address in &self.documents[from..to] {
-        let stored = self.generation.stored(&self.fields, address)?;
-        let id = stored.event.id;
-        match document(&stored.event, stored.seq, stored.origin_seq) {
+      let reader = Reader::of(&*self.db)?;
+      for &(seq, id) in &self.documents[from..to] {
+        let Some(stored) = reader.stored_at(id, seq)? else {
+          continue;
+        };
+        match document(&stored.indexed, stored.seq, stored.origin_seq) {
           Ok(document) => {
-            bytes += stored.bytes + DOCUMENT_OVERHEAD;
+            bytes += 2 * stored.bytes + DOCUMENT_OVERHEAD;
             batch.push(BulkOp::Index {
               id,
               version: stored.seq,
@@ -66,6 +70,7 @@ impl Work {
           bytes = 0;
         }
       }
+      drop(reader);
     }
     if !batch.is_empty() {
       // Nobody receives: the step failed and says why.

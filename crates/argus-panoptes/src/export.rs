@@ -34,7 +34,7 @@ use argus_rules::MetaOp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::publication::sync_dir;
+use crate::files::sync_dir;
 
 /// Version 3 is the version 2 JSONL (schema 2 rows) compressed, with a manifest. A restore also
 /// reads the uncompressed versions 1 (whole kind 5 events) and 2.

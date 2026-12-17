@@ -32,7 +32,7 @@ use argus_meta::{MetaDb, PinnedFile};
 use argus_obs::Metrics;
 use serde::{Deserialize, Serialize};
 
-use crate::publication::atomic_write;
+use crate::files::atomic_write;
 
 pub const STATE_FILE: &str = "meta-check.json";
 const VERSION: u64 = 1;

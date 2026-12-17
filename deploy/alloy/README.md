@@ -38,11 +38,10 @@ probe 系列の消失も発報する。意図した非公開期間はこの規�
 | job | 待受（既定値） | 中身 |
 | --- | --- | --- |
 | `argus-serve` | `<ARGUS_SERVE_METRICS_IP>:9090` | serve の指標。serve はこのアドレスだけで待ち受ける（公開の待ち受けは backend のアドレス） |
-| `argus-ingest` | `<ARGUS_INGEST_METRICS_IP>:9091` | ingest が最後に書いた `ingest.prom`、その書き込み時刻 `argus_ingest_metrics_file_mtime_seconds`、週次検査の `argus_maintenance_*` |
-| `argus-mirror` | `<ARGUS_MIRROR_METRICS_IP>:19191` | mirror の指標 |
+| `argus-ingest` | `<ARGUS_INGEST_METRICS_IP>:9091` | ingest が最後に書いた `ingest.prom`、その書き込み時刻 `argus_ingest_metrics_file_mtime_seconds`、週次検査の `argus_maintenance_*`、ingest の中の mirror の `argus_mirror_*`（R3 から） |
 
 アドレスは `.env` の `ARGUS_METRICS_SUBNET`・`ARGUS_METRICS_GATEWAY_IP`・`ARGUS_SERVE_METRICS_IP`・
-`ARGUS_INGEST_METRICS_IP`・`ARGUS_MIRROR_METRICS_IP` で変えられる（serve は `argus.toml` の
+`ARGUS_INGEST_METRICS_IP` で変えられる（serve は `argus.toml` の
 `metrics_listen` も合わせる）。Alloy に Docker socket の権限は要らない。ホストから
 `curl -fsS http://<ARGUS_SERVE_METRICS_IP>:9090/metrics` のように確かめる。serve を止めると scrape が失敗する
 （`up == 0`）ことも確かめる。
@@ -52,19 +51,23 @@ ingest の停止は `argus_ingest_metrics_file_mtime_seconds` が進まないこ
 
 週次の停止済みストア検査は ingest 自身が行う（[運用ガイド §6.1](../../docs/operations.md#61-週次の停止済みストアの検査)）。
 ingest が止まっている間は `argus_maintenance_meta_check_in_progress` が 1 になり、最長 30 分だけ
-`ArgusIngestStopped`・`ArgusLastEventOld`・`ArgusReaderOld` を抑える。検査の間も新しい ingest の
+`ArgusIngestStopped`・`ArgusLastEventOld` を抑える。検査の間も新しい ingest の
 プロセスが `/metrics` に答えるので、この値は検査中も見える。失敗は `ArgusMaintenanceMetaCheckFailed`、
 8 日以上の未実施は `ArgusMaintenanceMetaCheckMissed` が出す。状態はデータディレクトリの
 `weekly-check.json` にあり、再起動しても消えない。backfill は spool の `backfill.prom` を
 実行中に見る。規則の同期期限は毎時照合を対象とする。
 `window="daily"` と `window="monthly"` の最終成功もダッシュボードに載せる。
-reader age は保持中の最古の reader の年齢で、更新のない期間にも増える。
 安全モードと ingest 停止は同時に発報することがある。
 
-## argus-mirror の metrics と OpenSearch の規則
+## mirror の metrics と OpenSearch の規則
 
-OpenSearch と `argus-mirror` を動かすときに使う（[運用ガイド §8](../../docs/operations.md#8-監視)）。`argus-mirror` の
-`/metrics` は監視用ネットワークの `ARGUS_MIRROR_METRICS_IP:19191` にある（上の表）。
+OpenSearch を動かすときに使う（[運用ガイド §8](../../docs/operations.md#8-監視)）。mirror は R3 から ingest の中で動き、
+その指標は ingest の `/metrics`（job `argus-ingest`）に出る。`ArgusMirrorDown` は mirror の作り直しが 15 分に
+3 回以上か、mirror の指標そのものが無い（OpenSearch の URL を渡していない ingest）ときに出る。
+
+events.redb の写しとジャーナルの保管は `alerts.yaml` の `ArgusEventsCopyStale`（36 時間成功が無い、
+または一度も無い）と `ArgusJournalArchiveLarge`（保管が 4 GiB を超えた、書き込みの失敗、記録の欠け）が見る。
+試験は `events-alerts.test.yaml`。
 
 `opensearch-alerts.yaml` は索引の流し込みの完了後に ruler へ取り込み、計画した停止の間は抑える。
 試験は `opensearch-alerts.test.yaml`（`promtool test rules`）。ヒープと GC には指標がないので、

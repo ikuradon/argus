@@ -56,14 +56,14 @@ impl Drop for Serve {
 }
 
 impl Serve {
-  fn start(root: &Path, snapshots: &Path, alias: &str, limits: &str) -> Self {
-    Self::start_on(root, snapshots, alias, limits, None)
+  fn start(root: &Path, opensearch: &str, alias: &str, limits: &str) -> Self {
+    Self::start_on(root, opensearch, alias, limits, None)
   }
 
   /// Start on the given `(http, ws, metrics)` ports, e.g. those of a serve that was just stopped.
   fn start_on(
     root: &Path,
-    snapshots: &Path,
+    opensearch: &str,
     alias: &str,
     limits: &str,
     ports: Option<(u16, u16, u16)>,
@@ -83,6 +83,9 @@ listen = "127.0.0.1:{http_port}"
 ws_listen = "127.0.0.1:{ws_port}"
 metrics_listen = "127.0.0.1:{metrics_port}"
 {limits}
+[opensearch]
+url = "{opensearch}"
+timeout_ms = 5000
 "#
       ),
     )
@@ -124,8 +127,6 @@ metrics_listen = "127.0.0.1:{metrics_port}"
         "nofile=16384:16384",
         "--user",
         "65534:65534",
-        "--mount",
-        &bind(snapshots, "/view/snapshots"),
         "--mount",
         &bind(&binary, "/usr/local/bin/argus"),
         "--mount",
@@ -193,13 +194,13 @@ metrics_listen = "127.0.0.1:{metrics_port}"
     assert_ne!(container["HostConfig"]["PidMode"], "host");
     assert_ne!(container["HostConfig"]["IpcMode"], "host");
     assert_eq!(container["HostConfig"]["ReadonlyRootfs"], true);
-    let mounts = container["Mounts"].as_array().unwrap();
-    assert_eq!(
-      mounts
+    assert!(
+      container["Mounts"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|mount| mount["Destination"] == "/view/snapshots")
-        .unwrap()["RW"],
-      false
+        .all(|mount| mount["RW"] == false),
+      "serve mounts nothing writable"
     );
     server
   }
@@ -328,12 +329,12 @@ fn initial(socket: &mut relay::Socket, subid: &str, filters: &[Value]) -> Vec<Ev
 
 #[test]
 fn s3_lifetime_simple_pool_replays_req_and_receives_a_new_publication() {
-  let env = Fixture::new(1, 10_000, 10_000);
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
   let serve = Serve::start(
     env.root(),
-    &env.data.join("snapshots"),
+    env.opensearch_url(),
     "serve",
     "ws_max_lifetime=3\nrequests_per_minute=6000\nrequest_burst=1000",
   );
@@ -445,11 +446,11 @@ fn observe_simple_pool(
 
 #[test]
 fn s3r_serve_restart_closes_with_1001_and_simple_pool_resubscribes_on_the_new_serve() {
-  let env = Fixture::new(1, 10_000, 10_000);
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
   let limits = "requests_per_minute=6000\nrequest_burst=1000";
-  let serve = Serve::start(env.root(), &env.data.join("snapshots"), "serve", limits);
+  let serve = Serve::start(env.root(), env.opensearch_url(), "serve", limits);
   serve.ready();
   let signer = Signer::new(7);
   let mut first = post(&signer, env.now, 1, vec![]);
@@ -479,7 +480,7 @@ fn s3r_serve_restart_closes_with_1001_and_simple_pool_resubscribes_on_the_new_se
       assert!(started.elapsed() < Duration::from_secs(25));
       let next = Serve::start_on(
         env.root(),
-        &env.data.join("snapshots"),
+        env.opensearch_url(),
         "serve",
         limits,
         Some(ports),
@@ -495,107 +496,13 @@ fn s3r_serve_restart_closes_with_1001_and_simple_pool_resubscribes_on_the_new_se
 }
 
 #[test]
-fn s3_o1_simple_pool_replays_and_the_gap_is_searchable() {
-  use argus_index::{CommitPayload, Fields};
-  use argus_rules::IndexedEvent;
-  use std::os::unix::fs::PermissionsExt;
-  use tantivy::{Document, Index, TantivyDocument, merge_policy::NoMergePolicy};
-
-  let root = tempfile::tempdir_in(std::env::var_os("ARGUS_E2E_RUN_DIR").unwrap()).unwrap();
-  let snapshots = root.path().join("snapshots");
-  fs::create_dir(&snapshots).unwrap();
-  let signer = Signer::new(7);
-  let now = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .unwrap()
-    .as_secs();
-  let event = |n, suffix| {
-    let mut event = post(&signer, now, n, vec![]);
-    event.content = Sensitive::new(format!("lifetime {suffix}"));
-    signer.sign(&mut event);
-    event
-  };
-  let first = event(1, "first");
-  let gap = event(2, "gapissue");
-  let second = event(3, "second");
-  let fields = Fields::default();
-  let publish = |batch: u64, events: &[(&Event, bool)]| {
-    let path = snapshots.join(batch.to_string());
-    fs::create_dir(&path).unwrap();
-    let index = Index::create_in_dir(&path, fields.schema.clone()).unwrap();
-    fields.register(&index).unwrap();
-    let mut writer = index
-      .writer_with_num_threads::<TantivyDocument>(1, 15_000_000)
-      .unwrap();
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-    for (i, (event, broken)) in events.iter().enumerate() {
-      let seq = (i + 1) as u64;
-      let full = fields
-        .document(
-          &IndexedEvent {
-            event: (*event).clone(),
-            sources: [Sensitive::new("fixture".to_string())].into(),
-            judge_version: 1,
-            annotations: Default::default(),
-          },
-          seq,
-          seq,
-        )
-        .unwrap()
-        .into_tantivy_document();
-      let mut doc = TantivyDocument::default();
-      for (field, value) in full.field_values() {
-        if !broken || field != fields.raw {
-          doc.add_field_value(field, value);
-        }
-      }
-      writer.add_document(doc).unwrap();
-    }
-    let payload = CommitPayload {
-      batch,
-      max_seq: events.len() as u64,
-      store_id: Some("simple-pool-o1-fixture".to_string()),
-      ..CommitPayload::default()
-    };
-    let mut commit = writer.prepare_commit().unwrap();
-    commit.set_payload(&serde_json::to_string(&payload).unwrap());
-    commit.commit().unwrap();
-    writer.wait_merging_threads().unwrap();
-    for file in ["meta.json", ".managed.json"] {
-      fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    let pending = snapshots.join("CURRENT.next");
-    fs::write(&pending, format!("{batch}\n")).unwrap();
-    fs::rename(pending, snapshots.join("CURRENT")).unwrap();
-  };
-  publish(1, &[(&first, false)]);
-  let serve = Serve::start(root.path(), &snapshots, "serve", "live_park_max=1");
-  serve.ready();
-  observe_simple_pool_replay(
-    &serve,
-    &first,
-    &second,
-    Some(&gap),
-    || publish(2, &[(&first, false), (&gap, true)]),
-    || {
-      publish(3, &[(&first, false), (&gap, false), (&second, false)]);
-      wait("gap available using HTTP search", || {
-        let (status, found) = serve.search("gapissue", 20, None);
-        (status == 200 && found["hits"][0]["event"]["id"] == json!(gap.id)).then_some(())
-      });
-    },
-  );
-}
-
-#[test]
 fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
-  let env = Fixture::new(1, 10_000, 10_000);
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
-  let snapshots = env.data.join("snapshots");
   let serve = Serve::start(
     env.root(),
-    &snapshots,
+    env.opensearch_url(),
     "pythia",
     "requests_per_minute = 6000\nrequest_burst = 1000",
   );
@@ -689,7 +596,7 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
   send(&mut socket, json!(["COUNT", "sentinel", {}]));
   assert_eq!(
     recv(&mut socket),
-    json!(["CLOSED", "sentinel", "unsupported: COUNT"])
+    json!(["CLOSED", "sentinel", "unsupported: COUNT needs search"])
   );
 
   let got = initial(
@@ -717,6 +624,15 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
       ]
     ),
     [protected.id]
+  );
+  // An until in the past is answered once (api.md §3.3).
+  assert_eq!(
+    recv(&mut socket),
+    json!([
+      "CLOSED",
+      "tag",
+      "live updates only without an until in the past"
+    ])
   );
   assert_eq!(
     initial(
@@ -765,8 +681,9 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
     );
     token = page["next_cursor"].clone();
   }
+  // OpenSearch pages have no depth cap: the cursor walks to the end.
   assert!(token.is_null());
-  assert_eq!(actual, expected[..200]);
+  assert_eq!(actual, expected);
   let (status, page) = serve.search("kind:1", 1, None);
   assert_eq!(status, 200);
   let token = &page["next_cursor"];
@@ -790,26 +707,21 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
     let (status, page) = serve.search("kind:1", 10, None);
     (status == 200 && page["hits"].as_array()?.len() == 7).then_some(())
   });
+  // The newest-order cursor continues after its last hit in the current index: the deleted
+  // events are gone, the rest follow.
   let (status, page) = serve.search("kind:1", 100, Some(token));
   assert_eq!(status, 200, "{page}");
-  assert_eq!(page["hits"], json!([]));
+  let rest: Vec<EventId> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| serde_json::from_value(hit["event"]["id"].clone()).unwrap())
+    .collect();
+  assert_eq!(rest, expected[200..]);
   assert_eq!(page["next_cursor"], Value::Null);
-  let copy_root = tempfile::Builder::new()
-    .prefix("copied-")
-    .tempdir_in(env.root())
-    .unwrap();
-  let copy = copy_root.path().join("snapshots");
-  assert!(
-    Command::new("cp")
-      .arg("-a")
-      .arg(snapshots)
-      .arg(&copy)
-      .status()
-      .unwrap()
-      .success()
-  );
   ingest.kill();
-  let copied = Serve::start(env.root(), &copy, "serve", "");
+  // A second serve on the same OpenSearch: its cursor key is new.
+  let copied = Serve::start(env.root(), env.opensearch_url(), "serve", "");
   copied.ready();
   assert_eq!(
     copied.search("kind:1", 1, None).1["hits"][0]["event"]["id"],
@@ -824,12 +736,12 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
 
 #[test]
 fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
-  let env = Fixture::new(1, 500, 500);
+  let env = Fixture::new(1, 500, 500).with_opensearch();
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
   let serve = Serve::start(
     env.root(),
-    &env.data.join("snapshots"),
+    env.opensearch_url(),
     "serve",
     "requests_per_minute = 6000\nrequest_burst = 1000",
   );
@@ -883,10 +795,15 @@ fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
       .is_empty()
     );
   }
-  send(&mut socket, json!(["REQ", "too-many", filter]));
+  // Over the connection's live limit the REQ is answered once (api.md §3.4).
+  assert!(initial(&mut socket, "too-many", std::slice::from_ref(&filter)).is_empty());
   assert_eq!(
     recv(&mut socket),
-    json!(["CLOSED", "too-many", "error: connection subscription limit"])
+    json!([
+      "CLOSED",
+      "too-many",
+      "live updates unavailable: connection subscription limit"
+    ])
   );
   send(&mut socket, json!(["CLOSE", "sub-0"]));
   assert!(initial(&mut socket, "replacement", std::slice::from_ref(&filter)).is_empty());
@@ -918,7 +835,7 @@ fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
     } else {
       assert_eq!(
         recv(&mut control),
-        json!(["CLOSED", "fragment", "unsupported: COUNT"])
+        json!(["CLOSED", "fragment", "unsupported: COUNT needs search"])
       );
     }
   }
@@ -1034,11 +951,11 @@ fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
 
 #[test]
 fn s3_polling_delivers_live_while_spool_commits() {
-  let mut env = Fixture::new(1, 10_000, 10_000);
+  let mut env = Fixture::new(1, 10_000, 10_000).with_opensearch();
   env.settings("batch_events = 250\nspool_batch_events = 100");
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
-  let serve = Serve::start(env.root(), &env.data.join("snapshots"), "serve", "");
+  let serve = Serve::start(env.root(), env.opensearch_url(), "serve", "");
   serve.ready();
   let signer = Signer::new(7);
   let expected: Vec<_> = (0..32)
@@ -1212,12 +1129,12 @@ fn s3_thousand_registered_subscriptions_receive_the_entire_burst() {
   if std::env::var_os("ARGUS_S3_FANOUT").is_none() {
     return;
   }
-  let env = Fixture::new(1, 10_000, 10_000);
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
   let mut ingest = env.relay_ingest();
   ready(&mut ingest, A);
   let serve = Serve::start(
     env.root(),
-    &env.data.join("snapshots"),
+    env.opensearch_url(),
     "serve",
     // Model the measurement clients sharing loopback, with the same IP
     // byte allowance as the isolated fanout configuration.

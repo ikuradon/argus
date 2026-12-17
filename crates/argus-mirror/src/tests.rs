@@ -1,30 +1,33 @@
-//! The mirror against generations the Panoptes writer publishes and an in-memory OpenSearch with
-//! external versioning.
+//! The mirror against the events.redb the Panoptes writer commits to and an in-memory OpenSearch
+//! with external versioning.
 
 use std::{
   cell::RefCell,
   collections::{BTreeMap, BTreeSet, VecDeque},
-  fs,
   num::NonZeroUsize,
-  os::unix::fs::PermissionsExt,
-  path::{Path, PathBuf},
-  sync::Arc,
+  path::PathBuf,
+  rc::Rc,
+  sync::{Arc, atomic::AtomicBool},
   time::{Duration, Instant},
 };
 
-use argus_index::Fields;
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
-use argus_os::{BulkItem, BulkOp, BulkOutcome, Error, IdPage, IdScan, MirrorState, Pit, mapping};
-use argus_panoptes::{Changes, Options, Recovery, Startup, Writer, current};
+use argus_os::{
+  BulkItem, BulkOp, BulkOutcome, Error, IdPage, IdScan, MirrorState, Pit, SourceState, mapping,
+};
+use argus_panoptes::{Changes, Committed, Options, Recovery, Startup, Writer, store::Reader};
 use argus_proto::{Judged, SourcedEvent, Verdict, Version, Via};
-use argus_rules::Denylist;
+use argus_rules::{Denylist, IndexedEvent};
+use redb::Database;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{
-  generation::Generation,
+  REBUILD_REQUEST, RECONCILE_REQUEST,
   metrics::Metrics,
   mirror::{Failure, Mirror, Tuning, unix_now},
   target::Target,
+  write_sources,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -99,16 +102,21 @@ struct Store {
   metrics: argus_obs::Metrics,
 }
 
+/// Where the store is.
+struct Published {
+  batch: u64,
+  max_seq: u64,
+  store_id: String,
+}
+
 impl Store {
   fn new() -> Self {
     let dir = tempfile::tempdir().unwrap();
     let metrics = argus_obs::Metrics::new(["relay-a".into(), "relay-b".into()], []).unwrap();
-    let Startup::Ready(writer) = Writer::open(
+    let Startup::Ready(mut writer) = Writer::open(
       Options {
         root: dir.path().join("data"),
         backup: dir.path().join("backup"),
-        signal: dir.path().join("generation.sock"),
-        retention: Duration::from_secs(600),
       },
       Recovery::Normal,
       &metrics,
@@ -116,6 +124,7 @@ impl Store {
     .unwrap() else {
       panic!("the writer entered safe mode");
     };
+    writer.set_gone_retention(Duration::ZERO);
     Self {
       dir,
       writer,
@@ -123,8 +132,13 @@ impl Store {
     }
   }
 
-  fn snapshots(&self) -> PathBuf {
-    self.dir.path().join("data/snapshots")
+  /// The data directory, where the request files go.
+  fn root(&self) -> PathBuf {
+    self.dir.path().join("data")
+  }
+
+  fn db(&self) -> Arc<Database> {
+    self.writer.database()
   }
 
   fn commit(&mut self, events: impl IntoIterator<Item = Judged>) {
@@ -135,7 +149,7 @@ impl Store {
     self.writer.commit(changes, NOW, &self.metrics).unwrap();
   }
 
-  /// Purge what has expired by `now`.
+  /// Purge what has expired by `now`, and prune the `gone` rows older than it.
   fn purge(&mut self, now: u64) {
     let denylist = Denylist::parse(br#"{"source":"test","pubkeys":[]}"#).unwrap();
     let limit = NonZeroUsize::new(1000).unwrap();
@@ -145,29 +159,32 @@ impl Store {
       .unwrap();
   }
 
-  /// Remove a retired generation, as Panoptes does after its retention.
-  fn collect(&self, batch: u64) {
-    fs::remove_dir_all(self.snapshots().join(batch.to_string())).unwrap();
+  fn published(&self) -> Published {
+    let payload = self.writer.payload();
+    Published {
+      batch: payload.batch,
+      max_seq: payload.max_seq,
+      store_id: payload.store_id.clone().unwrap_or_default(),
+    }
   }
 
-  fn published(&self) -> Generation {
-    let batch = current(&self.snapshots()).unwrap().unwrap();
-    Generation::open(&Fields::default(), &self.snapshots(), batch).unwrap()
-  }
-
-  /// Id and `seq` of every document of the published generation.
+  /// Id and `seq` of every document of events.redb.
   fn documents(&self) -> BTreeMap<String, u64> {
-    let fields = Fields::default();
-    let generation = self.published();
-    generation
-      .added(None, None)
+    let reader = Reader::of(&*self.db()).unwrap();
+    reader
+      .sorted_ids()
       .unwrap()
       .into_iter()
-      .map(|address| {
-        let stored = generation.stored(&fields, address).unwrap();
-        (stored.event.id.to_hex(), stored.seq)
+      .map(|id| {
+        let id = EventId::from_bytes(id);
+        (id.to_hex(), reader.seq(id).unwrap().unwrap())
       })
       .collect()
+  }
+
+  /// Ask for a reconcile or a rebuild, as `argus mirror` does.
+  fn request(&self, name: &str) {
+    crate::request(&self.root(), name).unwrap();
   }
 }
 
@@ -200,6 +217,13 @@ struct Server {
   indexes: BTreeMap<String, Index>,
   alias: Option<String>,
   state: Option<MirrorState>,
+  /// The source document.
+  source: Option<SourceState>,
+  /// `(store_id, source_max_seq, the state's max_seq then)` of every write.
+  sources_written: Vec<(String, u64, Option<u64>)>,
+  /// Writes of the source document are answered with this status (400: repeating cannot mend
+  /// it; 503: the cluster is busy).
+  refuse_source: Option<u16>,
   created: u32,
   faults: VecDeque<Fault>,
   /// An id whose items are always answered with this status, to be sent again.
@@ -211,8 +235,8 @@ struct Server {
   down: bool,
   /// What every bulk request and page of the id scan takes.
   slow: Option<Duration>,
-  /// Written when the next bulk request arrives: a publication during a fill.
-  publish: Option<(PathBuf, Vec<u8>)>,
+  /// Run when the next bulk request arrives: a commit during a fill.
+  on_bulk: Option<Box<dyn FnOnce()>>,
   /// Refresh intervals set, as `(index, interval)`.
   intervals: Vec<(String, String)>,
   /// Operations received, for asserting what a step sends.
@@ -328,6 +352,24 @@ impl Target for &Fake {
     Ok(())
   }
 
+  async fn put_source(&self, source: &SourceState) -> Result<(), Error> {
+    self.answers()?;
+    let mut server = self.0.borrow_mut();
+    if let Some(status) = server.refuse_source {
+      return Err(Error::Status {
+        status,
+        kind: Some("refused_by_the_test".into()),
+        reason: None,
+      });
+    }
+    let state = server.state.as_ref().map(|state| state.max_seq);
+    server
+      .sources_written
+      .push((source.store_id.clone(), source.source_max_seq, state));
+    server.source = Some(source.clone());
+    Ok(())
+  }
+
   async fn alias_target(&self) -> Result<Option<String>, Error> {
     self.answers()?;
     Ok(self.0.borrow().alias.clone())
@@ -425,8 +467,8 @@ impl Target for &Fake {
     self.delay().await;
     self.answers()?;
     let mut server = self.0.borrow_mut();
-    if let Some((path, content)) = server.publish.take() {
-      fs::write(path, content).unwrap();
+    if let Some(commit) = server.on_bulk.take() {
+      commit();
     }
     let fault = server.faults.pop_front();
     if let Some(Fault::Unreachable) = fault {
@@ -548,13 +590,20 @@ fn tuning() -> Tuning {
   }
 }
 
-fn mirror<'a>(fake: &'a Fake, root: &Path) -> (Mirror<&'a Fake>, Arc<Metrics>) {
+fn mirror<'a>(fake: &'a Fake, store: &Store) -> (Mirror<&'a Fake>, Arc<Metrics>) {
   let metrics = Arc::new(Metrics::new().unwrap());
-  let mirror = Mirror::new(fake, root.into(), Arc::clone(&metrics), tuning(), false);
+  let mirror = Mirror::new(
+    fake,
+    store.db(),
+    store.root(),
+    Arc::clone(&metrics),
+    tuning(),
+    false,
+  );
   (mirror, metrics)
 }
 
-/// The index holds exactly the published documents, and the state says which generation.
+/// The index holds exactly the documents of events.redb, and the state says which batch.
 fn assert_mirrored(fake: &Fake, store: &Store) {
   assert_eq!(fake.documents(), store.documents());
   let generation = store.published();
@@ -575,7 +624,7 @@ async fn a_new_index_is_filled_then_followed_by_differences() {
   let mut store = Store::new();
   store.commit((0..10).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
 
   assert!(mirror.step().await.unwrap());
   assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
@@ -589,6 +638,7 @@ async fn a_new_index_is_filled_then_followed_by_differences() {
   assert_eq!(kinds(&fake.sent()), (3, 0), "only the new documents");
   assert_eq!(metrics.indexed.get(), 13);
   assert_eq!(metrics.reconciles.get(), 0);
+  metrics.refresh_lag();
   assert_eq!(metrics.lag_generations.get(), 0);
   assert_eq!(metrics.lag_seconds.get(), 0.0);
 }
@@ -598,7 +648,7 @@ async fn a_rewrite_is_indexed_again_and_not_deleted() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, _) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   let before = fake.documents()[&hex_id(1)];
   fake.sent();
@@ -611,12 +661,117 @@ async fn a_rewrite_is_indexed_again_and_not_deleted() {
   assert!(fake.documents()[&hex_id(1)] > before);
 }
 
+/// The document of a hex id as the fake holds it.
+fn held_document(fake: &Fake, id: &str) -> Value {
+  let server = fake.0.borrow();
+  let index = server.alias.clone().unwrap();
+  server.indexes[&index].docs[id].1.clone()
+}
+
+#[tokio::test]
+async fn documents_carry_the_original_its_sources_and_judgement() {
+  let mut store = Store::new();
+  store.commit((0..2).map(note));
+  let fake = Fake::default();
+  let (mut mirror, _) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  let document = held_document(&fake, &hex_id(1));
+  let original = serde_json::to_value(&note(1).sourced.event).unwrap();
+  assert_eq!(document["event"], original);
+  assert_eq!(document["sources"], serde_json::json!(["relay-a"]));
+  assert_eq!(
+    document["judge"],
+    serde_json::json!({"version": 1, "annotations": {}})
+  );
+  assert!(document.get("spam").is_none());
+
+  // A second source rewrites the document, and the new one names both.
+  store.commit([judged(1, 1, vec![], "relay-b")]);
+  mirror.step().await.unwrap();
+  let document = held_document(&fake, &hex_id(1));
+  assert_eq!(
+    document["sources"],
+    serde_json::json!(["relay-a", "relay-b"])
+  );
+  assert_eq!(document["event"], original);
+  assert!(document["seq"].as_u64() > document["origin_seq"].as_u64());
+}
+
+fn committed(batch: u64, max_seq: u64) -> Committed {
+  Committed {
+    store_id: "store".into(),
+    batch,
+    max_seq,
+  }
+}
+
+/// The `source_max_seq` of every source write so far.
+fn sources_written(fake: &Fake) -> Vec<u64> {
+  let server = fake.0.borrow();
+  server.sources_written.iter().map(|write| write.1).collect()
+}
+
+#[tokio::test]
+async fn the_source_is_written_at_most_once_a_second_the_newest_last_and_the_acked_seq_at_stop() {
+  use std::sync::atomic::Ordering;
+  let fake = Fake::default();
+  let metrics = Metrics::new().unwrap();
+  let stop = AtomicBool::new(false);
+  let (commits, receiver) = watch::channel(committed(1, 10));
+  let driver = async {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sources_written(&fake), [10], "the first commit at once");
+    commits.send_replace(committed(2, 20));
+    commits.send_replace(committed(3, 30));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sources_written(&fake), [10], "not twice in a second");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(sources_written(&fake), [10, 30], "the newest, later");
+    assert_eq!(metrics.progress.committed_seq.load(Ordering::Acquire), 30);
+    // The mirror got to 25 when ingest stops.
+    metrics.progress.acked(3, 25);
+    stop.store(true, Ordering::Release);
+  };
+  let target = &fake;
+  tokio::join!(write_sources(&target, receiver, &metrics, &stop), driver);
+  assert_eq!(
+    sources_written(&fake),
+    [10, 30, 25],
+    "the acknowledged seq last"
+  );
+  assert_eq!(fake.0.borrow().source.as_ref().unwrap().store_id, "store");
+}
+
+#[tokio::test]
+async fn a_source_write_that_failed_is_tried_again_and_a_stop_before_any_ack_writes_nothing() {
+  use std::sync::atomic::Ordering;
+  // Refused for good (400) or for now (503): tried again a second later all the same.
+  for status in [400, 503] {
+    let fake = Fake::default();
+    fake.0.borrow_mut().refuse_source = Some(status);
+    let metrics = Metrics::new().unwrap();
+    let stop = AtomicBool::new(false);
+    let (_commits, receiver) = watch::channel(committed(1, 10));
+    let driver = async {
+      tokio::time::sleep(Duration::from_millis(300)).await;
+      assert!(sources_written(&fake).is_empty());
+      fake.0.borrow_mut().refuse_source = None;
+      tokio::time::sleep(Duration::from_millis(1200)).await;
+      assert_eq!(sources_written(&fake), [10], "{status}");
+      stop.store(true, Ordering::Release);
+    };
+    let target = &fake;
+    tokio::join!(write_sources(&target, receiver, &metrics, &stop), driver);
+    assert_eq!(sources_written(&fake), [10], "{status}");
+  }
+}
+
 #[tokio::test]
 async fn kind_5_deletions_and_expiry_purges_are_deleted() {
   let mut store = Store::new();
   store.commit((0..3).map(note).chain([expiring(3, NOW + 100)]));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   assert_eq!(fake.documents().len(), 4);
   fake.sent();
@@ -636,53 +791,101 @@ async fn kind_5_deletions_and_expiry_purges_are_deleted() {
 }
 
 #[tokio::test]
-async fn skipped_generations_and_merges_are_taken_as_one_difference() {
+async fn several_batches_are_taken_as_one_difference() {
   let mut store = Store::new();
   store.commit((0..4).map(note));
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, _) = mirror(&fake, &store);
   mirror.step().await.unwrap();
-  let held = store.published();
   fake.sent();
 
-  // Many small commits, so the writer merges segments, with deletions, a rewrite, and an event that
-  // comes and goes between two looks of the mirror.
+  // Deletions, a rewrite, and an event that comes and goes between two looks of the mirror.
   store.commit([note(100), deletion(200, &[2])]);
   store.commit([deletion(201, &[100]), judged(1, 1, vec![], "relay-b")]);
-  let mut n = 4;
-  loop {
+  for n in 4..10 {
     store.commit([note(n)]);
-    n += 1;
-    let published = store.published();
-    // Every commit adds a segment; fewer than that means they were merged, and the first one, which
-    // the mirror holds, with them.
-    if published.segment_ids().is_disjoint(&held.segment_ids()) {
-      break;
-    }
-    assert!(n < 100, "the writer never merged the first segment");
   }
   store.commit([deletion(202, &[0])]);
   mirror.step().await.unwrap();
   assert_mirrored(&fake, &store);
-  // The merged documents are not sent again; the rewrite and the new ones are.
+  // The rewrite and the new ones are indexed; the one that came and went is only deleted (at the
+  // seq of its removal, which finds nothing).
   let sent = fake.sent();
-  assert_eq!(kinds(&sent), (n as usize - 4 + 1, 2), "{sent:?}");
+  assert_eq!(kinds(&sent), (1 + 6, 3), "{sent:?}");
   assert!(!sent.iter().any(|(_, id)| *id == hex_id(3)));
+  assert!(sent.contains(&("delete".into(), hex_id(100))));
+  assert!(!sent.contains(&("index".into(), hex_id(100))));
 }
 
 #[tokio::test]
-async fn the_difference_survives_the_collection_of_the_held_generation() {
+async fn a_page_ends_at_a_batch_boundary_and_a_large_batch_is_taken_whole() {
+  let mut store = Store::new();
+  store.commit([note(0)]);
+  let fake = Fake::default();
+  let (mut mirror, metrics) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  // One batch larger than a page, then batches that together are.
+  store.commit((1..5000).map(note));
+  for n in 0..30 {
+    store.commit((5000 + n * 200..5200 + n * 200).map(note));
+  }
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  assert_eq!(metrics.indexed.get(), 11_000);
+}
+
+#[tokio::test]
+async fn a_batch_without_documents_moves_the_position_and_not_the_index() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
-  let held = fake.state().generation;
+  fake.sent();
+  let before = store.published();
+  // A position only: a batch with no seq.
+  let changes = Changes {
+    positions: [(
+      Sensitive::new("relay-a".into()),
+      argus_proto::SourcePosition {
+        live: Some(7),
+        spool: None,
+      },
+    )]
+    .into(),
+    ..Changes::default()
+  };
+  store.writer.commit(changes, NOW, &store.metrics).unwrap();
+  let after = store.published();
+  assert_eq!(after.max_seq, before.max_seq);
+  assert_eq!(after.batch, before.batch + 1);
+  metrics.progress.committed(after.batch, after.max_seq);
+  assert!(!mirror.step().await.unwrap(), "nothing to send");
+  assert!(fake.sent().is_empty());
+  metrics.refresh_lag();
+  assert_eq!(metrics.generation.get() as u64, after.batch);
+  assert_eq!(metrics.lag_generations.get(), 0);
+}
 
-  store.commit([deletion(100, &[1])]);
-  fs::remove_dir_all(store.snapshots().join(held.to_string())).unwrap();
+#[tokio::test]
+async fn a_delete_older_than_the_held_document_is_not_an_error() {
+  let mut store = Store::new();
+  store.commit((0..3).map(note));
+  let fake = Fake::default();
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
-  assert_mirrored(&fake, &store);
+  // OpenSearch holds a newer version than the removal's seq (a put that came after it).
+  {
+    let mut server = fake.0.borrow_mut();
+    let index = server.alias.clone().unwrap();
+    let held = server.indexes.get_mut(&index).unwrap();
+    held.docs.get_mut(&hex_id(1)).unwrap().0 = 1_000;
+  }
+  store.commit([deletion(100, &[1])]);
+  assert!(mirror.step().await.unwrap());
+  assert_eq!(metrics.rejected.get(), 0);
+  assert_eq!(fake.documents()[&hex_id(1)], 1_000);
+  assert_eq!(fake.state().max_seq, store.published().max_seq);
 }
 
 #[tokio::test]
@@ -690,7 +893,7 @@ async fn a_restart_catches_up_and_reconciles_both_ways() {
   let mut store = Store::new();
   store.commit((0..10).map(note));
   let fake = Fake::default();
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
   first.step().await.unwrap();
   drop(first);
 
@@ -707,29 +910,65 @@ async fn a_restart_catches_up_and_reconciles_both_ways() {
   }
   fake.sent();
 
-  // The state's generation is collected, so both sides are compared whole.
-  store.collect(fake.state().generation);
-  let (mut second, metrics) = mirror(&fake, &store.snapshots());
+  // A reconcile is asked for, so both sides are compared whole.
+  store.request(RECONCILE_REQUEST);
+  let (mut second, metrics) = mirror(&fake, &store);
   second.step().await.unwrap();
   assert_mirrored(&fake, &store);
   assert_eq!(metrics.reconciles.get(), 1);
   // The three new ones and the lost one; the orphan and the three deleted.
   assert_eq!(kinds(&fake.sent()), (4, 4));
+  assert!(!store.root().join(RECONCILE_REQUEST).exists(), "done");
+
+  // Asked for while the mirror runs.
+  {
+    let mut server = fake.0.borrow_mut();
+    let held = server.indexes.get_mut("argus-events-v1").unwrap();
+    held.docs.remove(&hex_id(4)).unwrap();
+  }
+  store.request(RECONCILE_REQUEST);
+  assert!(second.step().await.unwrap());
+  assert_eq!(metrics.reconciles.get(), 2);
+  assert_mirrored(&fake, &store);
 }
 
 #[tokio::test]
-async fn a_restart_beside_the_states_generation_takes_the_difference_from_it() {
+async fn a_restart_behind_the_gone_floor_reconciles() {
   let mut store = Store::new();
   store.commit((0..10).map(note));
   let fake = Fake::default();
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
+  first.step().await.unwrap();
+  drop(first);
+
+  store.commit([deletion(100, &[0, 5])]);
+  store.commit([note(10)]);
+  // The removals are pruned from the log before the mirror saw them.
+  store.purge(unix_now() + 10);
+  let floor = store.writer.payload().gone_floor;
+  assert!(
+    fake.state().max_seq + 1 < floor,
+    "the log no longer reaches back"
+  );
+  let (mut second, metrics) = mirror(&fake, &store);
+  second.step().await.unwrap();
+  assert_eq!(metrics.reconciles.get(), 1);
+  assert_mirrored(&fake, &store);
+}
+
+#[tokio::test]
+async fn a_restart_takes_the_difference_from_the_feed() {
+  let mut store = Store::new();
+  store.commit((0..10).map(note));
+  let fake = Fake::default();
+  let (mut first, _) = mirror(&fake, &store);
   first.step().await.unwrap();
   drop(first);
 
   store.commit((10..13).map(note));
   store.commit([deletion(100, &[0, 5, 9])]);
   fake.sent();
-  let (mut second, metrics) = mirror(&fake, &store.snapshots());
+  let (mut second, metrics) = mirror(&fake, &store);
   second.step().await.unwrap();
   assert_mirrored(&fake, &store);
   assert_eq!(metrics.reconciles.get(), 0);
@@ -742,7 +981,7 @@ async fn retried_items_and_an_unreachable_server_finish_the_same_batch() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
 
   // Two full batches, in flight together: whichever meets a fault has items to send again.
@@ -767,7 +1006,7 @@ async fn an_item_that_keeps_failing_is_given_up_and_an_unavailable_one_is_not() 
   store.commit((0..3).map(note));
   let fake = Fake::default();
   fake.0.borrow_mut().poison = Some((hex_id(1), 500));
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   assert_eq!(metrics.rejected.get(), 1);
   assert_eq!(metrics.indexed.get(), 2);
@@ -789,7 +1028,7 @@ async fn an_abandoned_batch_leaves_no_orphan() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   let state = fake.state();
 
@@ -812,7 +1051,7 @@ async fn a_refused_document_is_counted_and_skipped() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
 
   store.commit((3..5).map(note));
@@ -828,13 +1067,14 @@ async fn another_store_gets_a_new_index_and_the_old_one_is_deleted() {
   let mut store = Store::new();
   store.commit((0..5).map(note));
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, _) = mirror(&fake, &store);
   mirror.step().await.unwrap();
 
   let mut other = Store::new();
   other.commit((50..52).map(note));
   other.commit([note(52)]);
-  mirror.root = other.snapshots();
+  drop(mirror);
+  let (mut mirror, _) = self::mirror(&fake, &other);
   mirror.step().await.unwrap();
   assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
   assert_eq!(fake.indexes(), ["argus-events-v2"]);
@@ -846,26 +1086,33 @@ async fn a_state_ahead_of_the_store_or_a_requested_backfill_rebuilds() {
   let mut store = Store::new();
   store.commit((0..5).map(note));
   let fake = Fake::default();
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
   first.step().await.unwrap();
 
   // `max_seq` went back: the store was restored.
   fake.0.borrow_mut().state.as_mut().unwrap().max_seq += 10;
-  let (mut second, _) = mirror(&fake, &store.snapshots());
+  let (mut second, _) = mirror(&fake, &store);
   second.step().await.unwrap();
   assert_eq!(fake.indexes(), ["argus-events-v2"]);
   assert_mirrored(&fake, &store);
 
   let metrics = Arc::new(Metrics::new().unwrap());
-  let mut third = Mirror::new(&fake, store.snapshots(), metrics, tuning(), true);
+  let mut third = Mirror::new(&fake, store.db(), store.root(), metrics, tuning(), true);
   third.step().await.unwrap();
   assert_eq!(fake.indexes(), ["argus-events-v3"]);
   assert_mirrored(&fake, &store);
-  // Once: the next generation is a difference.
+  // Once: the next batch is a difference.
   fake.sent();
   store.commit([note(5)]);
   third.step().await.unwrap();
   assert_eq!(fake.sent(), [("index".into(), hex_id(5))]);
+
+  // Asked for with a request file, while it runs.
+  store.request(REBUILD_REQUEST);
+  third.step().await.unwrap();
+  assert_eq!(fake.indexes(), ["argus-events-v4"]);
+  assert!(!store.root().join(REBUILD_REQUEST).exists(), "done");
+  assert_mirrored(&fake, &store);
 }
 
 #[tokio::test]
@@ -873,7 +1120,7 @@ async fn a_removed_index_is_rebuilt() {
   let mut store = Store::new();
   store.commit((0..5).map(note));
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, _) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   (&fake).delete_index("argus-events-v1").await.unwrap();
 
@@ -884,22 +1131,36 @@ async fn a_removed_index_is_rebuilt() {
   assert_mirrored(&fake, &store);
 }
 
+/// What ingest tells the mirror's metrics on a commit.
+fn notify(metrics: &Metrics, store: &Store) {
+  let published = store.published();
+  metrics
+    .progress
+    .committed(published.batch, published.max_seq);
+}
+
 #[tokio::test]
-async fn lag_counts_from_the_first_publication_not_mirrored() {
+async fn lag_counts_from_the_first_commit_not_mirrored() {
   let mut store = Store::new();
   store.commit([note(0)]);
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
+  notify(&metrics, &store);
   mirror.step().await.unwrap();
 
   store.commit([note(1)]);
+  notify(&metrics, &store);
   store.commit([note(2)]);
-  // While the bulk request waits, the lag is that of the two publications.
+  notify(&metrics, &store);
+  tokio::time::sleep(Duration::from_millis(20)).await;
+  // While the bulk request waits, the lag is that of the two commits.
   fake.fault([Fault::Unreachable, Fault::Broken]);
   assert!(mirror.step().await.is_err());
+  metrics.refresh_lag();
   assert_eq!(metrics.lag_generations.get(), 2);
   assert!(metrics.lag_seconds.get() > 0.0);
   mirror.step().await.unwrap();
+  metrics.refresh_lag();
   assert_eq!(metrics.lag_generations.get(), 0);
   assert_eq!(metrics.lag_seconds.get(), 0.0);
   assert_eq!(metrics.generation.get() as u64, store.published().batch);
@@ -910,24 +1171,23 @@ async fn a_restart_measures_the_lag_from_the_state() {
   let mut store = Store::new();
   store.commit([note(0)]);
   let fake = Fake::default();
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
   first.step().await.unwrap();
   let reached = fake.state().generation;
   drop(first);
 
   store.commit([note(1)]);
   store.commit([note(2)]);
-  // The state's generation is collected, and the state was last written long ago.
-  fs::remove_dir_all(store.snapshots().join(reached.to_string())).unwrap();
-  fake.0.borrow_mut().state.as_mut().unwrap().updated_at = unix_now() - 1000;
-  let (mut second, metrics) = mirror(&fake, &store.snapshots());
+  let (mut second, metrics) = mirror(&fake, &store);
+  notify(&metrics, &store);
   // The catch-up is refused, so the metrics are what they were while it ran.
   fake.fault([Fault::Broken]);
   assert!(second.step().await.is_err());
+  metrics.refresh_lag();
   assert_eq!(metrics.generation.get() as u64, reached);
   assert_eq!(metrics.lag_generations.get(), 2);
-  assert!(metrics.lag_seconds.get() >= 1000.0);
   second.step().await.unwrap();
+  metrics.refresh_lag();
   assert_eq!(metrics.lag_generations.get(), 0);
   assert_eq!(metrics.lag_seconds.get(), 0.0);
 }
@@ -937,13 +1197,13 @@ async fn an_index_of_another_mapping_version_is_rebuilt() {
   let mut store = Store::new();
   store.commit((0..5).map(note));
   let fake = Fake::default();
-  mirror(&fake, &store.snapshots()).0.step().await.unwrap();
+  mirror(&fake, &store).0.step().await.unwrap();
 
   // An older mapping, then an index from before versions were recorded.
   for (mapping, next) in [(Some(1), "argus-events-v2"), (None, "argus-events-v3")] {
     let alias = fake.0.borrow().alias.clone().unwrap();
     fake.0.borrow_mut().indexes.get_mut(&alias).unwrap().mapping = mapping;
-    let (mut restarted, metrics) = mirror(&fake, &store.snapshots());
+    let (mut restarted, metrics) = mirror(&fake, &store);
     restarted.step().await.unwrap();
     assert_eq!(fake.0.borrow().alias.as_deref(), Some(next));
     assert_eq!(fake.indexes(), [next]);
@@ -953,10 +1213,10 @@ async fn an_index_of_another_mapping_version_is_rebuilt() {
 }
 
 /// A fill of 40 documents that fails after some of its progress was recorded.
-async fn interrupted_fill(fake: &Fake, root: PathBuf, backfill: bool) -> u64 {
+async fn interrupted_fill(fake: &Fake, store: &Store, backfill: bool) -> u64 {
   fake.fault([Fault::Pass; 6].into_iter().chain([Fault::Broken]));
   let metrics = Arc::new(Metrics::new().unwrap());
-  let mut first = Mirror::new(fake, root, metrics, tuning(), backfill);
+  let mut first = Mirror::new(fake, store.db(), store.root(), metrics, tuning(), backfill);
   assert!(first.step().await.is_err());
   let filled = fake.0.borrow().fill.as_ref().unwrap().max_seq;
   assert!(filled > 0, "some of the fill is recorded");
@@ -977,12 +1237,12 @@ async fn an_interrupted_first_fill_is_taken_up_where_it_stopped() {
   let mut store = Store::new();
   store.commit((0..40).map(note));
   let fake = Fake::default();
-  interrupted_fill(&fake, store.snapshots(), false).await;
+  interrupted_fill(&fake, &store, false).await;
   assert_eq!(fake.alias(), None, "not searched while it is filled");
 
   // What was indexed is deleted meanwhile, and new documents arrive.
   store.commit([deletion(100, &[0, 1]), note(40)]);
-  let (mut second, _) = mirror(&fake, &store.snapshots());
+  let (mut second, _) = mirror(&fake, &store);
   second.step().await.unwrap();
   assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
   assert_eq!(fake.0.borrow().created, 1, "the same index");
@@ -996,14 +1256,14 @@ async fn a_requested_backfill_resumes_the_fill_under_way() {
   let mut store = Store::new();
   store.commit((0..40).map(note));
   let fake = Fake::default();
-  mirror(&fake, &store.snapshots()).0.step().await.unwrap();
-  interrupted_fill(&fake, store.snapshots(), true).await;
+  mirror(&fake, &store).0.step().await.unwrap();
+  interrupted_fill(&fake, &store, true).await;
   assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
 
   // Left on the command line: the same fill goes on, then a completed one is built again.
   for (expected, created) in [("argus-events-v2", 2), ("argus-events-v3", 3)] {
     let metrics = Arc::new(Metrics::new().unwrap());
-    let mut restarted = Mirror::new(&fake, store.snapshots(), metrics, tuning(), true);
+    let mut restarted = Mirror::new(&fake, store.db(), store.root(), metrics, tuning(), true);
     restarted.step().await.unwrap();
     assert_eq!(fake.indexes(), [expected]);
     assert_eq!(fake.0.borrow().created, created);
@@ -1016,17 +1276,17 @@ async fn a_fill_of_another_store_or_mapping_is_started_over() {
   let mut store = Store::new();
   store.commit((0..40).map(note));
   let fake = Fake::default();
-  interrupted_fill(&fake, store.snapshots(), false).await;
+  interrupted_fill(&fake, &store, false).await;
 
   let mut other = Store::new();
   other.commit((50..60).map(note));
-  let (mut second, _) = mirror(&fake, &other.snapshots());
+  let (mut second, _) = mirror(&fake, &other);
   second.step().await.unwrap();
   assert_eq!(fake.0.borrow().created, 2);
   assert_mirrored(&fake, &other);
 
   let fake = Fake::default();
-  interrupted_fill(&fake, store.snapshots(), false).await;
+  interrupted_fill(&fake, &store, false).await;
   fake
     .0
     .borrow_mut()
@@ -1034,7 +1294,7 @@ async fn a_fill_of_another_store_or_mapping_is_started_over() {
     .get_mut("argus-events-v1")
     .unwrap()
     .mapping = Some(1);
-  let (mut third, metrics) = mirror(&fake, &store.snapshots());
+  let (mut third, metrics) = mirror(&fake, &store);
   third.step().await.unwrap();
   assert_eq!(fake.0.borrow().created, 2);
   assert_eq!(metrics.indexed.get(), 40);
@@ -1042,21 +1302,22 @@ async fn a_fill_of_another_store_or_mapping_is_started_over() {
 }
 
 #[tokio::test]
-async fn a_filled_index_follows_what_was_published_meanwhile_before_the_alias_moves() {
-  let mut store = Store::new();
-  store.commit((0..20).map(note));
-  let current = store.snapshots().join("CURRENT");
-  let before = fs::read(&current).unwrap();
-  store.commit([deletion(100, &[3]), note(20)]);
-  let after = fs::read(&current).unwrap();
-  // The fill starts from the older generation; the newer one is published during it.
-  fs::write(&current, before).unwrap();
+async fn a_filled_index_follows_what_was_committed_meanwhile_before_the_alias_moves() {
+  let store = Rc::new(RefCell::new(Store::new()));
+  store.borrow_mut().commit((0..20).map(note));
   let fake = Fake::default();
-  fake.0.borrow_mut().publish = Some((current, after));
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  // Committed while the fill sends its first request.
+  let during = Rc::clone(&store);
+  fake.0.borrow_mut().on_bulk = Some(Box::new(move || {
+    during.borrow_mut().commit([deletion(100, &[3]), note(20)]);
+  }));
+  let (mut mirror, metrics) = mirror(&fake, &store.borrow());
   mirror.step().await.unwrap();
+  let store = store.borrow();
   assert_mirrored(&fake, &store);
+  assert!(!fake.documents().contains_key(&hex_id(3)));
   assert_eq!(fake.state().generation, store.published().batch);
+  metrics.refresh_lag();
   assert_eq!(metrics.generation.get() as u64, store.published().batch);
 }
 
@@ -1067,7 +1328,7 @@ async fn the_fill_recorded_at_the_swap_is_the_state_that_follows_it() {
   // A deletion takes a `seq` no document has.
   store.commit([deletion(100, &[9])]);
   let fake = Fake::default();
-  mirror(&fake, &store.snapshots()).0.step().await.unwrap();
+  mirror(&fake, &store).0.step().await.unwrap();
   let fill = fake.0.borrow().swapped_fill.clone().unwrap();
   let state = fake.state();
   assert_eq!(
@@ -1081,14 +1342,14 @@ async fn an_alias_moved_without_its_state_is_not_filled_again() {
   let mut store = Store::new();
   store.commit((0..10).map(note));
   let fake = Fake::default();
-  mirror(&fake, &store.snapshots()).0.step().await.unwrap();
+  mirror(&fake, &store).0.step().await.unwrap();
   // As if it had died between the swap and the state.
   {
     let mut server = fake.0.borrow_mut();
     server.fill = server.state.take();
   }
   store.commit([note(10)]);
-  let (mut restarted, metrics) = mirror(&fake, &store.snapshots());
+  let (mut restarted, metrics) = mirror(&fake, &store);
   restarted.step().await.unwrap();
   assert_eq!(metrics.reconciles.get(), 0);
   assert_eq!(fake.0.borrow().created, 1);
@@ -1106,7 +1367,7 @@ async fn a_rate_limit_slows_a_fill() {
     max_docs_per_sec: 100,
     ..tuning()
   };
-  let mut mirror = Mirror::new(&fake, store.snapshots(), metrics, limited, false);
+  let mut mirror = Mirror::new(&fake, store.db(), store.root(), metrics, limited, false);
   let started = std::time::Instant::now();
   mirror.step().await.unwrap();
   // All but the last request of 30 documents wait their turn.
@@ -1114,13 +1375,20 @@ async fn a_rate_limit_slows_a_fill() {
   assert_mirrored(&fake, &store);
 }
 
-fn short_outages(fake: &Fake, root: PathBuf) -> (Mirror<&Fake>, Arc<Metrics>) {
+fn short_outages<'a>(fake: &'a Fake, store: &Store) -> (Mirror<&'a Fake>, Arc<Metrics>) {
   let metrics = Arc::new(Metrics::new().unwrap());
   let tuning = Tuning {
     outage_limit: Duration::from_millis(30),
     ..tuning()
   };
-  let mirror = Mirror::new(fake, root, Arc::clone(&metrics), tuning, false);
+  let mirror = Mirror::new(
+    fake,
+    store.db(),
+    store.root(),
+    Arc::clone(&metrics),
+    tuning,
+    false,
+  );
   (mirror, metrics)
 }
 
@@ -1129,7 +1397,7 @@ async fn a_long_outage_gives_the_held_generations_up_and_compares_afterwards() {
   let mut store = Store::new();
   store.commit((0..5).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = short_outages(&fake, store.snapshots());
+  let (mut mirror, metrics) = short_outages(&fake, &store);
   mirror.step().await.unwrap();
 
   // While a batch is being sent.
@@ -1160,7 +1428,7 @@ async fn items_that_are_never_taken_count_as_an_outage() {
   let mut store = Store::new();
   store.commit((0..3).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = short_outages(&fake, store.snapshots());
+  let (mut mirror, metrics) = short_outages(&fake, &store);
   mirror.step().await.unwrap();
   // A full disk: every item left asks to be sent again.
   fake.0.borrow_mut().poison = Some((hex_id(3), 429));
@@ -1171,14 +1439,16 @@ async fn items_that_are_never_taken_count_as_an_outage() {
 }
 
 #[tokio::test]
-async fn opensearch_is_reported_up_before_the_first_publication() {
-  let root = tempfile::tempdir().unwrap();
+async fn opensearch_is_reported_up_and_an_empty_store_gets_its_index() {
+  let store = Store::new();
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, root.path());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   let idle = tokio::time::timeout(Duration::from_millis(100), mirror.follow()).await;
   assert!(idle.is_err(), "follow never returns");
   assert_eq!(metrics.opensearch_up.get(), 1);
-  assert_eq!(fake.indexes(), [""; 0]);
+  // events.redb exists from the first start: serve finds an index for it at once.
+  assert_eq!(fake.indexes(), ["argus-events-v1"]);
+  assert_eq!(fake.state().max_seq, 0);
 }
 
 #[tokio::test]
@@ -1186,7 +1456,7 @@ async fn the_state_stays_fresh_while_nothing_is_new() {
   let mut store = Store::new();
   store.commit([note(0)]);
   let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
+  let (mut mirror, _) = mirror(&fake, &store);
   let started = unix_now();
   mirror.step().await.unwrap();
   let written = fake.state();
@@ -1215,16 +1485,16 @@ async fn the_state_stays_fresh_while_a_catch_up_outlasts_the_lag_limit() {
   let mut store = Store::new();
   let fake = Fake::default();
   store.commit((0..10).map(note));
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
   assert!(first.step().await.unwrap());
   drop(first);
   let before = fake.state();
   store.commit([note(10), deletion(100, &[1])]);
-  // Without the state's generation: catch up, then compare the ids.
-  store.collect(before.generation);
+  // A reconcile is asked for: catch up, then compare the ids.
+  store.request(RECONCILE_REQUEST);
   fake.0.borrow_mut().slow = Some(Duration::from_millis(600));
 
-  let (mut second, metrics) = mirror(&fake, &store.snapshots());
+  let (mut second, metrics) = mirror(&fake, &store);
   let started = Instant::now();
   let watch = async {
     loop {
@@ -1259,7 +1529,7 @@ async fn a_rebuild_keeps_the_searched_indexs_state_fresh_until_the_alias_moves()
   let mut store = Store::new();
   let fake = Fake::default();
   store.commit((0..10).map(note));
-  let (mut first, _) = mirror(&fake, &store.snapshots());
+  let (mut first, _) = mirror(&fake, &store);
   assert!(first.step().await.unwrap());
   drop(first);
   store.commit([note(10)]);
@@ -1271,7 +1541,7 @@ async fn a_rebuild_keeps_the_searched_indexs_state_fresh_until_the_alias_moves()
   fake.0.borrow_mut().slow = Some(Duration::from_millis(100));
 
   let metrics = Arc::new(Metrics::new().unwrap());
-  let mut second = Mirror::new(&fake, store.snapshots(), metrics, tuning(), true);
+  let mut second = Mirror::new(&fake, store.db(), store.root(), metrics, tuning(), true);
   let mut refreshed = false;
   let watch = async {
     loop {
@@ -1304,7 +1574,7 @@ async fn a_large_fill_is_built_and_sent_in_parallel_without_refresh() {
   let mut store = Store::new();
   store.commit((0..900).map(note));
   let fake = Fake::default();
-  let (mut mirror, metrics) = mirror(&fake, &store.snapshots());
+  let (mut mirror, metrics) = mirror(&fake, &store);
   mirror.step().await.unwrap();
   assert_mirrored(&fake, &store);
   assert_eq!(metrics.indexed.get(), 900);
@@ -1316,7 +1586,7 @@ async fn a_large_fill_is_built_and_sent_in_parallel_without_refresh() {
   // It also removes what a rebuild that died left.
   (&fake).create_index("argus-events-v2").await.unwrap();
   fake.0.borrow_mut().intervals.clear();
-  let (mut restarted, _) = self::mirror(&fake, &store.snapshots());
+  let (mut restarted, _) = self::mirror(&fake, &store);
   restarted.step().await.unwrap();
   assert_eq!(fake.0.borrow().intervals, [interval("1s")]);
   assert!(!fake.0.borrow().indexes.contains_key("argus-events-v2"));
@@ -1324,7 +1594,7 @@ async fn a_large_fill_is_built_and_sent_in_parallel_without_refresh() {
   // A fill that is refused restores it too.
   let refused = Fake::default();
   refused.fault([Fault::Broken]);
-  let (mut fill, _) = self::mirror(&refused, &store.snapshots());
+  let (mut fill, _) = self::mirror(&refused, &store);
   assert!(fill.step().await.is_err());
   assert_eq!(
     refused.0.borrow().intervals,
@@ -1341,37 +1611,6 @@ async fn a_large_fill_is_built_and_sent_in_parallel_without_refresh() {
   assert_mirrored(&fake, &store);
 }
 
-/// Set the mode of every directory and file under `path`.
-fn set_modes(path: &Path, directory: u32, file: u32) {
-  let is_directory = path.is_dir();
-  let mode = if is_directory { directory } else { file };
-  fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-  if is_directory {
-    for entry in fs::read_dir(path).unwrap() {
-      set_modes(&entry.unwrap().path(), directory, file);
-    }
-  }
-}
-
-#[tokio::test]
-async fn read_only_snapshots_are_all_the_mirror_needs() {
-  let mut store = Store::new();
-  store.commit((0..3).map(note));
-  let fake = Fake::default();
-  let (mut mirror, _) = mirror(&fake, &store.snapshots());
-  set_modes(&store.snapshots(), 0o555, 0o444);
-  let first = mirror.step().await;
-  set_modes(&store.snapshots(), 0o755, 0o644);
-  assert!(first.unwrap());
-
-  store.commit([note(3), deletion(100, &[0])]);
-  set_modes(&store.snapshots(), 0o555, 0o444);
-  let second = mirror.step().await;
-  set_modes(&store.snapshots(), 0o755, 0o644);
-  assert!(second.unwrap());
-  assert_mirrored(&fake, &store);
-}
-
 /// Against a real OpenSearch (the `argus-opensearch` image, `action.auto_create_index=false` as in
 /// production), when `ARGUS_OS_URL` is set. The test owns the cluster's `argus-*` indexes.
 mod container {
@@ -1381,7 +1620,11 @@ mod container {
 
   const LIMIT: Duration = Duration::from_secs(60);
 
-  fn client_mirror(client: &Client, root: &Path, backfill: bool) -> (Mirror<Client>, Arc<Metrics>) {
+  fn client_mirror(
+    client: &Client,
+    store: &Store,
+    backfill: bool,
+  ) -> (Mirror<Client>, Arc<Metrics>) {
     let metrics = Arc::new(Metrics::new().unwrap());
     let tuning = Tuning {
       scan_page: 3,
@@ -1389,7 +1632,8 @@ mod container {
     };
     let mirror = Mirror::new(
       client.clone(),
-      root.into(),
+      store.db(),
+      store.root(),
       Arc::clone(&metrics),
       tuning,
       backfill,
@@ -1457,10 +1701,38 @@ mod container {
       with_content(note(8), large),
       judged(9, 1111, reference, "relay-a"),
     ]));
-    let (mut first, metrics) = client_mirror(&client, &store.snapshots(), false);
+    // The state index of a release before the source document: the mirror adds the field.
+    let mut legacy = mapping::state_index_body();
+    legacy["mappings"]["properties"]
+      .as_object_mut()
+      .unwrap()
+      .remove("source_max_seq");
+    client
+      .create_index(mapping::STATE_INDEX, legacy)
+      .await
+      .unwrap();
+    let (mut first, metrics) = client_mirror(&client, &store, false);
     step(&mut first).await;
     assert_mirrored(&client, &store).await;
     assert_eq!(metrics.indexed.get(), 10);
+    // The original as `_source`, with its source and judgement.
+    let kept = client
+      .get_document(mapping::EVENTS_ALIAS, id(9))
+      .await
+      .unwrap()
+      .unwrap();
+    let original = judged(
+      9,
+      1111,
+      vec![vec!["I".into(), "u".repeat(40_000)]],
+      "relay-a",
+    );
+    assert_eq!(
+      kept["event"],
+      serde_json::to_value(&original.sourced.event).unwrap()
+    );
+    assert_eq!(kept["sources"], serde_json::json!(["relay-a"]));
+    assert_eq!(kept["judge"]["version"], 1);
 
     store.commit([note(10), deletion(100, &[1])]);
     step(&mut first).await;
@@ -1475,7 +1747,13 @@ mod container {
     // A restart that finds an orphan, a deletion it did not see, and a document the state says is
     // there but is not.
     store.commit([note(11), deletion(101, &[3])]);
-    let orphan = document(&note(999).sourced.event, 1, 1).unwrap();
+    let orphan = IndexedEvent {
+      event: note(999).sourced.event,
+      sources: BTreeSet::new(),
+      judge_version: 1,
+      annotations: Default::default(),
+    };
+    let orphan = document(&orphan, 1, 1).unwrap();
     client
       .bulk(
         mapping::EVENTS_ALIAS,
@@ -1491,7 +1769,8 @@ mod container {
     let mut state = client.get_state().await.unwrap().unwrap();
     state.max_seq = store.published().max_seq;
     client.put_state(&state).await.unwrap();
-    let (mut second, metrics) = client_mirror(&client, &store.snapshots(), false);
+    store.request(RECONCILE_REQUEST);
+    let (mut second, metrics) = client_mirror(&client, &store, false);
     step(&mut second).await;
     assert_mirrored(&client, &store).await;
     assert_eq!(metrics.reconciles.get(), 1);
@@ -1499,7 +1778,7 @@ mod container {
     assert_eq!(metrics.deleted.get(), 2);
     drop(second);
 
-    let (mut third, metrics) = client_mirror(&client, &store.snapshots(), true);
+    let (mut third, metrics) = client_mirror(&client, &store, true);
     step(&mut third).await;
     assert_mirrored(&client, &store).await;
     assert_eq!(
@@ -1524,7 +1803,7 @@ mod container {
       })
       .await
       .unwrap();
-    let (mut fourth, metrics) = client_mirror(&client, &store.snapshots(), false);
+    let (mut fourth, metrics) = client_mirror(&client, &store, false);
     step(&mut fourth).await;
     assert_mirrored(&client, &store).await;
     assert_eq!(metrics.reconciles.get(), 1);

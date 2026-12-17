@@ -213,13 +213,13 @@
     pending = null;
     confirmDialog?.close();
     if (!s || mode === 'cancel') return;
-    // v1 treated `live:true` as a plain word; v2 reads it as the live modifier.
+    // v1 treated `live:true` as a plain word; later grammars read it as the (now ignored) live modifier.
     const text = mode === 'word' ? quoteV1Live(s.q) : s.q;
     c.setInput(text);
     message =
       mode === 'word'
         ? '「live:true」を引用（並びどおりの一致）に直して入力欄に入れました。'
-        : '入力欄に入れました。検索ボタンで実行するとリアルタイムが有効になります。';
+        : '入力欄に入れました。live: の指定は無視され、新着を受け取るかはスイッチで決まります。';
   }
 
   /** Puts the expression of a `#q=` link into the box; true when there is one to run. */
@@ -469,17 +469,18 @@
           関連度順
         </button>
       </div>
-      <label class="switch" title={liveHint}>
-        <input
-          type="checkbox"
-          role="switch"
-          data-testid="live-switch"
-          checked={c.keepLive}
-          disabled={!c.liveAllowed}
-          onchange={(e) => void setLive(e.currentTarget.checked)}
-        />
-        新着を受け取る
-      </label>
+      <!-- relevance order is always a one-shot search: no switch -->
+      {#if sort !== 'relevance'}<label class="switch" title={liveHint}>
+          <input
+            type="checkbox"
+            role="switch"
+            data-testid="live-switch"
+            checked={c.keepLive}
+            disabled={!c.liveAllowed}
+            onchange={(e) => void setLive(e.currentTarget.checked)}
+          />
+          新着を受け取る
+        </label>{/if}
       <span class="live-state" data-testid="live-state" data-state={c.liveState}>
         {#if c.liveOn}{stateText[c.liveState]}{/if}{#if liveHint && !c.liveOn}
           {liveHint}{/if}
@@ -733,13 +734,15 @@
     data-testid="confirm-v1"
   >
     <h2 id="confirm-title">旧い形式の保存された検索</h2>
-    <p>旧版では <code>live:true</code> は普通の語でした。いまの版ではリアルタイムの指定です。どうしますか？</p>
+    <p>
+      旧版では <code>live:true</code> は普通の語でした。いまの版では廃止された指定として無視します（新着を受け取るかはスイッチで決まります）。どうしますか？
+    </p>
     <p><code>{pending.q}</code></p>
     <div class="row">
       <button type="button" onclick={() => resolvePending('word')}>
         語として検索（引用に直す。並びどおりの一致に変わります）
       </button>
-      <button type="button" onclick={() => resolvePending('live')}>リアルタイムの指定として使う</button>
+      <button type="button" onclick={() => resolvePending('live')}>そのまま使う（指定は無視されます）</button>
       <button type="button" onclick={() => resolvePending('cancel')}>取り消し</button>
     </div>
   </dialog>

@@ -3,8 +3,7 @@
 serve が外に出す口の契約。検索文の書き方は [検索文法](query-grammar.md)、設定のキーは
 [設定の一覧](configuration.md#2-argustoml-serve)、仕組みは [構成](architecture.md#4-serve-検索と配信)。
 
-この文書は検索のバックエンドが OpenSearch（`search_backend = "opensearch"`）の場合を書く。
-旧方式の tantivy バックエンドとの違いは [§8](#8-tantivy-バックエンド旧方式) にまとめた。
+serve は OpenSearch だけで検索する（以前の tantivy バックエンドは取り除いた。[構成 §6](architecture.md#6-tantivy-の現状)）。
 
 ## 1. 口の一覧
 
@@ -53,7 +52,7 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
 | 415 | メディア型か charset の誤り |
 | 422 | 未対応（`live_requires_websocket`、`offset_requires_websocket` など）、費用の超過、解決できない NIP-05、1 件だけで応答の上限を超える |
 | 429 | レートの超過（`Retry-After`） |
-| 503 | 混雑、採用した世代を一時的に読めない、`search_unavailable`（OpenSearch に届かない・時間切れ・部分結果） |
+| 503 | 混雑、`search_unavailable`（OpenSearch に届かない・時間切れ・部分結果、mirror の状態が無い、索引の mapping が 4 より古い） |
 
 ## 3. HTTP の検索 API
 
@@ -71,20 +70,20 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
   `sort:` で決める。
   例: `{"filter":{"search":"猫 sort:relevance","kinds":[1],"since":1767193200,"limit":50}}`
 
-検索文の `live:` は 422 `live_requires_websocket`、`offset:` は 422 `offset_requires_websocket`
-（HTTP は `next_cursor` でページを送る）。
+検索文の `live:` は 422 `live_requires_websocket`（`live:` は廃止した指定だが、HTTP の応答は
+変えない）、`offset:` は 422 `offset_requires_websocket`（HTTP は `next_cursor` でページを送る）。
 
 **結果。**
 
-- `event` は署名付きの元のイベント。`generation` は元のイベントを読んだ世代 `{store_id,batch}`。
+- `event` は署名付きの元のイベント（索引の `_source.event`）。`generation` は検索した時点の mirror の状態の位置 `{store_id,batch}`（`batch` は mirror が写し終えた ingest の確定の番号）。
 - 順序: 既定は新しい順（`created_at` の降順、同じ時刻は ID の昇順）で、`score` は `null`。
   `sort:relevance` はスコア順（同点は新しい順・ID の昇順）で、`score` は OpenSearch のスコアの
   100 万倍を丸めた整数。
-- 検索の範囲は、mirror が OpenSearch に写し終えた位置（`argus-mirror-state` の `max_seq`）と serve の
-  採用世代の小さい方まで。mirror の状態が無いか別のストアのものなら範囲を置かない（検索は答える）。
-- OpenSearch の各ヒットは採用世代で ID から引き直し、生きているか、期限（NIP-40）、kind、wire の
-  条件を確かめてから返す。落ちたヒットはそのまま消費し、同じ問いの続きを最大 3 ページまで取り直して、
-  そこまでの結果を返す（落ちたヒットが多くてもエラーにしない）。
+- 検索の範囲は、mirror が OpenSearch に写し終えた位置 P（`argus-mirror-state` の `max_seq`）まで。
+  続きのページは最初のページの P を使う。mirror の状態が無いときは 503 `search_unavailable`。
+- 各ヒットは期限（NIP-40）、kind、wire の条件を確かめてから返す。削除は mirror が索引から消した時点で
+  検索から消える（serve はストアに問い合わせない）。落ちたヒットはそのまま消費し、同じ問いの続きを
+  最大 3 ページまで取り直して、そこまでの結果を返す（落ちたヒットが多くてもエラーにしない）。
 
 **カーソル。** 続きのページは `next_cursor` を `cursor` に入れて同じ本文で求める。
 
@@ -92,7 +91,7 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
   評価時刻、解決した NIP-05 の鍵、最初の検索の範囲、最後に消費したヒットを認証付きで封じる。
   別の条件や別の形の本文で使うと 400 `invalid_cursor`。
 - 最初のページから 120 秒で失効する（延長しない）。失効、または serve の再起動（鍵は起動ごとに作る）の
-  後は 409 `cursor_expired`。
+  後は 409 `cursor_expired`（R2 より前の版 2 以前のカーソルも、再起動をまたぐので 409）。
 - スコア順は OpenSearch の PIT（120 秒）で全ページを同じ時点に固定する。serve が同時に開く PIT は
   512 まで。超えると最も古いカーソルの PIT を閉じ（そのカーソルは 409 `cursor_expired`）、すべてが
   処理中で閉じられないときだけ新しいスコア順の検索を 503 `search_unavailable` にする。PIT を開けない
@@ -105,7 +104,8 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
 ### 3.2 `POST /api/query/parse`
 
 `{q}` → `{grammar_version,ast,canonical,warnings}`（`grammar_version` は 3）。解析だけで、
-NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:` も受け付ける。AST の形と例は
+NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:` も受け付ける（`live:` には警告
+`ignored_live` を返す）。AST の形と例は
 [検索文法](query-grammar.md) と [共有ベクトル](../tests/query-vectors.json)。WebUI は検索文の解析を
 これに任せる。
 
@@ -122,33 +122,52 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 有効なら背後のリレーへ送り（[§5](#5-入口)）、無効なら `CLOSED` で断る。両方を一つの REQ に混ぜると
 `CLOSED`（`unsupported: search and filters without search in one request`）。
 
-**一度きり（既定）。** 最初の結果の `EVENT`（0 件以上）、`EOSE`、`CLOSED`
-（`live updates require live:true`）の順に返す。この `CLOSED` は正常の完了で、REQ を送り直さない
-（nostr-tools では `oneose` の直後の `onclose`、rx-nostr では EOSE の後の `CLOSED`）。`error:`・
+**新しい順は live。** 新しい順（既定の `sort:newest`）の REQ は、最初の結果の `EVENT`（0 件以上）と
+`EOSE` の後も続き、新しく一致したイベントを配る（[§4.2](#42-live)）。クライアントの `CLOSE`、接続の
+終了、寿命（`ws_max_lifetime`）まで続くので、EOSE の後に要らなければ `CLOSE` を送る。
+
+**関連度順とページは一度きり。** どれか一つのフィルタが `sort:relevance` か `offset:N`（N ≥ 1）なら、
+その REQ は `EVENT`（0 件以上）、`EOSE`、`CLOSED`（`live updates only in newest order without offset:`）
+の順に返して終わる。`offset:0` は `offset:` が無いのと同じで live。
+
+**過去で終わる範囲も一度きり。** すべてのフィルタの `until` が現在より前なら、その REQ も `EOSE` の後に `CLOSED`（`live updates only without an until in the past`）
+で終える（`until` で遡る古いページなど）。後から索引に入った古い日付の投稿は、この REQ には
+配らない。`until` の無いフィルタや未来の `until` が一つでもあれば live。検索語の `until:` はこの判定に
+使わない。
+
+`live updates ` で始まる `CLOSED` は正常の完了で、REQ を送り直さない（nostr-tools では `oneose` の
+直後の `onclose`、rx-nostr では EOSE の後の `CLOSED`）。`live updates unavailable: ` で始まるものは、
+新しい順でも続けられなかった理由を示す（[§4.4](#44-購読と接続の上限)、mirror の遅れ）。`error:`・
 `invalid:` で始まる `CLOSED` は理由に応じた失敗。
 
-**ページ（`offset:N`）。** 一度きりの REQ だけで使う。先頭から N 件（0〜999）を飛ばしたページを
-返す。REQ の `limit` は `1000 − N` に切り詰め、どのページも先頭から 1,000 件の中に収まる。ページ
-ごとに別の時点の検索なので、重複はイベント ID で除く。新しい順の続きは REQ の `until` で取る
-（上限なし）。`live:true` と一緒なら `CLOSED`
-（`invalid: offset: is a page of the first results, not with live:true`）。
+**`live:` は廃止（2026-12-17）。** 以前は `live:true` を書いた REQ だけが続いた。古いリンクや
+クライアントのために文法は `live:true`・`live:false` を受け付け、REQ では無視する（400 にしない）。
+以前の `invalid: inconsistent live setting` と
+`invalid: offset: is a page of the first results, not with live:true` は返さない。
+
+**ページ（`offset:N`）。** 先頭から N 件（0〜999）を飛ばしたページを返す。REQ の `limit` は
+`1000 − N` に切り詰め、どのページも先頭から 1,000 件の中に収まる。ページごとに別の時点の検索なので、
+重複はイベント ID で除く。新しい順の続きは REQ の `until` で取る（上限なし）。
 
 **順序。** HTTP と同じ（既定は新しい順、`sort:relevance` でスコア順）。
 
-### 4.2 live（`live:true`）
+### 4.2 live
 
-検索文に `live:true` を書いた REQ だけが EOSE の後も続き、新しく公開された一致するイベントを
-配る。複数のフィルタはすべて `live:true` か、すべて false・省略にそろえる。フィルタの未知のキー
-`"live"` は効かない。
+新しい順の REQ は EOSE の後も続き、新しく公開された一致するイベントを配る。
 
-- 最初の検索に入らなかった範囲（mirror が写し終えた位置より後）も EOSE の後に順に配る。
-- mirror が遅れていれば live の REQ を `CLOSED`（`error: search index behind`）で断る: mirror の
-  状態が無い、別のストアのもの、または serve の位置が mirror より先で、状態の更新が
-  `mirror_lag_limit_seconds`（既定 60）より古いか、差が `mirror_lag_limit_seq`（既定 10000）を
-  超えるとき。一度きりの検索は答える。`argus_serve_mirror_behind` がこの状態を 1 で示す。
+- mirror の位置 P が進むたびに、前の位置から P までの文書を `origin_seq` の順に索引から読んで照合し、
+  EOSE の後に順に配る。最初の検索と live の境目は P で、欠けも重なりもない。ただし最初の検索の後に
+  削除されて同じイベントがまた入った場合は二度配ることがあり、索引から読んだ後に消された投稿は
+  そのまま配る。
+- 索引が遅れていれば、新しい順の REQ も一度きりとして答え、EOSE の後に `CLOSED`
+  （`live updates unavailable: search index behind`）で終える: ストアの位置（`_doc/source` の
+  `source_max_seq`、同じストアのもの）が P より先で、状態の更新が `mirror_lag_limit_seconds`（既定 60）
+  より古いか、差が `mirror_lag_limit_seq`（既定 10000）を超えるとき。
+- mirror の状態の `store_id` が変わったら（ストアの作り直し）、live の購読をすべて閉じる。
+  `argus_serve_mirror_behind` がこの状態を 1 で示す。
 - 語と引用の照合は OpenSearch の percolator（`argus-live`）で行う。葉は一度ずつ登録して共有し、
   登録の `refresh` を待ってから EOSE を返す。否定・OR・属性・期限・wire の条件は serve が評価する。
-- 照合が続けて失敗したら、その購読を最後に確定した位置で待たせ、次の世代で同じ位置から照合し直す
+- 照合が続けて失敗したら、その購読を最後に確定した位置で待たせ、P か mirror の位置が変わったら同じ位置から照合し直す
   （欠けない）。`live_park_max`（既定 600 秒）を超えたら、その WebSocket を Close 1001
   （`live delivery interrupted; please reconnect`）で閉じる。同じ接続の健全な購読も送り直しになる。
   空白に入った投稿は、送り直した REQ の最初の結果や通常の検索で補う。
@@ -166,15 +185,19 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 
 ### 4.4 購読と接続の上限
 
-| 上限 | 超えたときの `CLOSED` |
+| 上限 | 超えたとき |
 | --- | --- |
-| live の購読の全体（`max_total_subscriptions`） | `error: subscription limit` |
-| アドレスごと（`max_subscriptions_per_ip`） | `error: client subscription limit` |
-| 1 接続（`max_subscriptions`） | `error: connection subscription limit` |
-| 購読が使うメモリ（全体 64 MiB、アドレスごと `subscription_memory_per_ip`、購読ごと 4 MiB） | `error: subscription memory limit` |
-| 購読ごとの出力 | `error: subscription output limit` |
+| live の購読の全体（`max_total_subscriptions`） | 一度きりで答え、EOSE の後に `CLOSED`（`live updates unavailable: subscription limit`） |
+| アドレスごと（`max_subscriptions_per_ip`） | 同じく `live updates unavailable: client subscription limit` |
+| 1 接続（`max_subscriptions`） | 同じく `live updates unavailable: connection subscription limit` |
+| 購読が使うメモリ（全体 64 MiB、アドレスごと `subscription_memory_per_ip`、購読ごと 4 MiB） | `CLOSED`（`error: subscription memory limit`）で断る |
+| 購読ごとの出力 | `CLOSED`（`error: subscription output limit`） |
 
-一度きりの検索は live の件数を使わない（最初の処理の保持数とメモリの上限は両方に効く）。
+live の件数が満杯でも検索は断らない。その REQ は結果を返してから理由付きの `CLOSED` で終わる
+（WebUI は結果を残して「新着は受け取れません」と表示する）。数は `argus_serve_rate_limited_total` の
+`subscription_limit_*` に入り、容量の警報はこれを読む。一度きりの検索は live の件数を使わない
+（最初の処理の保持数とメモリの上限は両方に効く）。NIP-50 のクライアントや bot は CLOSE を送らない
+ことが多いので、live の購読は接続の終了か寿命まで残る。
 
 - **入力のレート**: 接続ごとに毎分 600 コマンド、burst 64。利用者のアドレスごとにもコマンドの数と
   バイト数を数える。超えると理由の無い Close 1008。
@@ -266,21 +289,6 @@ WebUI の検索は WebSocket の REQ と COUNT だけで行い、`/api/search` �
 `Accept: application/nostr+json` の `GET /` に答える。`supported_nips` は `[1, 11, 45, 50]`。
 `limitation` に接続の全体とアドレスごとの上限、購読の実効の上限、`max_limit`・`default_limit`・
 `max_filters`・`max_subid_length`・`max_message_length`、`ws_max_lifetime`、live の条件
-（`search_live_opt_in`・`search_live_access`）、`auth_required: false` を載せる。読み取り専用のときは
+（`search_live_opt_in` は `false`（指定は要らない）、`search_live_access` は live を使える相手）、`auth_required: false` を載せる。読み取り専用のときは
 `restricted_writes: true`。入口が有効なときは説明文が入口のものになり、`max_subscriptions` は検索と
 背後の小さい方で、`restricted_writes` は載せない（書き込みの可否は背後のリレーが決める）。
-
-## 8. tantivy バックエンド（旧方式）
-
-`search_backend = "tantivy"`（コードの既定値）のときは、検索を公開世代の tantivy の索引で行う。
-本番では使わず、取り除く予定（[構成 §6](architecture.md#6-tantivy-の現状)）。OpenSearch との違い:
-
-- **順序**: いつもスコア順（BM25 と新しさ。同点は ID の昇順）。`sort:` と本文の `sort` は解析・検査は
-  するが無視する。
-- **引用**: 本文の連続する部分文字列で比べる（OpenSearch は語の並びで比べる。
-  [検索文法](query-grammar.md#値と照合先)）。
-- **カーソル（版 1）**: 最初の評価で順位と母集団を固定し、最初の 200 位までで止まる。世代が消えたら
-  409 `cursor_generation_unavailable`。1 件だけで応答の上限を超えたら 422 `result_too_large`。
-- **COUNT**: 索引の条件に一致する文書の数（本文・引用・タグを文書ごとに確かめる前の数）。
-- **live**: 照合を serve の中で行い、mirror の遅れでは断らない。
-- バックエンドを切り替える再起動の前に出したカーソルは 409 `cursor_expired` になる。

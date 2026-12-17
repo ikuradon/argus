@@ -1,7 +1,5 @@
 # Public connection and memory limits, on the private measurement listeners.
 data_dir = "/var/lib/argus"
-signal_socket = "/run/argus/generation.sock"
-snapshot_retention_seconds = 600
 
 [serve]
 listen = "127.0.0.1:8080"

@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, searchBox, test } from './fixtures';
 // @ts-expect-error plain JS helper
-import { OS_URL } from './stack.mjs';
 
 const axe = async (page: Page) =>
   (
@@ -407,7 +406,6 @@ test.describe('saved searches, export, hash (T12 T13)', () => {
       page,
       app
     }) => {
-      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
       await app.goto(page);
       await run(page, order === 'newest' ? '写真' : '写真 sort:relevance');
       const [csv] = await Promise.all([

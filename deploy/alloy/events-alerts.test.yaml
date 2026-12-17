@@ -1,0 +1,72 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  # A copy every day and a small archive: nothing.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_events_copy_last_success_timestamp_seconds{job="argus-ingest"}'
+        values: '3600+0x1439 90000+0x1439 176400+0x1439'
+      - series: 'argus_ingest_journal_archive_bytes{job="argus-ingest"}'
+        values: '1000000+10000x4319'
+      - series: 'argus_ingest_journal_archive_failures_total{job="argus-ingest"}'
+        values: '0x4319'
+      - series: 'argus_ingest_journal_archive_gap{job="argus-ingest"}'
+        values: '0x4319'
+    alert_rule_test:
+      - eval_time: 70h
+        alertname: ArgusEventsCopyStale
+      - eval_time: 70h
+        alertname: ArgusJournalArchiveLarge
+  # The copy stops at 1h: stale from 37h on, paging after its hour.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_events_copy_last_success_timestamp_seconds{job="argus-ingest"}'
+        values: '3600+0x2879'
+    alert_rule_test:
+      - eval_time: 37h30m
+        alertname: ArgusEventsCopyStale
+      - eval_time: 40h
+        alertname: ArgusEventsCopyStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: The newest events.redb copy is older than 36 hours, or none was taken since ingest started; check the backup volume
+  # No copy since ingest started (the gauge is 0) for over an hour.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_events_copy_last_success_timestamp_seconds{job="argus-ingest"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ArgusEventsCopyStale
+      - eval_time: 3h
+        alertname: ArgusEventsCopyStale
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: The newest events.redb copy is older than 36 hours, or none was taken since ingest started; check the backup volume
+  # The archive grows past 4 GiB, an append fails, a gap: each pages after half an hour.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_journal_archive_bytes{job="argus-ingest",case="large"}'
+        values: '4000000000+10000000x200'
+      - series: 'argus_ingest_journal_archive_failures_total{job="argus-ingest",case="failing"}'
+        values: '0x50 1+1x150'
+      - series: 'argus_ingest_journal_archive_gap{job="argus-ingest",case="gap"}'
+        values: '0x50 1x150'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgusJournalArchiveLarge
+      - eval_time: 200m
+        alertname: ArgusJournalArchiveLarge
+        exp_alerts:
+          - exp_labels: { job: argus-ingest, case: large }
+            exp_annotations:
+              summary: The journal archive is large, failing or has a gap; a restore from the newest events copy may not be complete; check the backup volume and take a copy
+          - exp_labels: { job: argus-ingest, case: failing }
+            exp_annotations:
+              summary: The journal archive is large, failing or has a gap; a restore from the newest events copy may not be complete; check the backup volume and take a copy
+          - exp_labels: { job: argus-ingest, case: gap }
+            exp_annotations:
+              summary: The journal archive is large, failing or has a gap; a restore from the newest events copy may not be complete; check the backup volume and take a copy

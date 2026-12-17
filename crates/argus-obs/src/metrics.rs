@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
+use std::{collections::BTreeSet, io, path::Path, time::Duration};
 
 use argus_minos::Observer;
 use argus_nostr::IdForm;
@@ -102,8 +102,16 @@ pub struct Metrics {
   pub ingest_last_event_age_seconds: IntGauge,
   index_docs: IntGaugeVec,
   index_bytes: IntGauge,
-  snapshot_bytes: IntGauge,
+  pub journal_archive_bytes: IntGauge,
+  pub journal_archive_failures_total: IntCounter,
+  pub journal_archive_gap: IntGauge,
+  pub events_copy_last_success_timestamp_seconds: IntGauge,
+  pub events_copy_failures_total: IntCounter,
+  pub events_copy_seconds: Gauge,
+  pub events_open_seconds: Gauge,
+  pub events_repairs_total: IntCounter,
   pub ingest_seq: IntGauge,
+  pub ingest_batch: IntGauge,
   pub ingest_journal_pending: IntGauge,
   pub meta_open_seconds: Gauge,
   pub meta_validate_seconds: Gauge,
@@ -184,18 +192,54 @@ impl Metrics {
     )?;
     registry.register(Box::new(ingest_last_event_age_seconds.clone()))?;
     let index_docs = IntGaugeVec::new(
-      Opts::new("index_docs", "Documents in the published generation"),
+      Opts::new("index_docs", "Documents in events.redb"),
       &["kind_group"],
     )?;
     registry.register(Box::new(index_docs.clone()))?;
-    let index_bytes = IntGauge::new("index_bytes", "Bytes in the working index")?;
+    let index_bytes = IntGauge::new("index_bytes", "Bytes of events.redb")?;
     registry.register(Box::new(index_bytes.clone()))?;
-    let snapshot_bytes = IntGauge::new(
-      "snapshot_bytes",
-      "Bytes in the current published generation",
+    let journal_archive_bytes = IntGauge::new(
+      "ingest_journal_archive_bytes",
+      "Bytes of the journal archive (state/journal-archive)",
     )?;
-    registry.register(Box::new(snapshot_bytes.clone()))?;
+    registry.register(Box::new(journal_archive_bytes.clone()))?;
+    let journal_archive_failures_total = IntCounter::new(
+      "ingest_journal_archive_failures_total",
+      "Journal records that could not be archived (the journal was not pruned)",
+    )?;
+    registry.register(Box::new(journal_archive_failures_total.clone()))?;
+    let journal_archive_gap = IntGauge::new(
+      "ingest_journal_archive_gap",
+      "1 while the archive has a gap behind the newest events copy",
+    )?;
+    registry.register(Box::new(journal_archive_gap.clone()))?;
+    let events_copy_last_success_timestamp_seconds = IntGauge::new(
+      "ingest_events_copy_last_success_timestamp_seconds",
+      "UNIX time of the newest verified events.redb copy; 0 if none",
+    )?;
+    registry.register(Box::new(events_copy_last_success_timestamp_seconds.clone()))?;
+    let events_copy_failures_total = IntCounter::new(
+      "ingest_events_copy_failures_total",
+      "events.redb copies that failed or were stopped",
+    )?;
+    registry.register(Box::new(events_copy_failures_total.clone()))?;
+    let events_copy_seconds = Gauge::new(
+      "ingest_events_copy_seconds",
+      "Seconds the last events.redb copy took",
+    )?;
+    registry.register(Box::new(events_copy_seconds.clone()))?;
+    let events_open_seconds = Gauge::new(
+      "ingest_events_open_seconds",
+      "Seconds the last events.redb open took",
+    )?;
+    registry.register(Box::new(events_open_seconds.clone()))?;
+    let events_repairs_total = IntCounter::new(
+      "ingest_events_repairs_total",
+      "events.redb opens that ran a repair after an unclean stop",
+    )?;
+    registry.register(Box::new(events_repairs_total.clone()))?;
     let ingest_seq = IntGauge::new("ingest_seq", "Latest committed sequence")?;
+    let ingest_batch = IntGauge::new("ingest_batch", "Latest committed batch")?;
     let ingest_journal_pending =
       IntGauge::new("ingest_journal_pending", "Pending journal batches")?;
     registry.register(Box::new(events.clone()))?;
@@ -203,6 +247,7 @@ impl Metrics {
     registry.register(Box::new(judge_seconds.clone()))?;
     registry.register(Box::new(artemis_channel_depth.clone()))?;
     registry.register(Box::new(ingest_seq.clone()))?;
+    registry.register(Box::new(ingest_batch.clone()))?;
     registry.register(Box::new(ingest_journal_pending.clone()))?;
     let meta_open_seconds = Gauge::new(
       "meta_open_seconds",
@@ -364,8 +409,16 @@ impl Metrics {
       ingest_last_event_age_seconds,
       index_docs,
       index_bytes,
-      snapshot_bytes,
+      journal_archive_bytes,
+      journal_archive_failures_total,
+      journal_archive_gap,
+      events_copy_last_success_timestamp_seconds,
+      events_copy_failures_total,
+      events_copy_seconds,
+      events_open_seconds,
+      events_repairs_total,
       ingest_seq,
+      ingest_batch,
       ingest_journal_pending,
       meta_open_seconds,
       meta_validate_seconds,
@@ -405,6 +458,9 @@ impl Metrics {
     }
   }
 
+  /// The kinds `argus_index_docs` has a label for.
+  pub const COUNTED_KINDS: [u16; 6] = [0, 1, 20, 42, 1111, 30023];
+
   pub fn count_kind(&self, kind: u16, count: usize) {
     let label = match kind {
       0 => "profile",
@@ -421,13 +477,11 @@ impl Metrics {
       .set(count as i64);
   }
 
-  pub fn record_io_sizes(&self, root: &Path, generation: u64) -> io::Result<()> {
+  /// The size of events.redb in `root`.
+  pub fn record_io_sizes(&self, root: &Path) -> io::Result<()> {
     self
       .index_bytes
-      .set(directory_bytes(&root.join("index"))? as i64);
-    self
-      .snapshot_bytes
-      .set(directory_bytes(&root.join("snapshots").join(generation.to_string()))? as i64);
+      .set(std::fs::metadata(root.join("events.redb"))?.len() as i64);
     Ok(())
   }
 
@@ -453,19 +507,4 @@ impl Observer for Metrics {
         .observe(elapsed.as_secs_f64());
     }
   }
-}
-
-fn directory_bytes(path: &Path) -> io::Result<u64> {
-  let mut bytes = 0;
-  for entry in fs::read_dir(path)? {
-    let entry = entry?;
-    match entry.metadata() {
-      Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
-      Ok(_) => (),
-      // Tantivy may collect an obsolete working component concurrently.
-      Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-      Err(error) => return Err(error),
-    }
-  }
-  Ok(bytes)
 }

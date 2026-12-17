@@ -1,4 +1,4 @@
-// Substitute the receiver and the site label. Alloy runs on the host network: the three Argus
+// Substitute the receiver and the site label. Alloy runs on the host network: the two Argus
 // metrics listeners are on the internal monitoring network of deploy/compose.yaml, which the host
 // reaches through the bridge gateway. Match the addresses to ARGUS_*_METRICS_IP in .env (the
 // defaults are below). See README.md and docs/operations.md.
@@ -10,8 +10,8 @@ prometheus.scrape "argus_serve" {
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
-// ingest.prom as the writer last published it, its age (argus_ingest_metrics_file_mtime_seconds)
-// and the weekly check (argus_maintenance_*).
+// ingest.prom as the writer last published it, its age (argus_ingest_metrics_file_mtime_seconds),
+// the weekly check (argus_maintenance_*) and the mirror inside ingest (argus_mirror_*).
 prometheus.scrape "argus_ingest" {
   job_name        = "argus-ingest"
   targets         = [{ "__address__" = "10.88.3.4:9091", "site" = "example" }]
@@ -26,14 +26,5 @@ prometheus.scrape "argus_edge" {
   job_name        = "argus-edge"
   targets         = [{ "__address__" = "<traefik-metrics-address>:8082", "site" = "example" }]
   scrape_interval = "30s"
-  forward_to      = [prometheus.remote_write.central.receiver]
-}
-
-// Only when `argus-mirror` runs (docs/operations.md).
-prometheus.scrape "argus_mirror" {
-  job_name        = "argus-mirror"
-  targets         = [{ "__address__" = "10.88.3.5:19191", "site" = "example" }]
-  scrape_interval = "30s"
-  scrape_timeout  = "5s"
   forward_to      = [prometheus.remote_write.central.receiver]
 }

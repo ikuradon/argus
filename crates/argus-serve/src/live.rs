@@ -1,35 +1,42 @@
+//! Live delivery: after a subscription's initial search (bounded to P), each new P of the index
+//! brings the documents with `origin_seq` in (position, P], fetched from OpenSearch with their
+//! events in ascending order. Their word and quote leaves are answered by the percolator
+//! ([`crate::os::LeafRegistry`]); the rest of every subscription's query and its NIP-01
+//! conditions are evaluated in Rust ([`argus_os::eval::LiveQuery`]) on the document's indexed
+//! fields, and expiry at the time of the step.
+//!
+//! A step that runs out of time shrinks (down to one document) and, when one document keeps
+//! failing, parks its position until the index moves on; parked subscriptions close after
+//! `live_park_max`.
+
 use std::{
   collections::{BTreeMap, BTreeSet, HashMap},
-  sync::{Arc, Mutex, OnceLock, Weak},
+  sync::{Arc, Mutex, Weak},
   time::{Duration, Instant},
 };
 
-use argus_index::{Fields, IndexDocument};
-use argus_nostr::{Event, EventId, Filter};
+use argus_nostr::{EventId, Filter};
 use argus_query::{Expr, ExprKind, ParsedQuery, Predicate};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tantivy::{
-  DocAddress, DocSet, Index, ReloadPolicy, Searcher, TERMINATED, Term, merge_policy::NoMergePolicy,
-  schema::IndexRecordOption, termdict::TermMerger,
-};
 use tokio::sync::Notify;
 
 use crate::{
   Failure, Result,
-  generation::{Generation, GenerationManager, Snapshot, WORK},
   metrics::{LivePublication, Metrics, PublicationState},
+  os::{LeafTruth, OsBackend},
   resources::{Limits, LiveWorkError, SubscriptionMemory},
-  search::{
-    Admission, Budget, CompiledQuery, QueryContext, QueryPath, QueryWorkScope, read, visible,
-  },
+  search::{Admission, Budget, Keys, QueryPath, QueryWorkScope, visible},
+  view::{View, Views, WORK},
   ws::{Enqueue, VERSION_OUTPUT_LIMIT, Version},
 };
 
-const MAX_DOCUMENTS: usize = 256;
+/// Documents per step, which is also the size of one feed read: 128 events at the 256 KiB
+/// `event_bytes` limit are 32 MiB of `_source`, well inside the client's 64 MiB response cap,
+/// so a window of maximal events never fails the read the same way on every retry.
+const MAX_DOCUMENTS: usize = 128;
 const SUBSCRIPTIONS_PER_JOB: usize = 32;
 const SUBSCRIPTION_WORK: Duration = Duration::from_millis(80);
-const SUBSCRIPTION_CANDIDATES: usize = MAX_DOCUMENTS * 8;
 const SUBSCRIPTION_RAW_WORK: usize = 8 * 1024 * 1024;
 const MATCH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREPARATION_BYTES: usize = 2 * 1024 * 1024;
@@ -39,39 +46,18 @@ const MAX_TOTAL: usize = 10_000;
 const MAX_INTERRUPTS: usize = 2;
 pub(crate) const CATCH_UP: &str = "error: live catch-up unavailable";
 
+/// One filter of a live subscription: its query, its NIP-01 conditions (normalized), the keys and
+/// the time it was registered with (relative dates keep that time, as in the initial search).
 pub(crate) struct FilterQuery {
-  pub compiled: CompiledQuery,
+  /// Equal for filters that match the same documents (the match cache key).
   pub key: [u8; 32],
   pub bytes: usize,
+  /// The query compiled for matching; None if it cannot be translated (then it matches nothing).
+  compiled: Option<argus_os::eval::LiveQuery>,
 }
 
 impl FilterQuery {
-  pub fn new(
-    fields: &Fields,
-    query: &ParsedQuery,
-    wire: Filter,
-    context: &QueryContext<'_>,
-  ) -> Result<Self> {
-    Self::build(fields, query, wire, context, false)
-  }
-
-  /// A subscription of the OpenSearch backend, with percolated word and quote leaves.
-  pub fn percolated(
-    fields: &Fields,
-    query: &ParsedQuery,
-    wire: Filter,
-    context: &QueryContext<'_>,
-  ) -> Result<Self> {
-    Self::build(fields, query, wire, context, true)
-  }
-
-  fn build(
-    fields: &Fields,
-    query: &ParsedQuery,
-    mut wire: Filter,
-    context: &QueryContext<'_>,
-    percolated: bool,
-  ) -> Result<Self> {
+  pub fn new(query: ParsedQuery, mut wire: Filter, keys: &Keys, evaluated: u64) -> Result<Self> {
     wire.search = None;
     wire.limit = None;
     if let Some(list) = &mut wire.ids {
@@ -98,30 +84,45 @@ impl FilterQuery {
     for (name, values) in tags {
       wire.set_tag(name, values);
     }
-    let keys: Vec<_> = query
+    let keys: Keys = query
       .nip05
       .iter()
-      .map(|id| (&id.name, &id.domain, context.keys.get(id)))
+      .filter_map(|id| Some((id.clone(), *keys.get(id)?)))
+      .collect();
+    let named: Vec<_> = query
+      .nip05
+      .iter()
+      .map(|id| (&id.name, &id.domain, keys.get(id)))
       .collect();
     let encoded =
-      serde_json::to_vec(&(semantic(&query.ast), &wire, keys)).expect("query key serializes");
+      serde_json::to_vec(&(semantic(&query.ast), &wire, named)).expect("query key serializes");
     let key = Sha256::digest(&encoded).into();
     let values = wire.ids.as_ref().map_or(0, Vec::len)
       + wire.authors.as_ref().map_or(0, Vec::len)
       + wire.kinds.as_ref().map_or(0, Vec::len)
       + wire.tags().map(|(_, values)| values.len()).sum::<usize>();
-    let compiled = if percolated {
-      CompiledQuery::percolated_subscription(fields, query, wire, context)?
-    } else {
-      CompiledQuery::subscription(fields, query, wire, context)?
+    // The parsed query (about its canonical form twice), each wire value and the key material.
+    let bytes = query.canonical().len() * 4 + values * 256 + encoded.len() * 2 + 1024;
+    let context = argus_os::Context {
+      now: evaluated,
+      keys: &keys,
     };
-    // The candidate query owns an additional term for each normalized wire value.
-    let bytes = compiled.retained_bytes() + values * 256 + encoded.len() * 2;
+    // The query was translated when it was registered; a query that cannot be is not live.
+    let compiled = argus_os::eval::LiveQuery::new(&query, &wire, &context).ok();
     Ok(Self {
-      compiled,
       key,
       bytes,
+      compiled,
     })
+  }
+
+  /// Whether the document `document` of event `id` matches, its text leaves answered by `truth`.
+  fn matches(&self, id: &EventId, document: &serde_json::Value, truth: &LeafTruth) -> bool {
+    let leaf = |leaf: &argus_os::LeafId| truth.get(leaf).is_some_and(|ids| ids.contains(id));
+    self
+      .compiled
+      .as_ref()
+      .is_some_and(|compiled| compiled.matches(document, &leaf))
   }
 }
 
@@ -154,7 +155,7 @@ fn semantic(expr: &Expr) -> Option<Semantic<'_>> {
 pub(crate) struct QuerySet {
   pub filters: Vec<FilterQuery>,
   pub _memory: Option<SubscriptionMemory>,
-  /// The percolator leaves of the filters (OpenSearch backend).
+  /// The percolator leaves of the filters.
   pub _leaves: Option<crate::os::LeafGuard>,
 }
 
@@ -200,10 +201,12 @@ impl Subscription {
   }
 }
 
+/// How the steps at one position fared: how far they shrank, and their failures.
 #[derive(PartialEq, Eq)]
 struct PreparationRetry {
   raw_limit: usize,
-  failed_document: Option<Admission>,
+  /// The `origin_seq` of the one document the last step at one document ran out of time on.
+  failed_document: Option<u64>,
   unidentified_failures: usize,
   read_failures: usize,
 }
@@ -222,10 +225,10 @@ impl Default for PreparationRetry {
 impl PreparationRetry {
   /// One more step that ran out of time: shrink the next one, and at one document count the
   /// failure. True when the reader should park.
-  fn exhausted(&mut self, admission: Option<Admission>) -> bool {
+  fn exhausted(&mut self, document: Option<u64>) -> bool {
     if self.raw_limit == 0 {
-      return if let Some(admission) = admission {
-        self.failed_document.replace(admission) == Some(admission)
+      return if let Some(document) = document {
+        self.failed_document.replace(document) == Some(document)
       } else {
         self.unidentified_failures += 1;
         self.unidentified_failures >= MAX_SHARED_FAILURES
@@ -244,7 +247,10 @@ impl PreparationRetry {
 pub(crate) struct LiveState {
   subscriptions: BTreeMap<u64, Subscription>,
   metrics: Arc<Metrics>,
-  generation: Option<Generation>,
+  /// The store, batch and P of the view adopted last.
+  store: Option<String>,
+  batch: u64,
+  seq: u64,
   targets: BTreeSet<u64>,
   adoption: Instant,
   publication: LivePublication,
@@ -252,19 +258,46 @@ pub(crate) struct LiveState {
 }
 
 impl LiveState {
-  pub fn adopt(&mut self, snapshot: &Snapshot, at: Instant) {
+  /// Adopt a view of a new mirrored batch (or a new store). Parked positions are retried: the
+  /// batch may have replaced what they failed on. Subscriptions of another store end: their
+  /// positions mean nothing in this one.
+  fn adopt(&mut self, view: &View, at: Instant) -> Vec<Arc<Version>> {
+    if self.store.as_deref() == Some(view.store_id.as_str())
+      && (self.batch, self.seq) == (view.batch, view.max_seq)
+    {
+      return Vec::new();
+    }
+    let mut ended = Vec::new();
+    if self
+      .store
+      .as_ref()
+      .is_some_and(|store| *store != view.store_id)
+    {
+      let ids: Vec<_> = self.subscriptions.keys().copied().collect();
+      ended = ids
+        .into_iter()
+        .filter_map(|id| self.remove(id)?.version.upgrade())
+        .collect();
+      tracing::warn!(
+        phase = "live_store_changed",
+        subscriptions = ended.len(),
+        "the index belongs to another store; live subscriptions end"
+      );
+    }
     self.incomplete();
     if !self.parked_positions.is_empty() {
       self.parked_positions.clear();
       self.metrics.live_reader_parked.set(0);
     }
-    self.generation = Some(snapshot.generation.clone());
+    self.store = Some(view.store_id.clone());
+    self.batch = view.batch;
+    self.seq = view.max_seq;
     self.adoption = at;
     self.targets = self
       .subscriptions
       .iter()
       .filter(|(_, sub)| {
-        sub.position < snapshot.max_seq
+        sub.position < view.max_seq
           && sub
             .version
             .upgrade()
@@ -273,8 +306,8 @@ impl LiveState {
       .map(|(id, _)| *id)
       .collect();
     self.publication = LivePublication {
-      batch: snapshot.generation.batch,
-      seq: snapshot.max_seq,
+      batch: view.batch,
+      seq: view.max_seq,
       state: if self.targets.is_empty() {
         PublicationState::NoTargets
       } else {
@@ -287,6 +320,7 @@ impl LiveState {
       ..self.publication
     };
     self.metrics.set_live_publication(self.publication);
+    ended
   }
 
   fn incomplete(&mut self) {
@@ -330,8 +364,9 @@ impl LiveState {
     }
   }
 
-  fn current(&self, snapshot: &Snapshot) -> bool {
-    self.generation.as_ref() == Some(&snapshot.generation) && snapshot.valid_until(Instant::now())
+  /// Whether a step for `view` still applies: the same store (a later P only adds documents).
+  fn current(&self, view: &View) -> bool {
+    self.store.as_deref() == Some(view.store_id.as_str())
   }
 }
 
@@ -341,16 +376,17 @@ pub(crate) struct LiveHub {
   changed: Notify,
   park_changed: Notify,
   park_max: Duration,
-  manager: Arc<GenerationManager>,
+  views: Arc<Views>,
   limits: Arc<Limits>,
-  /// With the OpenSearch backend, text leaves are matched by the percolator.
-  os: Option<Arc<crate::os::OsBackend>>,
+  os: Arc<OsBackend>,
   #[cfg(test)]
   pub before_catch_up: Mutex<Option<crate::test_fixture::Gate>>,
   #[cfg(test)]
   pub before_interval_commit: Mutex<Option<crate::test_fixture::Gate>>,
+  /// Blocks the live worker as it starts to prepare a step's fetched documents.
   #[cfg(test)]
   pub before_live_prepare: Mutex<Option<crate::test_fixture::BlockingGate>>,
+  /// Blocks a step's fetch (before any document is known).
   #[cfg(test)]
   pub before_live_origin: Mutex<Option<crate::test_fixture::BlockingGate>>,
   #[cfg(test)]
@@ -361,36 +397,36 @@ pub(crate) struct LiveHub {
   pub before_version_remove: Mutex<Option<crate::test_fixture::Gate>>,
   #[cfg(test)]
   pub own_cost_failures: Mutex<Vec<u64>>,
-  /// Steps discarded because their generation was replaced while they were prepared or
-  /// percolated.
+  /// Evaluating this subscription takes this long (an expensive query).
   #[cfg(test)]
-  pub stale_steps: std::sync::atomic::AtomicUsize,
+  pub slow_match: Mutex<Option<(u64, Duration)>>,
 }
 
 impl LiveHub {
   pub fn new(
-    manager: Arc<GenerationManager>,
+    views: Arc<Views>,
     limits: Arc<Limits>,
     metrics: Arc<Metrics>,
-    os: Option<Arc<crate::os::OsBackend>>,
+    os: Arc<OsBackend>,
   ) -> Self {
     let state = Arc::new(Mutex::new(LiveState {
       subscriptions: BTreeMap::new(),
       metrics: Arc::clone(&metrics),
-      generation: None,
+      store: None,
+      batch: 0,
+      seq: 0,
       targets: BTreeSet::new(),
       adoption: Instant::now(),
       publication: LivePublication::default(),
       parked_positions: BTreeSet::new(),
     }));
-    manager.observe_live(Arc::clone(&state));
     Self {
       metrics,
       state,
       changed: Notify::new(),
       park_changed: Notify::new(),
       park_max: Duration::from_secs(u64::from(limits.config.live_park_max)),
-      manager,
+      views,
       limits,
       os,
       #[cfg(test)]
@@ -410,16 +446,33 @@ impl LiveHub {
       #[cfg(test)]
       own_cost_failures: Mutex::default(),
       #[cfg(test)]
-      stale_steps: Default::default(),
+      slow_match: Mutex::default(),
     }
   }
 
-  pub fn register(&self, version: &Arc<Version>, filters: Arc<QuerySet>, position: u64) {
+  /// Continue `version` live from `position` of `store` (where its initial search ended).
+  pub fn register(
+    &self,
+    version: &Arc<Version>,
+    filters: Arc<QuerySet>,
+    position: u64,
+    store: &str,
+  ) {
     if !version.active() {
       return;
     }
     let mut state = self.state.lock().unwrap();
     if !version.active() {
+      return;
+    }
+    // The hub adopted another store while the initial search ran: the position means nothing there.
+    if state
+      .store
+      .as_deref()
+      .is_some_and(|adopted| adopted != store)
+    {
+      drop(state);
+      version.fail(CATCH_UP);
       return;
     }
     let parked_since = state
@@ -548,34 +601,35 @@ impl LiveHub {
   }
 
   async fn run_catch_up(&self) {
-    let mut updates = self.manager.updates();
+    let mut updates = self.views.updates();
     let mut worker = self.limits.live.updates();
     let mut round = BTreeSet::new();
-    let mut evaluation = None::<(Generation, u64)>;
     let mut retries = BTreeMap::<u64, PreparationRetry>::new();
+    let mut seq = None;
     loop {
+      let latest = updates.borrow_and_update().clone();
+      if let Some(view) = &latest {
+        let ended = self.state.lock().unwrap().adopt(view, Instant::now());
+        if !ended.is_empty() {
+          retries.clear();
+          round.clear();
+        }
+        for version in ended {
+          version.fail(CATCH_UP);
+        }
+      }
       let busy = worker.borrow_and_update().busy;
-      if !busy && let Ok(snapshot) = self.manager.selected(Instant::now()) {
-        let now = match &evaluation {
-          Some((generation, now)) if generation == &snapshot.generation => *now,
-          _ => {
-            if self.os.is_some() {
-              // A step can outlive its generation while it is prepared or percolated (large
-              // documents, a slow or loaded OpenSearch, a generation per second): keep how far it was shrunk and its timeout
-              // count, or it would start over, be discarded again and never deliver. Read
-              // failures count per generation, as on tantivy.
-              for retry in retries.values_mut() {
-                retry.read_failures = 0;
-              }
-            } else {
-              retries.clear();
-            }
-            let now = self.manager.now();
-            evaluation = Some((snapshot.generation.clone(), now));
-            now
+      if !busy && let Ok(view) = self.views.selected() {
+        let adopted = (view.batch, view.max_seq);
+        if seq.replace(adopted) != Some(adopted) {
+          // Read failures count per mirrored batch: a new one retries them. How far a position's
+          // steps shrank stays, or a step too large for its time would start over and never
+          // deliver.
+          for retry in retries.values_mut() {
+            retry.read_failures = 0;
           }
-        };
-        if let Some((start, jobs)) = self.jobs(&snapshot, &mut round, &mut retries) {
+        }
+        if let Some((start, jobs)) = self.jobs(&view, &mut round, &mut retries) {
           let mut retry = retries.remove(&start).unwrap_or_default();
           #[cfg(test)]
           {
@@ -584,7 +638,7 @@ impl LiveHub {
               gate.stop().await;
             }
           }
-          self.catch_up(snapshot, start, jobs, now, &mut retry).await;
+          self.catch_up(&view, start, jobs, &mut retry).await;
           if retry != PreparationRetry::default() {
             retries.insert(start, retry);
           }
@@ -601,15 +655,15 @@ impl LiveHub {
 
   fn jobs(
     &self,
-    snapshot: &Snapshot,
+    view: &View,
     round: &mut BTreeSet<u64>,
     retries: &mut BTreeMap<u64, PreparationRetry>,
   ) -> Option<(u64, Vec<LiveMatchJob>)> {
     let mut state = self.state.lock().unwrap();
-    if !state.current(snapshot) {
+    if !state.current(view) {
       return None;
     }
-    let end = snapshot.max_seq;
+    let end = view.max_seq;
     let gone: Vec<_> = state
       .subscriptions
       .iter()
@@ -635,7 +689,7 @@ impl LiveHub {
       .iter()
       .filter(|(_, sub)| sub.position < end && !state.parked_positions.contains(&sub.position));
     if !retries.is_empty() {
-      // Parked positions keep theirs: after the next adoption they resume where they were (shrunk
+      // Parked positions keep theirs: after the next P they resume where they were (shrunk
       // step, failure counts), not at full size.
       let positions: BTreeSet<_> = state
         .subscriptions
@@ -666,145 +720,134 @@ impl LiveHub {
     Some((group.2, jobs))
   }
 
+  /// One step from `position`: fetch, prepare, percolate, match and commit.
   async fn catch_up(
     &self,
-    snapshot: Arc<Snapshot>,
+    view: &View,
     position: u64,
     jobs: Vec<LiveMatchJob>,
-    now: u64,
     retry: &mut PreparationRetry,
   ) {
-    let end = snapshot.max_seq;
-    let singleton = (retry.raw_limit == 0).then(|| Arc::new(OnceLock::new()));
-    let worker = MatchInterval {
-      percolate: self.os.is_some(),
-      fields: self.manager.fields.clone(),
-      snapshot: Arc::clone(&snapshot),
-      start: position,
-      end,
-      now,
-      raw_limit: retry.raw_limit,
-      singleton: singleton.clone(),
-      #[cfg(test)]
-      before_read: self.before_live_prepare.lock().unwrap().take(),
-      #[cfg(test)]
-      before_origin: self.before_live_origin.lock().unwrap().take(),
-      limit: jobs
+    let limit = if retry.raw_limit == 0 {
+      1
+    } else {
+      jobs
         .iter()
         .map(|job| job.remaining.max(1))
         .min()
         .unwrap_or(MAX_DOCUMENTS)
-        .min(MAX_DOCUMENTS),
+        .min(MAX_DOCUMENTS)
     };
     let preparation = Instant::now();
-    let result = self
-      .limits
-      .live
-      .run(Arc::clone(&snapshot), move |budget| worker.build(budget))
-      .await;
+    #[cfg(test)]
+    {
+      // Hold the live worker before any document of the step is known.
+      let gate = self.before_live_origin.lock().unwrap().take();
+      if let Some(gate) = gate {
+        let held = self
+          .limits
+          .live
+          .run(move |_| {
+            gate.stop_for(WORK * 4);
+            Ok(())
+          })
+          .await;
+        match held {
+          Ok(()) => {}
+          Err(LiveWorkError::WorkerDeadline(_)) => {
+            self.preparation_exhausted(view, position, &jobs, retry, None);
+            return;
+          }
+          Err(_) => return,
+        }
+      }
+    }
+    let fetched = crate::os::within(
+      preparation + WORK,
+      self.os.index.feed(position, view.max_seq, limit),
+    )
+    .await;
+    let documents = match fetched {
+      Ok(Ok(documents)) => documents,
+      Ok(Err(error)) => {
+        self.os.error(crate::os::error_kind(&error));
+        if matches!(error, argus_os::Error::Timeout) {
+          self.preparation_exhausted(view, position, &jobs, retry, None);
+        } else {
+          self.shared_read_failed(view, position, &jobs, retry);
+        }
+        return;
+      }
+      Err(_) => {
+        self.preparation_exhausted(view, position, &jobs, retry, None);
+        return;
+      }
+    };
+    // The one document of a step shrunk to one, for attributing its failures.
+    let single = (retry.raw_limit == 0)
+      .then(|| documents.first().map(|document| document.origin_seq))
+      .flatten();
+    let work = StepWork {
+      documents,
+      start: position,
+      end: view.max_seq,
+      limit,
+      raw_limit: retry.raw_limit,
+      now: self.views.now(),
+      #[cfg(test)]
+      before_read: self.before_live_prepare.lock().unwrap().take(),
+    };
+    let result = self.limits.live.run(move |budget| work.build(budget)).await;
     self
       .metrics
       .live_stages
       .with_label_values(&["prepare"])
       .inc_by(preparation.elapsed().as_secs_f64());
-    let current = || self.manager.is_selected(&snapshot);
-    let interval = match result {
-      Ok(interval) if interval.end > position && current() => interval,
-      Err(error)
-        if current()
-          && (matches!(error, LiveWorkError::WorkerDeadline(_))
-            || matches!(error, LiveWorkError::Failed(error) if error.code == Failure::EXPENSIVE.code)) =>
-      {
-        let admission = match error {
-          LiveWorkError::WorkerDeadline(deadline) => singleton
-            .as_deref()
-            .and_then(OnceLock::get)
-            .filter(|(_, identified)| *identified < deadline)
-            .map(|(admission, _)| *admission),
-          _ => None,
-        };
-        self.preparation_exhausted(&snapshot, position, &jobs, retry, admission);
+    let mut step = match result {
+      Ok(step) if step.end > position => step,
+      Err(LiveWorkError::WorkerDeadline(_)) => {
+        self.preparation_exhausted(view, position, &jobs, retry, single);
         return;
       }
-      Err(LiveWorkError::Failed(_)) | Ok(_) if current() => {
-        self.shared_read_failed(&snapshot, position, &jobs, retry);
+      Err(LiveWorkError::Failed(error)) if error.code == Failure::EXPENSIVE.code => {
+        self.preparation_exhausted(view, position, &jobs, retry, single);
         return;
       }
-      Ok(interval) if self.os.is_some() && interval.end > position => {
-        // The generation moved on while the step was prepared: as after a percolate.
-        let admission = singleton
-          .as_deref()
-          .and_then(OnceLock::get)
-          .map(|(admission, _)| *admission);
-        self.stale_step(position, &jobs, retry, admission);
+      Err(LiveWorkError::Unstarted) => return,
+      Ok(_) | Err(LiveWorkError::Failed(_)) => {
+        self.shared_read_failed(view, position, &jobs, retry);
         return;
       }
-      Err(error)
-        if self.os.is_some()
-          && !current()
-          && (matches!(
-            error,
-            LiveWorkError::WorkerDeadline(_) | LiveWorkError::LeaseExpired
-          ) || matches!(error, LiveWorkError::Failed(error) if error.code == Failure::EXPENSIVE.code)) =>
-      {
-        // Preparation ran out of time, or its lease ended, after the generation moved on.
-        let admission = singleton
-          .as_deref()
-          .and_then(OnceLock::get)
-          .map(|(admission, _)| *admission);
-        self.stale_step(position, &jobs, retry, admission);
-        return;
-      }
-      _ => return,
     };
-
-    let next = interval.end;
-    let mut index = interval.index;
-    if let (Some(os), Some(index)) = (&self.os, &mut index) {
+    if !step.percolated.is_empty() {
       let started = Instant::now();
-      let percolation = os.leaves.percolate(&interval.percolated).await;
+      let percolation = self.os.leaves.percolate(&step.percolated).await;
       self
         .metrics
         .live_stages
         .with_label_values(&["percolate"])
         .inc_by(started.elapsed().as_secs_f64());
-      let admission = || {
-        singleton
-          .as_deref()
-          .and_then(OnceLock::get)
-          .map(|(admission, _)| *admission)
-      };
       match percolation {
-        Ok(_) if !current() => {
-          // The generation moved on while the step was percolated: the step is discarded.
-          // Its rows are cached, so the retry is cheap; count it as a timeout too, so a step
-          // that never fits shrinks and, at one document, parks.
-          self.stale_step(position, &jobs, retry, admission());
-          return;
-        }
-        Ok(truth) => index.texts = Some(truth),
+        Ok(truth) => step.truth = truth,
         Err(error) => {
-          os.error(crate::os::error_kind(&error));
+          self.os.error(crate::os::error_kind(&error));
           if matches!(error, argus_os::Error::Timeout) {
-            if current() {
-              // Large documents: shrink the step as when preparation runs out of budget, down
-              // to one document, so a document that cannot be percolated in time is isolated.
-              self.preparation_exhausted(&snapshot, position, &jobs, retry, admission());
-            } else {
-              self.stale_step(position, &jobs, retry, admission());
-            }
-          } else if current() {
-            self.shared_read_failed(&snapshot, position, &jobs, retry);
+            // Large documents: shrink the step as when preparation runs out of budget, down to
+            // one document, so a document that cannot be percolated in time is isolated. Its
+            // rows of the requests that answered are cached, so the retry is cheaper.
+            self.preparation_exhausted(view, position, &jobs, retry, single);
+          } else {
+            self.shared_read_failed(view, position, &jobs, retry);
           }
           return;
         }
       }
     }
-    let source = index.map(Arc::new);
-    let step: Vec<_> = jobs.clone();
-    let mut jobs = self.ready_to_match(&snapshot, jobs, interval.documents);
-    let mut discarded = false;
-    while !jobs.is_empty() && current() {
+    let next = step.end;
+    let documents = step.documents;
+    let step = Arc::new(step);
+    let mut jobs = self.ready_to_match(view, jobs, documents);
+    while !jobs.is_empty() {
       let count = if jobs[0].individual {
         1
       } else {
@@ -815,11 +858,9 @@ impl LiveHub {
           .count()
       };
       let batch: Vec<_> = jobs.drain(..count).collect();
-      let started = Arc::new(OnceLock::new());
+      let started = Arc::new(std::sync::OnceLock::new());
       let started_at = Instant::now();
-      let matched = self
-        .match_batch(source.as_ref(), &snapshot, &batch, Arc::clone(&started))
-        .await;
+      let matched = self.match_batch(&step, &batch, Arc::clone(&started)).await;
       self
         .metrics
         .live_stages
@@ -833,120 +874,82 @@ impl LiveHub {
           if read_failure {
             matched.retain(|(_, result)| !matches!(result, Err(MatchFailure::Failed(_))));
           }
-          discarded |= !self
-            .commit(&snapshot, position, next, interval.documents, matched)
-            .await;
+          if !self.commit(view, position, next, documents, matched).await {
+            return;
+          }
           if read_failure {
-            self.shared_read_failed(&snapshot, position, &batch, retry);
+            self.shared_read_failed(view, position, &batch, retry);
             return;
           }
         }
-        Err(reason @ (LiveWorkError::WorkerDeadline(_) | LiveWorkError::LeaseExpired)) => {
-          let attributable = batch[0].individual
-            && matches!(reason, LiveWorkError::WorkerDeadline(end)
-                            if started.get().is_some_and(|started| *started < end));
-          self.interrupted(position, &batch, attributable, interval.documents);
+        Err(LiveWorkError::WorkerDeadline(end)) => {
+          let attributable =
+            batch[0].individual && started.get().is_some_and(|started| *started < end);
+          self.interrupted(position, &batch, attributable, documents);
           return;
         }
         Err(LiveWorkError::Unstarted) => return,
-        Err(LiveWorkError::Failed(_)) if !current() => return,
         Err(LiveWorkError::Failed(_)) => {
-          self.shared_read_failed(&snapshot, position, &batch, retry);
+          self.shared_read_failed(view, position, &batch, retry);
           return;
         }
       }
-    }
-    if self.os.is_some() && (discarded || !jobs.is_empty()) && !current() {
-      // The generation moved on while the step was matched: what was not committed is
-      // discarded, as after a percolate.
-      let admission = singleton
-        .as_deref()
-        .and_then(OnceLock::get)
-        .map(|(admission, _)| *admission);
-      self.stale_step(position, &step, retry, admission);
     }
   }
 
   fn preparation_exhausted(
     &self,
-    snapshot: &Snapshot,
+    view: &View,
     position: u64,
     jobs: &[LiveMatchJob],
     retry: &mut PreparationRetry,
-    admission: Option<Admission>,
+    document: Option<u64>,
   ) {
-    if !self.defer_shared(snapshot, position, jobs) {
+    if !self.defer_shared(view, position, jobs) {
       return;
     }
     if retry.raw_limit == 0 {
-      if retry.exhausted(admission) {
-        self.park_reader(snapshot, position);
+      if retry.exhausted(document) {
+        self.park_reader(view, position);
       }
       return;
     }
-    retry.exhausted(admission);
+    retry.exhausted(document);
     tracing::debug!(
       phase = "live_preparation_deferred",
-      batch = snapshot.generation.batch,
+      batch = view.batch,
       position,
       subscriptions = jobs.len(),
       "live preparation exhausted its work budget"
     );
   }
 
-  /// A step at `position` timed out, or finished preparing or percolating, after its generation
-  /// was replaced (OpenSearch backend): count it against the generation now selected, like
-  /// [`Self::preparation_exhausted`]. When that generation is not adopted yet, only the retry
-  /// state changes.
-  fn stale_step(
-    &self,
-    position: u64,
-    jobs: &[LiveMatchJob],
-    retry: &mut PreparationRetry,
-    admission: Option<Admission>,
-  ) {
-    #[cfg(test)]
-    self
-      .stale_steps
-      .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    match self.manager.selected(Instant::now()) {
-      Ok(current) if self.defer_shared(&current, position, jobs) => {
-        if retry.exhausted(admission) {
-          self.park_reader(&current, position);
-        }
-      }
-      _ => {
-        retry.exhausted(admission);
-      }
-    }
-  }
-
   fn shared_read_failed(
     &self,
-    snapshot: &Snapshot,
+    view: &View,
     position: u64,
     jobs: &[LiveMatchJob],
     retry: &mut PreparationRetry,
   ) {
-    if !self.defer_shared(snapshot, position, jobs) {
+    if !self.defer_shared(view, position, jobs) {
       return;
     }
     retry.read_failures += 1;
     if retry.read_failures >= MAX_SHARED_FAILURES {
-      self.park_reader(snapshot, position);
+      self.park_reader(view, position);
     } else {
       tracing::debug!(
         phase = "live_read_retry",
-        batch = snapshot.generation.batch,
+        batch = view.batch,
         position,
         subscriptions = jobs.len(),
       );
     }
   }
 
-  fn defer_shared(&self, snapshot: &Snapshot, position: u64, jobs: &[LiveMatchJob]) -> bool {
+  fn defer_shared(&self, view: &View, position: u64, jobs: &[LiveMatchJob]) -> bool {
     let mut state = self.state.lock().unwrap();
-    if !state.current(snapshot) {
+    if !state.current(view) {
       return false;
     }
     let mut pending = false;
@@ -965,9 +968,9 @@ impl LiveHub {
     pending
   }
 
-  fn park_reader(&self, snapshot: &Snapshot, position: u64) {
+  fn park_reader(&self, view: &View, position: u64) {
     let mut state = self.state.lock().unwrap();
-    if !state.current(snapshot) {
+    if !state.current(view) {
       return;
     }
     let now = Instant::now();
@@ -996,7 +999,7 @@ impl LiveHub {
     }
     tracing::warn!(
       phase = "live_reader_parked",
-      batch = snapshot.generation.batch,
+      batch = view.batch,
       position,
       subscriptions,
     );
@@ -1031,14 +1034,14 @@ impl LiveHub {
 
   fn ready_to_match(
     &self,
-    snapshot: &Snapshot,
+    view: &View,
     mut jobs: Vec<LiveMatchJob>,
     documents: usize,
   ) -> Vec<LiveMatchJob> {
     let mut exhausted = Vec::new();
     {
       let state = self.state.lock().unwrap();
-      if !state.current(snapshot) {
+      if !state.current(view) {
         return Vec::new();
       }
       jobs.retain(|job| {
@@ -1052,7 +1055,7 @@ impl LiveHub {
         true
       });
     }
-    self.end_jobs(snapshot, exhausted);
+    self.end_jobs(view, exhausted);
     jobs
   }
 
@@ -1074,11 +1077,11 @@ impl LiveHub {
     });
   }
 
-  /// Commit matched results; false when the generation was replaced first (nothing more is
+  /// Commit matched results; false when the store was replaced first (nothing more is
   /// committed).
   async fn commit(
     &self,
-    snapshot: &Snapshot,
+    view: &View,
     position: u64,
     next: u64,
     documents: usize,
@@ -1095,10 +1098,10 @@ impl LiveHub {
       let started_at = Instant::now();
       let failure = {
         let mut state = self.state.lock().unwrap();
-        if state.generation.as_ref() != Some(&snapshot.generation) {
+        if !state.current(view) {
           return false;
         }
-        let Some(failure) = snapshot.with_lease(Instant::now() + WORK, || {
+        (|| {
           let sub = state.subscriptions.get_mut(&id)?;
           let version = sub.version.upgrade()?;
           if sub.position != position
@@ -1123,13 +1126,10 @@ impl LiveHub {
               .remove(id)
               .map(|_| (version, reason, enqueue == Enqueue::OutputFull));
           }
-          sub.advance(next, snapshot.max_seq, documents);
+          sub.advance(next, view.max_seq, documents);
           state.advanced(id, next);
           None
-        }) else {
-          return false;
-        };
-        failure
+        })()
       };
       self
         .metrics
@@ -1148,19 +1148,18 @@ impl LiveHub {
 
   async fn match_batch(
     &self,
-    source: Option<&Arc<LiveIndex>>,
-    snapshot: &Arc<Snapshot>,
+    step: &Arc<Step>,
     batch: &[LiveMatchJob],
-    started: Arc<OnceLock<Instant>>,
+    started: Arc<std::sync::OnceLock<Instant>>,
   ) -> std::result::Result<Vec<MatchResult>, LiveWorkError> {
-    let Some(source) = source.cloned() else {
+    if step.items.is_empty() {
       return Ok(
         batch
           .iter()
           .map(|job| (job.version, Ok(Vec::new())))
           .collect(),
       );
-    };
+    }
     let metrics = Arc::clone(&self.metrics);
     #[cfg(test)]
     let (shared, mut individual) = {
@@ -1174,25 +1173,34 @@ impl LiveHub {
       .then(|| individual.take().unwrap().1);
       (shared, individual)
     };
+    #[cfg(test)]
+    let slow = *self.slow_match.lock().unwrap();
     let batch: Vec<_> = batch
       .iter()
       .map(|job| (job.version, Arc::clone(&job.filters)))
       .collect();
+    let step = Arc::clone(step);
     let matched = self
       .limits
       .live
-      .run(Arc::clone(snapshot), move |budget| {
+      .run(move |budget| {
         budget.check()?;
         let _work = QueryWorkScope::enter(&metrics, QueryPath::Live);
         #[cfg(test)]
         if let Some(gate) = shared {
           gate.stop_for(WORK * 4);
         }
-        Ok(source.match_batch(&batch, budget, &metrics, || {
+        Ok(step.match_batch(&batch, budget, &metrics, |_version| {
           let _ = started.set(Instant::now());
           #[cfg(test)]
           if let Some(gate) = individual.take() {
             gate.stop_for(WORK * 4);
+          }
+          #[cfg(test)]
+          if let Some((slow, duration)) = slow
+            && slow == _version
+          {
+            std::thread::sleep(duration);
           }
         }))
       })
@@ -1211,13 +1219,13 @@ impl LiveHub {
     Ok(matched)
   }
 
-  fn end_jobs(&self, snapshot: &Snapshot, ids: Vec<u64>) {
+  fn end_jobs(&self, view: &View, ids: Vec<u64>) {
     if ids.is_empty() {
       return;
     }
     let versions: Vec<_> = {
       let mut state = self.state.lock().unwrap();
-      if !state.current(snapshot) {
+      if !state.current(view) {
         return;
       }
       ids
@@ -1239,81 +1247,107 @@ struct LiveMatchJob {
   remaining: usize,
 }
 
-struct MatchInterval {
-  fields: Fields,
-  snapshot: Arc<Snapshot>,
+/// The fetched documents of a step, to be prepared on the live worker.
+struct StepWork {
+  documents: Vec<argus_os::FeedDoc>,
   start: u64,
+  /// P.
   end: u64,
-  now: u64,
+  /// How many documents were asked for.
   limit: usize,
+  /// The most event bytes the step takes (0: one document).
   raw_limit: usize,
-  singleton: Option<Arc<OnceLock<(Admission, Instant)>>>,
-  /// Also build the OpenSearch documents of the visible events.
-  percolate: bool,
+  /// Expiry is checked at this time.
+  now: u64,
   #[cfg(test)]
   before_read: Option<crate::test_fixture::BlockingGate>,
-  #[cfg(test)]
-  before_origin: Option<crate::test_fixture::BlockingGate>,
 }
 
-struct Interval {
+/// One step of live delivery: the documents in (start, `end`], those still visible prepared for
+/// delivery and matching.
+struct Step {
   end: u64,
+  /// Documents consumed (visible or not).
   documents: usize,
-  index: Option<LiveIndex>,
-  /// OpenSearch documents of the visible events, for the percolator.
+  /// Each visible document: what is delivered and what queries are evaluated against.
+  items: Vec<(Admission, serde_json::Value)>,
+  /// The percolate documents of `items`.
   percolated: Vec<(EventId, serde_json::Value)>,
-}
-
-/// The percolate document of `event`: only `content` (leaf queries touch `content.*` alone; the
-/// rest of the query is evaluated in Rust).
-fn percolated_document(event: &Event) -> (EventId, serde_json::Value) {
-  (event.id, argus_os::percolate_document(event))
-}
-
-pub(crate) type LiveEvents = HashMap<u64, (Event, usize)>;
-
-struct LiveIndex {
-  searcher: Searcher,
-  documents: LiveDocuments,
+  /// Per word or quote leaf, the documents it matches.
+  truth: LeafTruth,
   memo: Mutex<MatchCache>,
-  /// The percolated leaf truth of the documents (OpenSearch backend).
-  texts: Option<crate::os::LeafTruth>,
 }
 
-enum LiveDocuments {
-  Ram {
-    docs: Vec<Vec<Option<Admission>>>,
-    events: LiveEvents,
-  },
-  Published(Box<PublishedDocument>),
-}
-
-struct PublishedDocument {
-  address: DocAddress,
-  admission: Admission,
-  event: Event,
-  size: usize,
+impl StepWork {
+  fn build(self, budget: &mut Budget) -> Result<Step> {
+    #[cfg(test)]
+    if let Some(gate) = self.before_read {
+      gate.stop_for(WORK * 4);
+    }
+    let fetched = self.documents.len();
+    let mut items = Vec::new();
+    let mut percolated = Vec::new();
+    let mut raw = 0;
+    let mut documents = 0;
+    let mut latest = self.start;
+    let mut stopped = false;
+    for document in self.documents {
+      budget.check()?;
+      if document.origin_seq <= latest || document.origin_seq > self.end {
+        // The feed is ascending and within (start, end].
+        return Err(Failure::UNAVAILABLE);
+      }
+      let admission = Admission::new(&document.event, document.origin_seq)?;
+      let size = admission.event.json.len();
+      budget.charge(size)?;
+      if documents > 0 && raw + size > self.raw_limit {
+        stopped = true;
+        break;
+      }
+      raw += size;
+      documents += 1;
+      latest = document.origin_seq;
+      if !visible(&document.event, self.now) {
+        continue;
+      }
+      let fields = argus_os::match_document(&document.event, document.origin_seq)
+        .map_err(|_| Failure::UNAVAILABLE)?;
+      percolated.push((
+        document.event.id,
+        argus_os::percolate_document(&document.event),
+      ));
+      items.push((admission, fields));
+    }
+    // Fewer documents than asked for: none are left up to P.
+    let end = if stopped || fetched >= self.limit {
+      latest
+    } else {
+      self.end
+    };
+    Ok(Step {
+      end,
+      documents,
+      items,
+      percolated,
+      truth: LeafTruth::new(),
+      memo: Mutex::default(),
+    })
+  }
 }
 
 #[derive(Default)]
 struct MatchCache {
-  entries: HashMap<[u8; 32], CachedMatch>,
+  entries: HashMap<[u8; 32], Vec<usize>>,
   bytes: usize,
 }
 
-struct CachedMatch {
-  hits: Vec<Admission>,
-  candidates: usize,
-  raw_work: usize,
-}
-
-impl LiveIndex {
+impl Step {
   fn match_batch(
     &self,
     batch: &[(u64, Arc<QuerySet>)],
     parent: &Budget,
     metrics: &Metrics,
-    mut before: impl FnMut(),
+    mut before: impl FnMut(u64),
   ) -> Vec<MatchResult> {
     let mut memo = self.memo.lock().unwrap();
     batch
@@ -1322,12 +1356,8 @@ impl LiveIndex {
         if let Err(error) = parent.check() {
           return (*version, Err(MatchFailure::Failed(error)));
         }
-        before();
-        let mut budget = parent.subtask(
-          SUBSCRIPTION_WORK,
-          SUBSCRIPTION_CANDIDATES,
-          SUBSCRIPTION_RAW_WORK,
-        );
+        let mut budget = parent.subtask(SUBSCRIPTION_WORK, SUBSCRIPTION_RAW_WORK);
+        before(*version);
         let matches = self
           .match_subscription(plan, &mut budget, &mut memo, metrics)
           .map_err(|error| {
@@ -1349,569 +1379,195 @@ impl LiveIndex {
     memo: &mut MatchCache,
     metrics: &Metrics,
   ) -> Result<Vec<Admission>> {
-    let mut unique = Vec::new();
+    let mut matched = BTreeSet::new();
     for filter in &plan.filters {
       budget.check()?;
       if let Some(cached) = memo.entries.get(&filter.key) {
         metrics.live_cache.with_label_values(&["hit"]).inc();
-        budget.candidates += cached.candidates;
-        budget.raw_bytes += cached.raw_work;
-        budget.check()?;
-        unique.extend_from_slice(&cached.hits);
+        matched.extend(cached.iter().copied());
         continue;
       }
       metrics.live_cache.with_label_values(&["miss"]).inc();
-      let start_candidates = budget.candidates;
-      let start_raw = budget.raw_bytes;
-      let query = &filter.compiled;
-      let hits = match &self.documents {
-        LiveDocuments::Ram { docs, events } => {
-          query.live_matches(&self.searcher, docs, events, self.texts.as_ref(), budget)?
+      let mut hits = Vec::new();
+      for (i, (admission, document)) in self.items.iter().enumerate() {
+        budget.check()?;
+        budget.charge(admission.event.json.len())?;
+        if filter.matches(&admission.id, document, &self.truth) {
+          hits.push(i);
         }
-        LiveDocuments::Published(doc) => query
-          .live_match_at(
-            &self.searcher,
-            doc.address,
-            &doc.event,
-            doc.size,
-            self.texts.as_ref(),
-            budget,
-          )?
-          .then_some(doc.admission)
-          .into_iter()
-          .collect(),
-      };
-      unique.extend_from_slice(&hits);
-      let bytes = std::mem::size_of::<CachedMatch>()
-        + 32
-        + hits.capacity() * std::mem::size_of::<Admission>();
+      }
+      matched.extend(hits.iter().copied());
+      let bytes = 32 + std::mem::size_of::<Vec<usize>>() + hits.capacity() * 8;
       if memo.bytes + bytes <= MATCH_CACHE_BYTES {
         memo.bytes += bytes;
-        memo.entries.insert(
-          filter.key,
-          CachedMatch {
-            hits,
-            candidates: budget.candidates - start_candidates,
-            raw_work: budget.raw_bytes - start_raw,
-          },
-        );
+        memo.entries.insert(filter.key, hits);
       } else {
         metrics.live_cache.with_label_values(&["full"]).inc();
       }
     }
-    if plan.filters.len() > 1 {
-      unique.sort_unstable_by_key(|admission| (admission.origin, admission.id));
-      unique.dedup();
-    }
     budget.check()?;
-    Ok(unique)
-  }
-}
-
-#[cfg(test)]
-pub(crate) fn measure_ram(
-  fields: &Fields,
-  snapshot: &Arc<Snapshot>,
-  start: u64,
-  now: u64,
-  jobs: Arc<BTreeMap<u64, Arc<QuerySet>>>,
-  budget: &mut Budget,
-) -> Result<Vec<(u64, Vec<Admission>)>> {
-  let interval = MatchInterval {
-    percolate: false,
-    fields: fields.clone(),
-    snapshot: Arc::clone(snapshot),
-    start,
-    end: snapshot.max_seq,
-    now,
-    limit: MAX_DOCUMENTS,
-    raw_limit: MAX_PREPARATION_BYTES,
-    singleton: None,
-    before_read: None,
-    before_origin: None,
-  }
-  .build(budget)?;
-  if interval.end != snapshot.max_seq {
-    return Err(Failure::EXPENSIVE);
-  }
-  let jobs: Vec<_> = jobs
-    .iter()
-    .map(|(id, job)| (*id, Arc::clone(job)))
-    .collect();
-  let Some(index) = interval.index else {
-    return Ok(jobs.into_iter().map(|(id, _)| (id, Vec::new())).collect());
-  };
-  index
-    .match_batch(&jobs, budget, &Metrics::new().unwrap(), || {})
-    .into_iter()
-    .map(|(id, matches)| Ok((id, matches?)))
-    .collect()
-}
-
-impl MatchInterval {
-  fn build(self, budget: &mut Budget) -> Result<Interval> {
-    #[cfg(test)]
-    let mut before_read = self.before_read;
-    #[cfg(test)]
-    if let Some(gate) = self.before_origin {
-      gate.stop_for(WORK * 4);
-    }
-    let source = &self.snapshot.searcher;
-    let segments = source.segment_readers();
-    let inverted = segments
-      .iter()
-      .map(|segment| read(segment.inverted_index(self.fields.origin_seq)))
-      .collect::<Result<Vec<_>>>()?;
-    let lower = Term::from_field_u64(self.fields.origin_seq, self.start);
-    let upper = Term::from_field_u64(self.fields.origin_seq, self.end);
-    let streams = inverted
-      .iter()
-      .map(|index| {
-        read(
-          index
-            .terms()
-            .range()
-            .gt(lower.serialized_value_bytes())
-            .le(upper.serialized_value_bytes())
-            .into_stream(),
-        )
-      })
-      .collect::<Result<Vec<_>>>()?;
-    let mut merger = TermMerger::new(streams);
-    let mut ram = None;
-    let mut events = LiveEvents::new();
-    let mut percolated = Vec::new();
-    let mut raw = 0;
-    let mut documents = 0;
-    let mut latest = self.start;
-    let mut stopped = false;
-    while merger.advance() {
-      budget.check()?;
-      let origin = u64::from_be_bytes(merger.key().try_into().map_err(|_| Failure::UNAVAILABLE)?);
-      let mut selected = None;
-      for (ord, info) in merger.current_segment_ords_and_term_infos() {
-        let mut postings =
-          read(inverted[ord].read_postings_from_terminfo(&info, IndexRecordOption::Basic))?;
-        while postings.doc() != TERMINATED {
-          budget.check()?;
-          let doc = postings.doc();
-          postings.advance();
-          if segments[ord].is_deleted(doc) {
-            continue;
-          }
-          if selected.replace(DocAddress::new(ord as u32, doc)).is_some() {
-            return Err(Failure::UNAVAILABLE);
-          }
-        }
-      }
-      let Some(doc) = selected else { continue };
-      if documents == self.limit {
-        stopped = true;
-        break;
-      }
-      if let Some(singleton) = &self.singleton {
-        let keys = read(segments[doc.segment_ord as usize].fast_fields().bytes("id"))?
-          .ok_or(Failure::UNAVAILABLE)?;
-        let ord = keys
-          .term_ords(doc.doc_id)
-          .next()
-          .ok_or(Failure::UNAVAILABLE)?;
-        let mut key = Vec::new();
-        if !read(keys.ord_to_bytes(ord, &mut key))? {
-          return Err(Failure::UNAVAILABLE);
-        }
-        let id = EventId::from_bytes(
-          key
-            .as_slice()
-            .try_into()
-            .map_err(|_| Failure::UNAVAILABLE)?,
-        );
-        // Recorded by the running worker, before decoding the stored document.
-        let _ = singleton.set((Admission { id, origin }, Instant::now()));
-      }
-      #[cfg(test)]
-      if let Some(gate) = before_read.take() {
-        gate.stop_for(WORK * 4);
-      }
-      let (event, size) = read(self.fields.stored_indexed_event_with_size(source, doc))?;
-      budget.raw_bytes = budget.raw_bytes.saturating_add(size);
-      budget.check()?;
-      if raw + size > self.raw_limit {
-        if documents == 0 {
-          // One document can exceed the cap or take too long to
-          // reindex. Use its existing postings for this slice.
-          let event = event.event;
-          let visible = visible(&event, self.now);
-          let percolated = if self.percolate && visible {
-            vec![percolated_document(&event)]
-          } else {
-            Vec::new()
-          };
-          return Ok(Interval {
-            end: origin,
-            documents: 1,
-            index: visible.then(|| LiveIndex {
-              searcher: source.clone(),
-              documents: LiveDocuments::Published(Box::new(PublishedDocument {
-                address: doc,
-                admission: Admission {
-                  origin,
-                  id: event.id,
-                },
-                event,
-                size,
-              })),
-              memo: Mutex::default(),
-              texts: None,
-            }),
-            percolated,
-          });
-        }
-        stopped = true;
-        break;
-      }
-      let seq = read(
-        source
-          .segment_reader(doc.segment_ord)
-          .fast_fields()
-          .u64("seq"),
-      )?
-      .first(doc.doc_id)
-      .ok_or(Failure::UNAVAILABLE)?;
-      raw += size;
-      documents += 1;
-      latest = origin;
-      if !visible(&event.event, self.now) {
-        continue;
-      }
-      if ram.is_none() {
-        let index = Index::create_in_ram(self.fields.schema.clone());
-        read(self.fields.register(&index))?;
-        let writer = read(index.writer_with_num_threads::<IndexDocument>(1, 15_000_000))?;
-        writer.set_merge_policy(Box::new(NoMergePolicy));
-        ram = Some((index, writer));
-      }
-      let (_, writer) = ram.as_ref().unwrap();
-      read(writer.add_document(read(self.fields.document(&event, seq, origin))?))?;
-      if self.percolate {
-        percolated.push(percolated_document(&event.event));
-      }
-      events.insert(origin, (event.event, size));
-    }
-    let index = if let Some((index, mut writer)) = ram {
-      read(writer.commit())?;
-      read(writer.wait_merging_threads())?;
-      let reader: tantivy::IndexReader = read(
-        index
-          .reader_builder()
-          .reload_policy(ReloadPolicy::Manual)
-          .try_into(),
-      )?;
-      let searcher = reader.searcher();
-      let mut docs = Vec::new();
-      for segment in searcher.segment_readers() {
-        let origins = read(segment.fast_fields().u64("origin_seq"))?;
-        docs.push(
-          (0..segment.max_doc())
-            .map(|doc| {
-              let origin = origins.first(doc)?;
-              let (event, _) = events.get(&origin)?;
-              Some(Admission {
-                origin,
-                id: event.id,
-              })
-            })
-            .collect(),
-        );
-      }
-      Some(LiveIndex {
-        searcher,
-        documents: LiveDocuments::Ram { docs, events },
-        memo: Mutex::default(),
-        texts: None,
-      })
-    } else {
-      None
-    };
-    Ok(Interval {
-      end: if stopped { latest } else { self.end },
-      documents,
-      index,
-      percolated,
-    })
+    // In `origin_seq` order, each document once.
+    Ok(
+      matched
+        .into_iter()
+        .map(|i| self.items[i].0.clone())
+        .collect(),
+    )
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{
-    search::Keys,
-    test_fixture::{event, published},
-  };
-  use std::collections::BTreeSet;
+  use crate::test_fixture::event;
+
+  fn filter(text: &str, wire: serde_json::Value, evaluated: u64) -> FilterQuery {
+    let wire: Filter = serde_json::from_value(wire).unwrap();
+    FilterQuery::new(
+      argus_query::parse(text).unwrap(),
+      wire,
+      &Keys::new(),
+      evaluated,
+    )
+    .unwrap()
+  }
 
   #[test]
   fn live_keys_share_equivalent_filters_and_ignore_spans() {
-    let keys = Keys::new();
-    let one: Filter = serde_json::from_value(serde_json::json!({
-        "#t": ["z", "a", "z"], "limit": 1, "search": "sample kind:1",
-    }))
-    .unwrap();
-    let two: Filter = serde_json::from_value(serde_json::json!({
-        "#t": ["a", "z"], "limit": 100, "search": "  (sample kind:1)  ",
-    }))
-    .unwrap();
-    let fields = Fields::default();
-    let context = QueryContext {
-      now: 200,
-      keys: &keys,
-    };
-    let query = argus_query::parse("sample kind:1").unwrap();
-    let spaced = argus_query::parse("  (sample kind:1)  ").unwrap();
-    assert_ne!(query.ast.span, spaced.ast.span);
-    let one = FilterQuery::new(&fields, &query, one, &context).unwrap();
-    let two_key = FilterQuery::new(&fields, &spaced, two.clone(), &context)
-      .unwrap()
-      .key;
-    assert_eq!(one.key, two_key);
-    let different = FilterQuery::new(
-      &fields,
-      &argus_query::parse("sample kind:2").unwrap(),
-      two,
-      &context,
-    )
-    .unwrap();
+    let one = filter(
+      "sample kind:1",
+      serde_json::json!({"#t": ["z", "a", "z"], "limit": 1, "search": "sample kind:1"}),
+      200,
+    );
+    let two = filter(
+      "  (sample kind:1)  ",
+      serde_json::json!({"#t": ["a", "z"], "limit": 100, "search": "  (sample kind:1)  "}),
+      300,
+    );
+    assert_eq!(one.key, two.key);
+    let different = filter("sample kind:2", serde_json::json!({"#t": ["a", "z"]}), 200);
     assert_ne!(one.key, different.key);
   }
 
-  /// Live subscriptions with quotes deliver exactly what they delivered
-  /// when every document was a quote candidate, in RAM ranges.
+  /// A step takes the documents in order up to its byte limit (at least one), skips the expired
+  /// ones, and ends at P when the feed had fewer than asked for.
   #[test]
-  fn ram_quote_matches_equal_the_all_candidates_path() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let hazards = [
-      "", "\u{301}", "\u{3099}", "\u{ff9e}", "\u{fe0f}", "\u{200d}", "\u{600}", "\u{1161}", "x",
-      "日", " ", "ｶ",
-    ];
-    let mut events = Vec::new();
-    for phrase in [
-      "今日は寒い",
-      "ずんだもん",
-      "Argus",
-      "yabu.me",
-      "おはようございます",
-    ] {
-      for hazard in hazards {
-        events.push(event(&format!("{hazard}{phrase}"), 1, 100, &[]));
-        events.push(event(
-          &format!("{phrase}{hazard}"),
-          1,
-          100,
-          &[&["t", "rust"]],
-        ));
-      }
-    }
-    events.push(event("今日は寒い", 1, 100, &[&["expiration", "150"]]));
-    let snapshot = Arc::new(published(
-      &fields,
-      root.path(),
-      3,
-      events.iter().cloned().zip(1..),
-    ));
-    let keys = Keys::new();
-    let context = QueryContext {
-      now: 200,
-      keys: &keys,
-    };
-    for text in [
-      "\"今日は寒い\"",
-      "\"ずんだもん\"",
-      "\"Argus\"",
-      "\"yabu.me\"",
-      "\"おはようございます\"",
-      "\"は寒\" -t:rust",
-      "\"今日は寒い\" OR \"Argus\"",
-      "-\"今日は寒い\" kind:1",
-    ] {
-      let query = argus_query::parse(text).unwrap();
-      let narrowed = FilterQuery::new(&fields, &query, Filter::default(), &context).unwrap();
-      let oracle = FilterQuery {
-        compiled: crate::search::CompiledQuery::all_candidates(
-          &fields,
-          &query,
-          Filter::default(),
-          &context,
-          crate::search::Ranking::default(),
-          true,
-        )
-        .unwrap(),
-        key: [0xff; 32],
-        bytes: 0,
-      };
-      assert_ne!(narrowed.key, oracle.key);
-      let jobs: Vec<_> = [narrowed, oracle]
-        .into_iter()
-        .enumerate()
-        .map(|(n, filter)| {
-          (
-            n as u64,
-            Arc::new(QuerySet {
-              filters: vec![filter],
-              _memory: None,
-              _leaves: None,
-            }),
-          )
+  fn steps_shrink_skip_expired_and_end_at_p() {
+    let documents = |events: &[argus_nostr::Event]| -> Vec<argus_os::FeedDoc> {
+      events
+        .iter()
+        .zip([3, 5, 9])
+        .map(|(event, origin_seq)| argus_os::FeedDoc {
+          origin_seq,
+          event: event.clone(),
         })
-        .collect();
-      let budget = &mut Budget::new(Instant::now() + WORK);
-      let mut delivered = [Vec::new(), Vec::new()];
-      let mut position = 0;
-      while position < snapshot.max_seq {
-        let work = MatchInterval {
-          percolate: false,
-          fields: fields.clone(),
-          snapshot: Arc::clone(&snapshot),
-          start: position,
-          end: snapshot.max_seq,
-          now: 200,
-          limit: 16,
-          raw_limit: MAX_PREPARATION_BYTES,
-          singleton: None,
-          before_read: None,
-          before_origin: None,
-        };
-        let interval = work.build(budget).unwrap();
-        assert!(interval.end > position);
-        if let Some(index) = interval.index {
-          for (n, result) in index.match_batch(&jobs, budget, &Metrics::new().unwrap(), || {}) {
-            delivered[n as usize].extend(result.unwrap().into_iter().map(|admission| admission.id));
-          }
-        }
-        position = interval.end;
-      }
-      assert_eq!(delivered[0], delivered[1], "{text}");
-      if let Some(literal) = text
-        .strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .filter(|t| !t.contains('"'))
-      {
-        let expected: Vec<_> = events
-          .iter()
-          .filter(|e| {
-            visible(e, 200)
-              && argus_text::quote_matches(e.content.expose(), &argus_text::fold_quote(literal))
-          })
-          .map(|e| e.id)
-          .collect();
-        assert_eq!(delivered[0], expected, "{text}");
-      }
-    }
+        .collect()
+    };
+    let events = [
+      event("a", 1, 100, &[]),
+      event("b", 1, 100, &[&["expiration", "150"]]),
+      event("c", 1, 100, &[]),
+    ];
+    let budget = &mut Budget::new(Instant::now() + WORK);
+    let work = |limit, raw_limit| StepWork {
+      documents: documents(&events),
+      start: 1,
+      end: 12,
+      limit,
+      raw_limit,
+      now: 200,
+      before_read: None,
+    };
+    let step = work(256, MAX_PREPARATION_BYTES).build(budget).unwrap();
+    assert_eq!((step.end, step.documents), (12, 3));
+    let ids: Vec<_> = step.items.iter().map(|(a, _)| a.id).collect();
+    assert_eq!(ids, vec![events[0].id, events[2].id]);
+    assert_eq!(step.percolated.len(), 2);
+    // As many as asked for: there may be more before P.
+    let step = work(3, MAX_PREPARATION_BYTES).build(budget).unwrap();
+    assert_eq!((step.end, step.documents), (9, 3));
+    // A byte limit below one event: one document.
+    let step = work(256, 0).build(budget).unwrap();
+    assert_eq!((step.end, step.documents), (3, 1));
   }
 
+  /// Matching takes the percolator's word answers and the Rust evaluation of the rest, keeps
+  /// `origin_seq` order, and delivers a document matched by two filters once.
   #[test]
-  fn ram_ranges_match_disk_with_holes_duplicate_filters_and_same_evaluation_time() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let first = event("雪が降った", 1, 100, &[&["t", "first"]]);
-    let second = event("雪が降る", 1, 101, &[&["t", "second"]]);
-    let expired = event("雪が降る", 1, 102, &[&["expiration", "200"]]);
-    let unrelated = event("雪が溶けた", 1, 102, &[]);
-    let snapshot = Arc::new(published(
-      &fields,
-      root.path(),
-      3,
-      [
-        (first.clone(), 100),
-        (second.clone(), 3_000_000),
-        (expired, 3_000_500),
-        (unrelated, 3_004_001),
-      ],
-    ));
-    let keys = Keys::new();
-    let parse = || argus_query::parse("\"雪が降\" -t:excluded").unwrap();
-    let context = QueryContext {
+  fn matching_combines_leaves_and_conditions() {
+    let events = [
+      event("雪 cats", 1, 100, &[&["t", "cats"]]),
+      event("雪 dogs", 1, 100, &[]),
+      event("rain", 1, 100, &[&["t", "cats"]]),
+    ];
+    let step = StepWork {
+      documents: events
+        .iter()
+        .zip([1, 2, 3])
+        .map(|(event, origin_seq)| argus_os::FeedDoc {
+          origin_seq,
+          event: event.clone(),
+        })
+        .collect(),
+      start: 0,
+      end: 3,
+      limit: 256,
+      raw_limit: MAX_PREPARATION_BYTES,
       now: 200,
-      keys: &keys,
+      before_read: None,
     };
-    let filter = || FilterQuery::new(&fields, &parse(), Filter::default(), &context).unwrap();
-    let jobs = Arc::new(BTreeMap::from([
+    let budget = &mut Budget::new(Instant::now() + WORK);
+    let mut step = step.build(budget).unwrap();
+    // The percolator: "雪" matches the first two.
+    step.truth.insert(
+      argus_os::leaf_id("雪"),
+      [events[0].id, events[1].id].into_iter().collect(),
+    );
+    let plan = |filters| {
+      Arc::new(QuerySet {
+        filters,
+        _memory: None,
+        _leaves: None,
+      })
+    };
+    let jobs = vec![
       (
         1,
-        Arc::new(QuerySet {
-          filters: vec![filter(), filter()],
-          _memory: None,
-          _leaves: None,
-        }),
+        plan(vec![filter("雪 t:cats", serde_json::json!({}), 200)]),
       ),
       (
         2,
-        Arc::new(QuerySet {
-          filters: vec![filter()],
-          _memory: None,
-          _leaves: None,
-        }),
+        plan(vec![
+          filter("雪", serde_json::json!({"kinds": [1]}), 200),
+          filter("t:cats", serde_json::json!({}), 200),
+        ]),
       ),
-    ]));
-    let budget = &mut Budget::new(Instant::now() + WORK);
-    let disk = CompiledQuery::new(
-      &fields,
-      &parse(),
-      Filter::default(),
-      &QueryContext {
-        now: 200,
-        keys: &keys,
-      },
-    )
-    .unwrap()
-    .search(
-      &fields,
-      &snapshot.searcher,
-      &QueryContext {
-        now: 200,
-        keys: &keys,
-      },
-      200,
-      false,
-      budget,
-    )
-    .unwrap()
-    .into_iter()
-    .map(|hit| hit.admission.id)
-    .collect::<BTreeSet<_>>();
-    let mut position = 0;
-    let mut result = Vec::new();
-    while position < snapshot.max_seq {
-      let work = MatchInterval {
-        percolate: false,
-        fields: fields.clone(),
-        snapshot: Arc::clone(&snapshot),
-        start: position,
-        end: snapshot.max_seq,
-        now: 200,
-        limit: 1,
-        raw_limit: MAX_PREPARATION_BYTES,
-        singleton: None,
-        before_read: None,
-        before_origin: None,
-      };
-      let interval = work.build(budget).unwrap();
-      assert!(interval.end > position);
-      if let Some(index) = interval.index {
-        let jobs: Vec<_> = jobs
-          .iter()
-          .map(|(id, job)| (*id, Arc::clone(job)))
-          .collect();
-        let matches = index.match_batch(&jobs, budget, &Metrics::new().unwrap(), || {});
-        let first = matches[0].1.as_ref().unwrap();
-        let second = matches[1].1.as_ref().unwrap();
-        assert_eq!(first, second);
-        result.extend(first.iter().map(|admission| admission.id));
-      }
-      position = interval.end;
-    }
-    assert_eq!(result, vec![first.id, second.id]);
-    assert_eq!(result.into_iter().collect::<BTreeSet<_>>(), disk);
+      (
+        3,
+        plan(vec![filter("雪 -t:cats", serde_json::json!({}), 200)]),
+      ),
+      (
+        4,
+        plan(vec![filter(
+          "t:cats",
+          serde_json::json!({"kinds": [30023]}),
+          200,
+        )]),
+      ),
+    ];
+    let matched = step.match_batch(&jobs, budget, &Metrics::new().unwrap(), |_| {});
+    let ids = |n: usize| -> Vec<EventId> {
+      matched[n]
+        .1
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|admission| admission.id)
+        .collect()
+    };
+    assert_eq!(ids(0), vec![events[0].id]);
+    assert_eq!(ids(1), vec![events[0].id, events[1].id, events[2].id]);
+    assert_eq!(ids(2), vec![events[1].id]);
+    assert_eq!(ids(3), Vec::<EventId>::new());
   }
 }

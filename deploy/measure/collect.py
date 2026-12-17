@@ -10,7 +10,6 @@ import sys
 
 GAUGES = {
   "argus_index_bytes",
-  "argus_snapshot_bytes",
   "argus_ingest_seq",
   "argus_ingest_safe_mode",
   "argus_ingest_spool_pending",

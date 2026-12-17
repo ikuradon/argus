@@ -335,8 +335,7 @@ fn monthly_due_survives_restart_and_does_not_block_reconnect() {
 
 #[test]
 fn kind5_live_before_bootstrap_fences_other_sources_first_post() {
-  let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::new(2, 10_000, 10_000);
   let b = env.b.as_ref().unwrap();
   let signer = Signer::new(7);
   let victim = signer.event(1, env.now - 10, 0, vec![]);
@@ -387,8 +386,7 @@ fn kind5_live_before_bootstrap_fences_other_sources_first_post() {
 // the restart must re-check the walked kind 5 history and finish the walk before it publishes
 // the victim.
 fn sigterm_while_the_kind5_startup_fence_holds_keeps_the_spool_and_the_fence() {
-  let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::new(2, 10_000, 10_000);
   let b = env.b.as_ref().unwrap();
   let signer = Signer::new(7);
   let victim = signer.event(1, env.now - 10, 0, vec![]);
@@ -518,8 +516,7 @@ fn neg_byte_overflow_splits_or_preserves_an_unsplittable_window() {
 }
 
 fn startup_fence_survives_loss(handoff_cut: bool) {
-  let mut env = Fixture::new(2, 10_000, 10_000);
-  env.settings("snapshot_retention_seconds = 3600");
+  let env = Fixture::new(2, 10_000, 10_000);
   let b = env.b.as_ref().unwrap();
   let signer = Signer::new(7);
   let victim = signer.event(1, env.now - 10, 0, vec![]);

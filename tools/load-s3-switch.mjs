@@ -132,7 +132,7 @@ async function openSession(count) {
   ]);
   for (let sub = 0; sub < count; sub++) {
     let search = distinct ? `argus comparison fixture -absent${session * 3 + sub}` : 'argus comparison fixture';
-    socket.send(JSON.stringify(['REQ', String(sub), { search: `${search} live:true`, limit: 0 }]));
+    socket.send(JSON.stringify(['REQ', String(sub), { search, limit: 0 }]));
     await until('initial EOSE', () => state.ready.has(String(sub)));
   }
 }
@@ -152,7 +152,7 @@ async function openRegistrationClient() {
       if (onceLoad) {
         assert.equal(id, client.pending);
         if (frame === 'CLOSED') {
-          assert.equal(reason, 'live updates require live:true');
+          assert.equal(reason, 'live updates only in newest order without offset:');
           assert(client.eose);
           completedOnce++;
           client.pending = undefined;
@@ -172,7 +172,7 @@ async function openRegistrationClient() {
         registration.completed++;
       } else if (frame === 'CLOSED' && id === 'invalid' && reason.startsWith('invalid:')) {
         registration.invalid++;
-      } else if (frame === 'CLOSED' && id === 'churn' && reason === 'live updates require live:true') {
+      } else if (frame === 'CLOSED' && id === 'churn' && reason === 'live updates only in newest order without offset:') {
         // EOSE is already counted as a successful registration-path execution.
       } else if (frame === 'CLOSED' && ['churn', 'invalid'].includes(id)) {
         registration.refused++;
@@ -225,7 +225,7 @@ async function onceWave(batch) {
         const id = `once-${batch}-${index}-${round}`;
         client.pending = id;
         client.eose = false;
-        const filters = Array.from({ length: 4 }, () => ({ search: 'nostter', limit: 20 }));
+        const filters = Array.from({ length: 4 }, () => ({ search: 'nostter sort:relevance', limit: 20 }));
         client.socket.send(JSON.stringify(['REQ', id, ...filters]));
         await until('once query did not finish', () => !client.pending || errors.length > 0);
         assert.deepEqual(errors, []);
@@ -246,7 +246,7 @@ try {
       const response = await fetch(url, { headers });
       assert(response.ok);
       const { limitation } = await response.json();
-      assert.equal(limitation.search_live_opt_in, true);
+      assert.equal(limitation.search_live_opt_in, false);
       assert.equal(limitation.max_total_subscriptions, subscriptionCap);
       assert.equal(limitation.max_subscriptions_per_ip, subscriptionCap);
       assert(limitation.ws_connections_per_ip >= connections + (forwarded ? registrationClientCount : 0));

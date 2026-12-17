@@ -12,15 +12,26 @@ use std::{
 
 use argus_nostr::{Event, EventId, Filter, Pubkey, Sensitive, Signature};
 use argus_os::{
-  BulkOp, BulkOutcome, Client, Config, Context, Error, MirrorState, Sort, document, leaf_id,
+  BulkOp, BulkOutcome, Client, Config, Context, Error, MirrorState, Sort, SourceState, document,
+  leaf_id,
   mapping::{self, SENTINEL},
   search_body, translate,
 };
 use argus_query::Nip05;
+use argus_rules::IndexedEvent;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// An event as the store holds it, with no source and no judgement.
+fn indexed(event: &Event) -> IndexedEvent {
+  IndexedEvent {
+    event: event.clone(),
+    sources: BTreeSet::new(),
+    judge_version: 0,
+    annotations: BTreeMap::new(),
+  }
+}
 fn client() -> Client {
   let url = std::env::var("ARGUS_OS_URL")
     .expect("ARGUS_OS_URL must point at the test OpenSearch for the ignored container tests");
@@ -126,7 +137,7 @@ async fn vector_index(client: &Client, name: &str, vectors: &Vectors) -> String 
       BulkOp::Index {
         id: event.id,
         version: seq as u64 + 1,
-        document: document(&event, seq as u64 + 1, seq as u64 + 1).unwrap(),
+        document: document(&indexed(&event), seq as u64 + 1, seq as u64 + 1).unwrap(),
       }
     })
     .collect();
@@ -238,7 +249,7 @@ async fn symbols_nfkc_expands_index_once_content_is_nfkc() {
     .map(|(n, text)| BulkOp::Index {
       id: doc(format!("expand-{n}"), text.clone()).id,
       version: 1,
-      document: document(&doc(format!("expand-{n}"), text.clone()), 1, 1).unwrap(),
+      document: document(&indexed(&doc(format!("expand-{n}"), text.clone())), 1, 1).unwrap(),
     })
     .collect();
   let items = client.bulk(index, &ops).await.unwrap();
@@ -248,7 +259,7 @@ async fn symbols_nfkc_expands_index_once_content_is_nfkc() {
   );
   // The raw content of that event still fails, so the test above guards the fix.
   let raw = doc("expand-raw".into(), "㋀㋁㋂".into());
-  let mut document = document(&raw, 1, 1).unwrap();
+  let mut document = document(&indexed(&raw), 1, 1).unwrap();
   document["content"] = json!("㋀㋁㋂");
   let items = client
     .bulk(
@@ -430,7 +441,7 @@ async fn bulk_versions_alias_state_and_id_scan() {
     BulkOp::Index {
       id: event.id,
       version: seq,
-      document: document(&event, seq, seq).unwrap(),
+      document: document(&indexed(&event), seq, seq).unwrap(),
     }
   };
   // Max-size content goes through Sudachi and the gram/sym analyzers.
@@ -446,6 +457,101 @@ async fn bulk_versions_alias_state_and_id_scan() {
     items.iter().all(|item| item.outcome == BulkOutcome::Done),
     "{items:?}"
   );
+  // `_source` keeps the original and what the store knows of it, not the analysed fields.
+  let kept = client
+    .get_document(first, EventId::from_bytes([1; 32]))
+    .await
+    .unwrap()
+    .unwrap();
+  let mut keys: Vec<_> = kept.as_object().unwrap().keys().cloned().collect();
+  keys.sort();
+  assert_eq!(keys, ["event", "judge", "origin_seq", "seq", "sources"]);
+  assert_eq!(
+    serde_json::from_value::<Event>(kept["event"].clone()).unwrap(),
+    event(1, "one")
+  );
+  // Sources, annotations and scores are taken; the scores can be searched.
+  let scored = event(5, "scored");
+  let mut stored = indexed(&scored);
+  stored.sources = ["relay-b", "relay-a"]
+    .into_iter()
+    .map(|name| Sensitive::new(name.to_owned()))
+    .collect();
+  stored.judge_version = 3;
+  stored.annotations = serde_json::from_value(json!({"lang": "ja", "n": 1.5})).unwrap();
+  let mut scored_document = document(&stored, 8, 8).unwrap();
+  scored_document["spam"] = json!(80);
+  scored_document["nsfw"] = json!(0);
+  scored_document["ml"] = json!("laya-1");
+  let items = client
+    .bulk(
+      first,
+      &[BulkOp::Index {
+        id: scored.id,
+        version: 8,
+        document: scored_document,
+      }],
+    )
+    .await
+    .unwrap();
+  assert_eq!(items[0].outcome, BulkOutcome::Done, "{items:?}");
+  client.refresh(first).await.unwrap();
+  let kept = client
+    .get_document(first, scored.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(kept["sources"], json!(["relay-a", "relay-b"]));
+  assert_eq!(
+    kept["judge"],
+    json!({"version": 3, "annotations": {"lang": "ja", "n": 1.5}})
+  );
+  assert_eq!(
+    (&kept["spam"], &kept["nsfw"], &kept["ml"]),
+    (&json!(80), &json!(0), &json!("laya-1"))
+  );
+  let count = async |query: Value| client.count(first, &query).await;
+  assert_eq!(
+    count(json!({"range": {"spam": {"gte": 80}}}))
+      .await
+      .unwrap(),
+    1
+  );
+  assert_eq!(count(json!({"term": {"ml": "laya-1"}})).await.unwrap(), 1);
+  assert_eq!(
+    count(json!({"bool": {"must_not": {"exists": {"field": "spam"}}}}))
+      .await
+      .unwrap(),
+    3
+  );
+  // A score outside a byte is refused.
+  let mut wrong = document(&indexed(&event(6, "wrong")), 9, 9).unwrap();
+  wrong["spam"] = json!(300);
+  let items = client
+    .bulk(
+      first,
+      &[BulkOp::Index {
+        id: EventId::from_bytes([6; 32]),
+        version: 9,
+        document: wrong,
+      }],
+    )
+    .await
+    .unwrap();
+  assert!(
+    matches!(items[0].outcome, BulkOutcome::Rejected(_)),
+    "{items:?}"
+  );
+  client
+    .bulk(
+      first,
+      &[BulkOp::Delete {
+        id: scored.id,
+        version: 8,
+      }],
+    )
+    .await
+    .unwrap();
   // Older or equal versions conflict; a pure-deletion generation at the same max_seq deletes.
   let items = client
     .bulk(
@@ -544,7 +650,38 @@ async fn bulk_versions_alias_state_and_id_scan() {
     updated_at: 1_768_446_000,
   };
   client.put_state(&state).await.unwrap();
-  assert_eq!(client.get_state().await.unwrap(), Some(state));
+  assert_eq!(client.get_state().await.unwrap(), Some(state.clone()));
+  // A state index an older release made has no `source_max_seq`: the first write of the source
+  // document adds the field, and neither document touches the other.
+  client.delete_index(mapping::STATE_INDEX).await.unwrap();
+  let mut legacy = mapping::state_index_body();
+  legacy["mappings"]["properties"]
+    .as_object_mut()
+    .unwrap()
+    .remove("source_max_seq");
+  client
+    .create_index(mapping::STATE_INDEX, legacy)
+    .await
+    .unwrap();
+  client.put_state(&state).await.unwrap();
+  assert_eq!(client.get_source().await.unwrap(), None);
+  let source = SourceState {
+    store_id: "store".into(),
+    source_max_seq: 9,
+    updated_at: 1_768_446_001,
+  };
+  client.put_source(&source).await.unwrap();
+  assert_eq!(client.get_source().await.unwrap(), Some(source.clone()));
+  assert_eq!(client.get_state().await.unwrap(), Some(state.clone()));
+  let newer = MirrorState {
+    max_seq: 9,
+    ..state
+  };
+  client.put_state(&newer).await.unwrap();
+  assert_eq!(client.get_source().await.unwrap(), Some(source));
+  assert_eq!(client.get_state().await.unwrap(), Some(newer));
+  // Creating it again is a no-op, mapping included.
+  client.ensure_state_index().await.unwrap();
   client.delete_index(mapping::STATE_INDEX).await.unwrap();
   match previous {
     Some(previous) => client.swap_alias(&previous).await.unwrap(),

@@ -30,8 +30,8 @@ test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)
     await expect(page.getByTestId('results')).toBeVisible();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     await expect(searchBox(page)).toHaveValue('猫 OR 犬');
-    // the OR needs no parentheses: live:true applies to the whole expression
-    expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: '猫 OR 犬 live:true', limit: 20 }]);
+    // a newest-order REQ stays open on the server by itself: nothing is appended (no live:true)
+    expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: '猫 OR 犬', limit: 20 }]);
     // at the top of the page a new post goes straight into the list
     stack.publish([liveEvent(stack.now + 100, 1, '猫')]);
     await expect(page.getByTestId('result-item').first()).toContainText('live-1', { timeout: 15_000 });
@@ -81,11 +81,15 @@ test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)
     await stack.mirrored();
     await expect(page.getByTestId('result-item').first()).not.toContainText('live-2');
     await expect(page.getByTestId('fresh-button')).toHaveCount(0);
-    // a later search stops at EOSE: the REQ has no live:true and the server closes it
+    // a later search is the same REQ, and the page itself sends CLOSE at its EOSE
+    const closes = () => sent.filter((m) => (m as unknown[])[0] === 'CLOSE').length;
+    const before = closes();
     await searchBox(page).fill('犬');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
     await expect.poll(() => reqsOf(sent).at(-1)?.[2]).toEqual({ search: '犬', limit: 20 });
+    await expect.poll(closes).toBe(before + 1);
+    await expect.poll(async () => /argus_serve_open_subscriptions 0\b/.test(await stack.metrics())).toBe(true);
     await expect(page.getByTestId('live-switch')).not.toBeChecked();
   });
 
@@ -116,7 +120,7 @@ test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)
     void context;
   });
 
-  test('too many operators for live:true: the results come once, the reason is shown, the box is untouched', async ({
+  test('an expression of 5 operators stays open as well (nothing is appended); the box is untouched', async ({
     page,
     app
   }) => {
@@ -126,9 +130,27 @@ test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)
     await searchBox(page).fill(q);
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results').or(page.getByTestId('empty'))).toBeVisible();
-    await expect(page.getByRole('alert').filter({ hasText: '条件が多いため' })).toBeVisible();
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: q, limit: 20 }]);
     await expect(searchBox(page)).toHaveValue(q);
+  });
+
+  test('a typed live:true (an old link) is dropped and ignored; relevance order is one-shot and has no switch', async ({
+    page,
+    app
+  }) => {
+    const sent = frames(page);
+    await app.goto(page);
+    await searchBox(page).fill('猫 live:true sort:relevance');
+    await expect(page.getByTestId('live-switch')).toHaveCount(0);
+    await searchBox(page).press('Enter');
+    await expect(page.getByTestId('results').or(page.getByTestId('empty'))).toBeVisible();
+    for (const r of reqsOf(sent)) expect(r[2].search).not.toContain('live:');
+    await searchBox(page).fill('猫 live:false');
+    await expect(page.getByTestId('live-switch')).toBeChecked();
+    await searchBox(page).press('Enter');
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
+    expect(reqsOf(sent).at(-1)?.[2]).toEqual({ search: '猫', limit: 20 });
   });
 });
 
@@ -207,8 +229,8 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
     await expect.poll(() => reqs.length, { timeout: 15_000 }).toBe(2);
-    expect(reqs[0]).toEqual({ search: '猫 live:true', limit: 20 });
-    expect(reqs[1]).toEqual({ search: '猫 live:true', limit: 20, since: ev(5).created_at - 600 });
+    expect(reqs[0]).toEqual({ search: '猫', limit: 20 });
+    expect(reqs[1]).toEqual({ search: '猫', limit: 20, since: ev(5).created_at - 600 });
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     await expect(page.getByTestId('result-item')).toHaveCount(2);
     await expect(page.getByTestId('result-item').first()).toContainText('scripted-7');
@@ -242,7 +264,7 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     expect(reqs).toBe(2);
   });
 
-  test('no live slot left: the search still runs once without live:true, says why, and does not retry live', async ({
+  test('no live slot left: the server answers once and closes; the results stay, the page says why and does not retry', async ({
     page,
     app
   }) => {
@@ -254,12 +276,9 @@ test.describe('scripted relay (T33 T34 T36)', () => {
         const j = JSON.parse(String(m)) as Req;
         if (j[0] !== 'REQ') return;
         reqs.push(j[2]);
-        if (j[2].search.endsWith('live:true')) ws.send(JSON.stringify(['CLOSED', j[1], 'error: subscription limit']));
-        else {
-          ws.send(JSON.stringify(['EVENT', j[1], ev(5)]));
-          ws.send(JSON.stringify(['EOSE', j[1]]));
-          ws.send(JSON.stringify(['CLOSED', j[1], 'live updates require live:true']));
-        }
+        ws.send(JSON.stringify(['EVENT', j[1], ev(5)]));
+        ws.send(JSON.stringify(['EOSE', j[1]]));
+        ws.send(JSON.stringify(['CLOSED', j[1], 'live updates unavailable: subscription limit']));
       });
     });
     await page.clock.install();
@@ -271,23 +290,15 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await expect(page.getByTestId('error')).toHaveCount(0);
     await page.clock.runFor(120_000);
     expect(conns).toBe(1);
-    expect(reqs).toEqual([
-      { search: '猫 live:true', limit: 20 },
-      { search: '猫', limit: 20 }
-    ]);
+    expect(reqs).toEqual([{ search: '猫', limit: 20 }]);
   });
 
-  test('"live updates require live:true" on a live REQ is shown as a mismatch, not as success', async ({
-    page,
-    app
-  }) => {
+  test('the once-reason before EOSE is shown as a mismatch, not as success', async ({ page, app }) => {
     await scripted(page, (ws) => {
       ws.onMessage((m) => {
         const j = JSON.parse(String(m)) as unknown[];
-        if (j[0] === 'REQ') {
-          ws.send(JSON.stringify(['EOSE', j[1]]));
-          ws.send(JSON.stringify(['CLOSED', j[1], 'live updates require live:true']));
-        }
+        if (j[0] === 'REQ')
+          ws.send(JSON.stringify(['CLOSED', j[1], 'live updates only in newest order without offset:']));
       });
     });
     await app.goto(page);
@@ -385,13 +396,13 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     });
     await page.clock.runFor(2000);
     await expect.poll(() => reqs.length).toBe(2);
-    expect(reqs[1]).toEqual({ search: '猫 live:true', limit: 20, since: ev(5).created_at - 600 });
+    expect(reqs[1]).toEqual({ search: '猫', limit: 20, since: ev(5).created_at - 600 });
     await expect(page.getByTestId('result-item')).toHaveCount(1);
   });
 });
 
 test.describe('NIP-11 decides whether live may start (3)', () => {
-  test('without the capability newest order is a one-shot REQ: no live:true, the switch is off and says why', async ({
+  test('without the capability the page closes the newest-order REQ at EOSE: the switch is off and says why', async ({
     page,
     app
   }) => {
@@ -410,6 +421,7 @@ test.describe('NIP-11 decides whether live may start (3)', () => {
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
     expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: '猫', limit: 20 }]);
+    await expect.poll(() => sent.some((m) => (m as unknown[])[0] === 'CLOSE')).toBe(true);
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'idle');
     await expect(page.getByTestId('live-state')).toContainText('使えません');
   });

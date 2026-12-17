@@ -188,6 +188,8 @@ impl Predicate {
       Self::Nsfw(_) => "ignored_nsfw",
       Self::Sentiment(_) => "ignored_sentiment",
       Self::Domain(_) => "ignored_domain",
+      // abolished: a search in newest order stays open anyway (accepted for old links)
+      Self::Live(_) => "ignored_live",
       _ => return None,
     })
   }

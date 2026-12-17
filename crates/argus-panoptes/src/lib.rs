@@ -1,14 +1,20 @@
+mod archive;
 mod backup;
-mod directory;
+pub mod events_copy;
 mod export;
+mod files;
 mod meta_check;
 mod migrate;
+mod migrate_events;
+#[doc(hidden)]
+pub mod observe;
 mod open;
-mod publication;
 mod state;
+pub mod store;
 pub mod weekly_check;
 mod writer;
 
+pub use events_copy::EventsCopy;
 pub use export::{
   Backup, EXPORT_VERSION, ExportJob, Failure, GenerationKind, Manifest, Outcome,
   RETRY_SECONDS as BACKUP_RETRY_SECONDS, RowCounts, Schedule as BackupSchedule, newest_export,
@@ -16,14 +22,29 @@ pub use export::{
 pub use meta_check::now_unix as weekly_check_now;
 pub use meta_check::{CheckState, STATE_FILE, Verdict, check_stopped_store, read_state};
 pub use migrate::{Migrated, migrate_stopped_store};
-pub use publication::current;
+pub use migrate_events::{FirstCopyFailed, MigrateOptions, migrate_events};
+pub use store::{CommitPayload, Store};
 pub use writer::{
-  COMMIT_ADDRESS_BYTES, COMMIT_DELETION_TARGETS, Changes, Options, Recovery, Startup, Writer,
+  COMMIT_ADDRESS_BYTES, COMMIT_DELETION_TARGETS, Changes, Committed, Options, Recovery, Startup,
+  Writer,
 };
+
+/// The journal records archived after `batch` (tests and checks).
+#[doc(hidden)]
+pub fn archived_records(
+  root: &std::path::Path,
+  store_id: Option<&str>,
+  batch: u64,
+) -> anyhow::Result<Vec<argus_meta::BatchRecord>> {
+  match store_id {
+    Some(store_id) => archive::records_after(root, store_id, batch),
+    None => archive::records_of_any_store(root, batch),
+  }
+}
 
 pub fn write_metrics(root: &std::path::Path, metrics: &argus_obs::Metrics) -> anyhow::Result<()> {
   meta_check::export(root, metrics);
-  publication::atomic_write(root, "ingest.prom", metrics.encode()?.as_bytes())?;
+  files::atomic_write(root, "ingest.prom", metrics.encode()?.as_bytes())?;
   Ok(())
 }
 
@@ -39,6 +60,28 @@ static CHECKPOINT: std::sync::Mutex<Option<ArmedCheckpoint>> = std::sync::Mutex:
 #[cfg(debug_assertions)]
 thread_local! {
     static COMMIT_CAUSE: std::cell::RefCell<Option<(&'static str, SourceId)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static FAIL_AFTER_BATCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: make this thread's commit fail right after the batch `number` is durable in
+/// events.redb, before anything after it (what a stop at that point leaves).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_after_batch(number: Option<u64>) {
+  FAIL_AFTER_BATCH.set(number);
+}
+
+pub(crate) fn armed_failure(_number: u64) -> anyhow::Result<()> {
+  #[cfg(debug_assertions)]
+  if FAIL_AFTER_BATCH.get() == Some(_number) {
+    FAIL_AFTER_BATCH.set(None);
+    anyhow::bail!("test stop after batch {_number}");
+  }
+  Ok(())
 }
 
 #[cfg(debug_assertions)]

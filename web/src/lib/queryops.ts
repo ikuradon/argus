@@ -63,8 +63,8 @@ export function hasLive(ast: Expr | null): boolean {
 }
 
 /**
- * The expression for HTTP search: every live leaf removed (HTTP answers 422 for live:true and
- * live:false). A quoted "live:true" is a quote predicate and stays. Returns null when
+ * The expression for HTTP search: every live leaf removed (`live:` is abolished, and HTTP answers
+ * 422 for live:true and live:false). A quoted "live:true" is a quote predicate and stays. Returns null when
  * nothing searchable is left.
  */
 export function forHttp(ast: Expr | null): string | null {
@@ -109,11 +109,6 @@ export function checkLimits(ast: Expr | null): LimitReport {
 
 const isOffset = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'offset';
 
-/** The expression asks for one page of a ranked list (`offset:`). */
-export function hasOffset(ast: Expr | null): boolean {
-  return !!ast && findModifier(ast, isOffset) !== undefined;
-}
-
 /** The `offset:` written in the expression (0 when none). */
 export function offsetOf(ast: Expr | null): number {
   const found = ast ? findModifier(ast, isOffset) : undefined;
@@ -131,22 +126,6 @@ export function pageSearch(ast: Expr | null, offset: number): string | null {
   if (!base) return null;
   const text = offset > 0 ? `${serialize(base)} offset:${offset}` : serialize(base);
   return Array.from(text).length <= LIMITS.chars && new TextEncoder().encode(text).length <= LIMITS.bytes ? text : null;
-}
-
-/**
- * Whether `<expression> live:true` (the REQ of a newest-order search that stays open) is within the
- * grammar limits: `live:` is one more operator and a few more characters.
- */
-export function liveFits(ast: Expr | null): boolean {
-  if (!ast) return false;
-  // `offset:` asks for one page of the first results: such a REQ cannot stay open
-  if (hasOffset(ast)) return false;
-  const text = `${serialize(ast)} live:true`;
-  return (
-    Array.from(text).length <= LIMITS.chars &&
-    new TextEncoder().encode(text).length <= LIMITS.bytes &&
-    countOperators(ast) + 1 <= LIMITS.operators
-  );
 }
 
 export function getAt(root: Expr, path: Path): Expr | undefined {

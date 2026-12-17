@@ -12,7 +12,8 @@ const rel = (e: Expr): Expr => ({
   type: 'and',
   children: [e, { type: 'predicate', predicate: { type: 'sort', value: 'relevance' } }]
 });
-// 猫 and 犬 search in relevance order (one-shot REQ pages); 'new 猫' and '猫 live:true' run the newest-order REQ.
+// 猫 and 犬 search in relevance order (one-shot REQ pages); 'new 猫' and '猫 live:true' run the newest-order REQ
+// (the abolished live:true is dropped).
 const ASTS: Record<string, Expr> = {
   猫: rel(w('猫')),
   犬: rel(w('犬')),
@@ -49,8 +50,8 @@ function make(allowed = true, sockets: FakeWS[] = []) {
     max_subscriptions: 8,
     max_subid_length: 64,
     max_message_length: 65536,
-    search_live_opt_in: allowed,
-    search_live_access: 'anyone',
+    search_live_opt_in: false,
+    search_live_access: allowed ? 'anyone' : 'authenticated',
     ws_max_lifetime: 3600
   };
   return c;
@@ -71,7 +72,7 @@ function makeRelay(respond: Parameters<typeof relaySockets>[0]) {
     max_subscriptions: 8,
     max_subid_length: 64,
     max_message_length: 65536,
-    search_live_opt_in: true,
+    search_live_opt_in: false,
     search_live_access: 'anyone',
     ws_max_lifetime: 3600
   };
@@ -201,7 +202,7 @@ async function opened(sockets: FakeWS[]): Promise<{ s: FakeWS; sub: string }> {
 }
 
 describe('3. one decision for starting live', () => {
-  it('a hand-written live:true does not subscribe when NIP-11 does not allow live (one-shot REQ)', async () => {
+  it('a hand-written live:true is ignored: when NIP-11 does not allow live the page closes the REQ at EOSE', async () => {
     const sockets: FakeWS[] = [];
     const c = make(false, sockets);
     c.input = '猫 live:true';
@@ -210,8 +211,8 @@ describe('3. one decision for starting live', () => {
     expect(((s.reqs()[0] as unknown[])[2] as { search: string }).search).toBe('猫');
     expect(c.liveOn).toBe(false);
     s.recv('EOSE', sub);
-    s.recv('CLOSED', sub, 'live updates require live:true');
     expect(c.status).toBe('ready');
+    expect(s.sent.filter((m) => m[0] === 'CLOSE')).toEqual([['CLOSE', sub]]);
     c.restartLive();
     c.resumeLive();
     expect(s.reqs().length).toBe(1);

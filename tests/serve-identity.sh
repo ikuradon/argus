@@ -22,7 +22,7 @@ fi
 env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
   ARGUS_IMAGE=argus:test ARGUS_BACKUP_DIR=/nonexistent ARGUS_RESOLVER_IP=192.0.2.53 \
   ARGUS_NIP05_DENY_CIDRS='' ARGUS_BACKEND_NETWORK=backend-test \
-  docker compose -f "$root/deploy/compose.yaml" --profile search --profile night \
+  docker compose -f "$root/deploy/compose.yaml" --profile search --profile night --profile migrate \
   config --format json >"$work/config.json"
 
 python3 -I - "$work/config.json" "$root/deploy/argus.toml" >"$work/serve-run-args" <<'EOF'
@@ -42,7 +42,7 @@ def check(condition, message):
         failures.append(message)
 
 
-for name in ("ingest", "serve", "argus-mirror", "backfill"):
+for name in ("ingest", "serve", "events-migrate", "backfill"):
     service = services[name]
     check(service.get("cap_drop") == ["ALL"], f"{name}: cap_drop is {service.get('cap_drop')}")
     check(not service.get("cap_add"), f"{name}: cap_add {service.get('cap_add')}")
@@ -54,6 +54,9 @@ for name in ("ingest", "serve", "argus-mirror", "backfill"):
     uid, _, gid = user.partition(":")
     check(uid.isdigit() and gid.isdigit() and int(uid) > 0 and int(gid) > 0, f"{name}: user {user!r}")
     for key in ("group_add", "pid", "network_mode", "devices", "userns_mode", "cgroup_parent"):
+        # The one-shot conversion has no network at all.
+        if key == "network_mode" and name == "events-migrate" and service.get(key) == "none":
+            continue
         check(not service.get(key), f"{name}: {key} {service.get(key)!r}")
     for volume in service.get("volumes", []):
         check("docker.sock" not in (volume.get("source") or ""), f"{name}: mounts {volume.get('source')}")
@@ -74,7 +77,7 @@ check(
 )
 targets = sorted(volume["target"] for volume in serve.get("volumes", []))
 check(
-    targets == ["/etc/argus.toml", "/etc/resolv.conf", "/var/lib/argus/snapshots"],
+    targets == ["/etc/argus.toml", "/etc/resolv.conf"],
     f"serve: volumes {targets}",
 )
 check(

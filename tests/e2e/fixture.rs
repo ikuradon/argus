@@ -9,20 +9,16 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use argus_index::{CommitPayload, Fields};
 use argus_meta::MetaDb;
 use argus_nostr::{Event, EventId, IdForm, Pubkey, Sensitive, Signature};
-use argus_panoptes::current;
+use argus_panoptes::{
+  CommitPayload,
+  observe::{Document, Follower, Observed, observe, observe_at},
+};
 use argus_proto::{SourcedEvent, Version, Via};
 use argus_rules::IndexedEvent;
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::{Value, json};
-use tantivy::{
-  DocAddress, ReloadPolicy, Searcher, Term,
-  collector::DocSetCollector,
-  query::{AllQuery, TermQuery},
-  schema::IndexRecordOption,
-};
 use tempfile::TempDir;
 
 use super::{
@@ -111,7 +107,12 @@ pub struct Fixture {
   req_contract: Option<usize>,
   bootstrap_rate: Option<u32>,
   history_events: Option<u32>,
+  /// The shared OpenSearch this fixture holds alone (see `with_opensearch`).
+  opensearch: Option<(String, std::sync::MutexGuard<'static, ()>)>,
 }
+
+/// One test at a time uses the run's OpenSearch: the index names are fixed.
+static OPENSEARCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Fixture {
   pub fn new(servers: usize, count_limit: usize, neg_limit: usize) -> Self {
@@ -175,9 +176,47 @@ impl Fixture {
       req_contract,
       bootstrap_rate: None,
       history_events: None,
+      opensearch: None,
     };
     fixture.deny(&[]);
     fixture
+  }
+
+  /// Hold the run's OpenSearch (`ARGUS_E2E_OS_URL`, see run.sh) until the fixture drops, with
+  /// every Argus index deleted: ingest then mirrors into it and serve searches it.
+  pub fn with_opensearch(mut self) -> Self {
+    let url = std::env::var("ARGUS_E2E_OS_URL")
+      .expect("set ARGUS_E2E_OS_URL to a disposable OpenSearch (just e2e starts one)");
+    let guard = OPENSEARCH
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let output = Command::new("curl")
+      .args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--noproxy",
+        "*",
+        "-X",
+        "DELETE",
+      ])
+      .arg(format!(
+        "{url}/argus-*?expand_wildcards=all&allow_no_indices=true"
+      ))
+      .output()
+      .unwrap();
+    assert!(
+      output.status.success(),
+      "could not clear OpenSearch: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    self.opensearch = Some((url, guard));
+    self
+  }
+
+  /// The OpenSearch URL this fixture holds.
+  pub fn opensearch_url(&self) -> &str {
+    &self.opensearch.as_ref().expect("call with_opensearch").0
   }
 
   pub fn settings(&mut self, settings: &str) {
@@ -310,6 +349,12 @@ transport = {{type = "relay", url = "ws://{address}"}}
       ));
     }
 
+    if let Some((url, _)) = &self.opensearch {
+      config.push_str(&format!(
+        "\n[opensearch]\nurl = \"{url}\"\ntimeout_ms = 5000\n"
+      ));
+    }
+
     let instance = tempfile::Builder::new()
       .prefix("p-")
       .tempdir_in(self.root())
@@ -343,6 +388,8 @@ transport = {{type = "relay", url = "ws://{address}"}}
       .env_remove("ARGUS_PANOPTES_CAPACITY")
       .env_remove("ARGUS_MONTHLY_NIGHT_UTC")
       .env_remove("ARGUS_TEST_PAUSE")
+      .env_remove("ARGUS_OPENSEARCH_URL")
+      .env_remove("ARGUS_MIRROR")
       .env_remove("ARGUS_TEST_RELAY_CONTROL")
       .env_remove("ARGUS_TEST_RELAY_OPTIONS")
       .stdout(Stdio::from(File::create(&log).unwrap()))
@@ -396,37 +443,38 @@ transport = {{type = "relay", url = "ws://{address}"}}
     self.start(&[(A, &self.a, 250_000, 250)], json!({}))
   }
 
+  /// What ingest has committed: events.redb when it is stopped, else its newest copy and the
+  /// journal archive after it.
   pub fn snapshot(&self) -> Option<Published> {
-    self.generation(self.current_generation()?)
+    observe(&self.data, &backup_of(&self.data))
+      .ok()
+      .flatten()
+      .map(Published::from)
+  }
+
+  /// The payload events.redb holds, with its store id. The ingest must be stopped.
+  pub fn stored_payload(&self) -> CommitPayload {
+    observe(&self.data, &backup_of(&self.data))
+      .unwrap()
+      .expect("nothing committed")
+      .payload
   }
 
   pub fn current_generation(&self) -> Option<u64> {
-    current(&self.data.join("snapshots")).unwrap()
+    self.snapshot().map(|snapshot| snapshot.payload.batch)
   }
 
-  pub fn working_payload(&self) -> CommitPayload {
-    let index = Fields::default()
-      .open_snapshot(self.data.join("index"))
-      .unwrap();
-    CommitPayload::read(&index).unwrap()
+  /// Follow the running ingest batch by batch (reads the journal archive once).
+  pub fn follower(&self) -> Follower {
+    Follower::new(&self.data, &backup_of(&self.data)).unwrap()
   }
 
+  /// The store as it was at batch `generation`, while the journal archive still reaches it.
   pub fn generation(&self, generation: u64) -> Option<Published> {
-    let root = self.data.join("snapshots");
-    let index = Fields::default()
-      .open_snapshot(root.join(generation.to_string()))
-      .ok()?;
-    let payload = CommitPayload::read(&index).unwrap();
-    assert_eq!(payload.batch, generation);
-    let reader: tantivy::IndexReader = index
-      .reader_builder()
-      .reload_policy(ReloadPolicy::Manual)
-      .try_into()
-      .ok()?;
-    Some(Published {
-      payload,
-      searcher: reader.searcher(),
-    })
+    observe_at(&self.data, &backup_of(&self.data), generation)
+      .ok()
+      .flatten()
+      .map(Published::from)
   }
 
   pub fn has(&self, event: &Event, source: &str) {
@@ -505,68 +553,55 @@ transport = {{type = "relay", url = "ws://{address}"}}
   }
 }
 
+/// The backup directory beside a data directory (`<root>/backup`, see `Fixture::start`).
+fn backup_of(data: &Path) -> PathBuf {
+  data.with_file_name("backup")
+}
+
 pub struct Published {
   pub payload: CommitPayload,
-  searcher: Searcher,
+  documents: BTreeMap<EventId, Document>,
+}
+
+impl From<Observed> for Published {
+  fn from(mut observed: Observed) -> Self {
+    // The journal archive names its store by a tag only: a store observed before its first copy
+    // has no id, so no comparison uses it.
+    observed.payload.store_id = None;
+    Self {
+      payload: observed.payload,
+      documents: observed.documents,
+    }
+  }
 }
 
 impl Published {
-  fn locate(&self, id: EventId) -> Option<DocAddress> {
-    let query = TermQuery::new(
-      Term::from_field_bytes(Fields::default().id, id.as_bytes()),
-      IndexRecordOption::Basic,
-    );
-    let docs = self.searcher.search(&query, &DocSetCollector).unwrap();
-    assert!(docs.len() <= 1, "duplicate indexed document");
-    docs.into_iter().next()
-  }
-
   pub fn document(&self, id: EventId) -> Option<IndexedEvent> {
-    let address = self.locate(id)?;
-    Some(
-      Fields::default()
-        .stored_indexed_event(&self.searcher, address)
-        .unwrap(),
-    )
+    self.documents.get(&id).map(|(doc, _, _)| doc.clone())
   }
 
   pub fn seq(&self, id: EventId) -> u64 {
-    let address = self.locate(id).unwrap();
-    self
-      .searcher
-      .segment_reader(address.segment_ord)
-      .fast_fields()
-      .u64("seq")
-      .unwrap()
-      .first(address.doc_id)
-      .unwrap()
+    self.documents[&id].1
   }
 
   pub fn documents(&self) -> BTreeMap<EventId, IndexedEvent> {
-    let fields = Fields::default();
-    let mut docs = BTreeMap::new();
-    for address in self.searcher.search(&AllQuery, &DocSetCollector).unwrap() {
-      let doc = fields
-        .stored_indexed_event(&self.searcher, address)
-        .unwrap();
-      assert!(
-        docs.insert(doc.event.id, doc).is_none(),
-        "duplicate indexed document"
-      );
-    }
-    docs
+    self
+      .documents
+      .iter()
+      .map(|(id, (doc, _, _))| (*id, doc.clone()))
+      .collect()
   }
 
   pub fn ids(&self, source: &str) -> BTreeSet<EventId> {
     self
-      .documents()
-      .into_iter()
-      .filter_map(|(id, doc)| {
+      .documents
+      .iter()
+      .filter_map(|(id, (doc, _, _))| {
         doc
           .sources
           .iter()
           .any(|s| s.expose() == source)
-          .then_some(id)
+          .then_some(*id)
       })
       .collect()
   }
@@ -718,7 +753,12 @@ impl Ingest {
     assert_eq!(result["source"], started["source"]);
     let generation = result["generation"].as_u64().unwrap();
     assert!(generation >= started["basis_generation"].as_u64().unwrap());
-    assert!(current(&self.data.join("snapshots")).unwrap().unwrap() >= generation);
+    let committed = observe(&self.data, &backup_of(&self.data))
+      .unwrap()
+      .unwrap()
+      .payload
+      .batch;
+    assert!(committed >= generation);
     result
   }
 
@@ -748,10 +788,8 @@ impl Drop for Ingest {
           self.log.with_extension("stderr"),
           saved.join("ingest.stderr"),
         );
-        let root = self.data.join("snapshots");
-        if let Ok(Some(version)) = current(&root)
-          && let Ok(index) = Fields::default().open_snapshot(root.join(version.to_string()))
-          && let Ok(payload) = CommitPayload::read(&index)
+        if let Ok(Some(observed)) = observe(&self.data, &backup_of(&self.data))
+          && let payload = observed.payload
         {
           let _ = fs::write(
             saved.join("commit.json"),

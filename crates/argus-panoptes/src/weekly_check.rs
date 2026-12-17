@@ -18,7 +18,7 @@ use std::{fmt::Write as _, fs, io, path::Path, time::Instant};
 use argus_obs::WeeklyMetaCheck;
 use serde::{Deserialize, Serialize};
 
-use crate::{meta_check::now_unix, publication::atomic_write};
+use crate::{files::atomic_write, meta_check::now_unix};
 
 pub const STATE_FILE: &str = "weekly-check.json";
 const DAY: u64 = 86_400;

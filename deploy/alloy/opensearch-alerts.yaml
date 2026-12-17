@@ -1,30 +1,34 @@
-# Load only while search runs on OpenSearch (docs/operations.md), and remove it first in a
-# rollback. Heap and GC have no exporter: the runbook reads them from `_nodes/stats`.
+# The mirror runs inside ingest since R3: its argus_mirror_* come with ingest's /metrics (job
+# argus-ingest). Heap and GC have no exporter: the runbook reads them from `_nodes/stats`.
 groups:
   - name: argus-opensearch
     rules:
       - alert: ArgusOpenSearchDown
-        expr: argus_mirror_opensearch_up{job="argus-mirror"} == 0
+        expr: argus_mirror_opensearch_up{job="argus-ingest"} == 0
         for: 2m
         annotations:
           summary: The mirror cannot reach OpenSearch; check the container and its memory limit
       - alert: ArgusMirrorDown
-        expr: (up{job="argus-mirror"} == 0) or absent(up{job="argus-mirror"})
+        # The mirror keeps failing (each failure restarts it after 30 s), or ingest's /metrics
+        # carries no mirror (mirror off, or ingest not scraped: ArgusIngestStopped says which).
+        expr: |
+          increase(argus_mirror_restarts_total{job="argus-ingest"}[15m]) > 2
+          or absent(argus_mirror_opensearch_up{job="argus-ingest"})
         for: 5m
         annotations:
-          summary: The OpenSearch mirror is not being scraped, so search results may be going stale
+          summary: The OpenSearch mirror in ingest keeps failing or is not running, so search results may be going stale
       - alert: ArgusMirrorLag
         # serve's default mirror_lag_limit_seconds: beyond it live subscriptions are closed.
-        expr: argus_mirror_lag_seconds{job="argus-mirror"} > 60
+        expr: argus_mirror_lag_seconds{job="argus-ingest"} > 60
         for: 5m
         annotations:
-          summary: The OpenSearch mirror is more than 60 seconds behind publication
+          summary: The OpenSearch mirror is more than 60 seconds behind ingest's commits
       - alert: ArgusMirrorRejected
-        expr: increase(argus_mirror_rejected_total{job="argus-mirror"}[1h]) > 0
+        expr: increase(argus_mirror_rejected_total{job="argus-ingest"}[1h]) > 0
         annotations:
-          summary: OpenSearch refused events that are now missing from search; see the mirror log
+          summary: OpenSearch refused events that are now missing from search; see the ingest log
       - alert: ArgusMirrorBulkErrors
-        expr: increase(argus_mirror_bulk_errors_total{job="argus-mirror"}[5m]) > 0
+        expr: increase(argus_mirror_bulk_errors_total{job="argus-ingest"}[5m]) > 0
         for: 10m
         annotations:
           summary: Bulk writes to OpenSearch have been failing for ten minutes
@@ -37,4 +41,4 @@ groups:
         expr: argus_serve_mirror_behind{job="argus-serve"} == 1
         for: 5m
         annotations:
-          summary: serve sees the OpenSearch index behind its snapshot
+          summary: serve sees the OpenSearch index behind the store

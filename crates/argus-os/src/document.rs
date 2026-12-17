@@ -5,12 +5,17 @@
 //! `reply_to`, `root`, `mention`, `has`, `site`. The keyword values are the tantivy terms
 //! (`argus_index::DerivedTerms`), with references longer than the inline limit hashed by
 //! [`os_keyword`] exactly as `tag_key` hashes long tag values. `_id` is the hex event id.
+//!
+//! Kept in `_source` only (`mapping::SOURCE_FIELDS`): `event` (the signed event), `sources` (the
+//! names of the sources that have it) and `judge` (`{"version", "annotations"}` of the judges at
+//! admission), so the store can be rebuilt from the index. The scores `spam`, `nsfw` and `ml` are
+//! absent until the asynchronous judge has scored the post.
 
 use std::{borrow::Cow, collections::BTreeSet};
 
 use argus_index::{DerivedTerms, tag_key};
 use argus_nostr::{Event, Sensitive};
-use argus_rules::{expiration, is_indexed_kind};
+use argus_rules::{IndexedEvent, expiration, is_indexed_kind};
 use serde_json::{Map, Value, json};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 
@@ -21,8 +26,34 @@ pub enum DocumentError {
   Kind,
 }
 
-/// The document of `event` at publication `seq`, first admitted at `origin_seq`.
-pub fn document(event: &Event, seq: u64, origin_seq: u64) -> Result<Value, DocumentError> {
+/// The document of `indexed` at publication `seq`, first admitted at `origin_seq`.
+pub fn document(indexed: &IndexedEvent, seq: u64, origin_seq: u64) -> Result<Value, DocumentError> {
+  let event = &indexed.event;
+  let mut doc = fields(event, seq, origin_seq)?;
+  doc.insert("event".into(), json!(event));
+  doc.insert(
+    "sources".into(),
+    indexed
+      .sources
+      .iter()
+      .map(|source| source.expose().clone())
+      .collect::<Vec<_>>()
+      .into(),
+  );
+  doc.insert(
+    "judge".into(),
+    json!({"version": indexed.judge_version, "annotations": indexed.annotations}),
+  );
+  Ok(Value::Object(doc))
+}
+
+/// The indexed fields of `event` alone, as [`document`] has them (no `_source`-only fields): what
+/// the live path evaluates a query against ([`crate::eval`]).
+pub fn match_document(event: &Event, origin_seq: u64) -> Result<Value, DocumentError> {
+  fields(event, origin_seq, origin_seq).map(Value::Object)
+}
+
+fn fields(event: &Event, seq: u64, origin_seq: u64) -> Result<Map<String, Value>, DocumentError> {
   if !is_indexed_kind(event.kind) {
     return Err(DocumentError::Kind);
   }
@@ -62,7 +93,7 @@ pub fn document(event: &Event, seq: u64, origin_seq: u64) -> Result<Value, Docum
       .collect(),
   );
   keywords("site", terms.site.into_iter().collect());
-  Ok(Value::Object(doc))
+  Ok(doc)
 }
 
 /// The percolate document of `event` (the live path): `content` alone, as [`document`] has it.
@@ -114,6 +145,15 @@ mod tests {
 
   use super::*;
 
+  fn indexed(event: Event) -> IndexedEvent {
+    IndexedEvent {
+      event,
+      sources: BTreeSet::new(),
+      judge_version: 0,
+      annotations: Default::default(),
+    }
+  }
+
   fn tag(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| (*v).to_owned()).collect()
   }
@@ -146,7 +186,7 @@ mod tests {
       ],
       "雪 https://img.example.invalid/p.png https://share.yabu.me/abc",
     );
-    let doc = document(&input, 10, 5).unwrap();
+    let doc = document(&indexed(input.clone()), 10, 5).unwrap();
     let hashed = tag_key('t', &long).unwrap();
     assert!(hashed.starts_with("#t:"));
     let tags = [
@@ -171,7 +211,10 @@ mod tests {
         "reply_to": [format!("e:{parent}")],
         "mention": [format!("p:{author}")],
         "has": ["image", "url"],
-        "site": ["example.invalid", "img.example.invalid", "share.yabu.me", "yabu.me"]
+        "site": ["example.invalid", "img.example.invalid", "share.yabu.me", "yabu.me"],
+        "event": serde_json::to_value(&input).unwrap(),
+        "sources": [],
+        "judge": {"version": 0, "annotations": {}}
       })
     );
     let terms = DerivedTerms::of(&input);
@@ -182,7 +225,10 @@ mod tests {
   fn content_is_nfkc_in_documents_and_percolate_documents() {
     let input = event(1, vec![], "㋀㋁㋂と㍻元年、㌔は㈱で");
     let normalized = "1月2月3月と平成元年、キロは(株)で";
-    assert_eq!(document(&input, 1, 1).unwrap()["content"], normalized);
+    let doc = document(&indexed(input.clone()), 1, 1).unwrap();
+    assert_eq!(doc["content"], normalized);
+    // The original keeps its text as signed.
+    assert_eq!(doc["event"]["content"], "㋀㋁㋂と㍻元年、㌔は㈱で");
     assert_eq!(percolate_document(&input), json!({"content": normalized}));
     // NFKC only: case and variation selectors are left to the analyzers.
     assert_eq!(nfkc("ｶﾞＡß❤\u{fe0f}"), "ガAß❤\u{fe0f}");
@@ -193,7 +239,7 @@ mod tests {
   fn long_references_are_hashed_like_tags() {
     let long = "u".repeat(40_000);
     let input = event(1111, vec![tag(&["I", &long]), tag(&["i", "isbn:1"])], "");
-    let doc = document(&input, 1, 1).unwrap();
+    let doc = document(&indexed(input), 1, 1).unwrap();
     let root = doc["root"][0].as_str().unwrap();
     assert_eq!(root, tag_key('i', &long).unwrap());
     assert!(root.len() < 100);
@@ -208,13 +254,43 @@ mod tests {
   #[test]
   fn rejects_kinds_that_are_not_indexed_and_saturates_times() {
     assert_eq!(
-      document(&event(5, vec![], ""), 1, 1),
+      document(&indexed(event(5, vec![], "")), 1, 1),
       Err(DocumentError::Kind)
     );
     let mut input = event(1, vec![tag(&["expiration", "18446744073709551615"])], "");
     input.created_at = u64::MAX;
-    let doc = document(&input, 1, 1).unwrap();
+    let doc = document(&indexed(input), 1, 1).unwrap();
     assert_eq!(doc["created_at"], i64::MAX);
     assert_eq!(doc["expiration"], i64::MAX);
+  }
+
+  #[test]
+  fn source_keeps_the_event_its_sources_and_judgement() {
+    let input = event(1, vec![tag(&["t", "nostr"])], "雪\n\"です\"");
+    let stored = IndexedEvent {
+      event: input.clone(),
+      sources: ["b-relay", "a-relay"]
+        .into_iter()
+        .map(|name| Sensitive::new(name.to_owned()))
+        .collect(),
+      judge_version: 7,
+      annotations: serde_json::from_value(json!({"lang": "ja", "score": 3})).unwrap(),
+    };
+    let doc = document(&stored, 9, 4).unwrap();
+    assert_eq!(doc["sources"], json!(["a-relay", "b-relay"]));
+    assert_eq!(
+      doc["judge"],
+      json!({"version": 7, "annotations": {"lang": "ja", "score": 3}})
+    );
+    for score in ["spam", "nsfw", "ml"] {
+      assert!(doc.get(score).is_none(), "{score}");
+    }
+    // The original round-trips to the same event, so its id and signature still hold.
+    let event: Event = serde_json::from_value(doc["event"].clone()).unwrap();
+    assert!(event == input);
+    for field in crate::mapping::SOURCE_FIELDS {
+      let mapped = matches!(field, "spam" | "nsfw" | "ml");
+      assert_eq!(doc.get(field).is_some(), !mapped, "{field}");
+    }
   }
 }

@@ -1,10 +1,12 @@
 //! What the mirror asks of OpenSearch: [`argus_os::Client`], or the in-memory fake of the tests.
 
-use argus_os::{BulkItem, BulkOp, Client, Error, IdPage, IdScan, MirrorState};
+use argus_os::{BulkItem, BulkOp, Client, Error, IdPage, IdScan, MirrorState, SourceState};
 
 pub(crate) trait Target {
   async fn state(&self) -> Result<Option<MirrorState>, Error>;
   async fn put_state(&self, state: &MirrorState) -> Result<(), Error>;
+  /// Write how far the store read from is (the newest generation seen).
+  async fn put_source(&self, source: &SourceState) -> Result<(), Error>;
   /// How far the fill of a new index is, if one is under way.
   async fn fill(&self) -> Result<Option<MirrorState>, Error>;
   async fn put_fill(&self, fill: &MirrorState) -> Result<(), Error>;
@@ -34,6 +36,10 @@ impl Target for Client {
 
   async fn put_state(&self, state: &MirrorState) -> Result<(), Error> {
     Client::put_state(self, state).await
+  }
+
+  async fn put_source(&self, source: &SourceState) -> Result<(), Error> {
+    Client::put_source(self, source).await
   }
 
   async fn fill(&self) -> Result<Option<MirrorState>, Error> {

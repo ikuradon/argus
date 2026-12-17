@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use argus_nostr::EventId;
+use argus_nostr::{Event, EventId};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes, header};
 use hyper_util::{
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
   document::nfkc,
   mapping::{
-    EVENTS_ALIAS, GRAM_QUERY_ANALYZER, LIVE_INDEX, SENTINEL, STATE_DOC, STATE_INDEX,
+    EVENTS_ALIAS, GRAM_QUERY_ANALYZER, LIVE_INDEX, SENTINEL, SOURCE_DOC, STATE_DOC, STATE_INDEX,
     SYMBOL_ANALYZER, UNI_ANALYZER, events_index_body, live_index_body, state_index_body,
   },
   translate::{LeafId, Sort, SortKey, TextLeaf, leaf_query},
@@ -194,11 +194,21 @@ pub struct Pit {
   pub keep_alive: Duration,
 }
 
-/// One hit: the event id and its sort key.
+/// One hit: the event id, its sort key and, from `_source`, the event and its `origin_seq`
+/// (absent when the body asked for no `_source`, or the index has none).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchHit {
   pub id: EventId,
   pub key: SortKey,
+  pub event: Option<Event>,
+  pub origin_seq: Option<u64>,
+}
+
+/// One document of the change feed: an event and its `origin_seq`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedDoc {
+  pub origin_seq: u64,
+  pub event: Event,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,6 +241,20 @@ pub struct MirrorState {
   /// When the mirror wrote this state (Unix seconds), on every write. 0 when absent (a state
   /// written before the field existed), which serve treats as behind.
   #[serde(default)]
+  pub updated_at: u64,
+}
+
+/// The source document (`argus-mirror-state/_doc/source`): how far the store the mirror reads from
+/// is. Written by one writer as a whole document, never by the writer of [`MirrorState`], so
+/// neither can overwrite the other's fields. Serve compares it with the mirror state to tell how
+/// far the index is behind; one of another store says nothing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceState {
+  /// The Argus store identity (`CommitPayload::store_id`).
+  pub store_id: String,
+  /// The highest `seq` the store has published.
+  pub source_max_seq: u64,
+  /// When this was written (Unix seconds).
   pub updated_at: u64,
 }
 
@@ -296,7 +320,7 @@ impl Client {
   }
 
   /// `PUT /{name}` with `body`; an existing index is success (its settings are not compared).
-  async fn create_index(&self, name: &str, body: Value) -> Result<(), Error> {
+  pub async fn create_index(&self, name: &str, body: Value) -> Result<(), Error> {
     match self
       .send(Method::PUT, &format!("/{name}"), Some(Body::Json(body)))
       .await
@@ -522,7 +546,16 @@ impl Client {
           Sort::Newest
         };
         let key = SortKey::from_sort_values(mode, sort).ok_or(Error::Decode)?;
-        Ok(SearchHit { id, key })
+        let (event, origin_seq) = source_of(hit)?;
+        if event.as_ref().is_some_and(|event: &Event| event.id != id) {
+          return Err(Error::Decode);
+        }
+        Ok(SearchHit {
+          id,
+          key,
+          event,
+          origin_seq,
+        })
       })
       .collect::<Result<_, Error>>()?;
     Ok(SearchResponse {
@@ -533,6 +566,34 @@ impl Client {
         .map(str::to_owned),
       took_ms: response.get("took").and_then(Value::as_u64).unwrap_or(0),
     })
+  }
+
+  /// Up to `size` documents of the event alias with `origin_seq` in `(after, upto]`, in
+  /// ascending `origin_seq` order, with their events (the live feed). Fewer than `size` means
+  /// there are no more in the range now.
+  pub async fn feed(&self, after: u64, upto: u64, size: usize) -> Result<Vec<FeedDoc>, Error> {
+    if upto <= after || size == 0 {
+      return Ok(Vec::new());
+    }
+    let body = json!({
+      "query": {"range": {"origin_seq": {"gt": long(after), "lte": long(upto)}}},
+      "sort": [{"origin_seq": {"order": "asc"}}],
+      "size": size,
+      "track_total_hits": false,
+      "_source": ["event", "origin_seq"],
+    });
+    let path = format!("/{EVENTS_ALIAS}/_search?allow_partial_search_results=false");
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body)))
+      .await?;
+    complete(&response)?;
+    hits(&response)?
+      .iter()
+      .map(|hit| match source_of(hit)? {
+        (Some(event), Some(origin_seq)) => Ok(FeedDoc { origin_seq, event }),
+        _ => Err(Error::Decode),
+      })
+      .collect()
   }
 
   /// Up to `size` ids of `index` in ascending id order after `after` (the mirror's id
@@ -896,21 +957,69 @@ impl Client {
 
   /// Write the mirror state (creates the state index on first use).
   pub async fn put_state(&self, state: &MirrorState) -> Result<(), Error> {
-    let value = serde_json::to_value(state).map_err(|_| Error::Decode)?;
-    let path = format!("/{STATE_INDEX}/_doc/{STATE_DOC}");
+    self.put_state_doc(STATE_DOC, state).await
+  }
+
+  /// The `_source` of the document `id` of `index` (an event index keeps
+  /// [`crate::mapping::SOURCE_FIELDS`]); None if there is none.
+  pub async fn get_document(&self, index: &str, id: EventId) -> Result<Option<Value>, Error> {
+    let path = format!("/{index}/_doc/{}", id.to_hex());
+    let response = match self.send(Method::GET, &path, None).await {
+      Err(Error::Status { status: 404, .. }) => return Ok(None),
+      other => other?,
+    };
+    if response.get("found").and_then(Value::as_bool) != Some(true) {
+      return Ok(None);
+    }
+    response
+      .get("_source")
+      .cloned()
+      .map(Some)
+      .ok_or(Error::Decode)
+  }
+
+  /// Read the source document; None before the first write.
+  pub async fn get_source(&self) -> Result<Option<SourceState>, Error> {
+    let path = format!("/{STATE_INDEX}/_doc/{SOURCE_DOC}");
+    let response = match self.send(Method::GET, &path, None).await {
+      Err(Error::Status { status: 404, .. }) => return Ok(None),
+      other => other?,
+    };
+    if response.get("found").and_then(Value::as_bool) != Some(true) {
+      return Ok(None);
+    }
+    serde_json::from_value(response.get("_source").cloned().ok_or(Error::Decode)?)
+      .map(Some)
+      .map_err(|_| Error::Decode)
+  }
+
+  /// Write the source document (creates the state index, or adds the field, on first use).
+  pub async fn put_source(&self, source: &SourceState) -> Result<(), Error> {
+    self.put_state_doc(SOURCE_DOC, source).await
+  }
+
+  /// `PUT` a whole document of the state index. A missing index, or a mapping without one of its
+  /// fields (an index an older release made), is mended once and the write repeated.
+  async fn put_state_doc(&self, id: &str, document: &impl Serialize) -> Result<(), Error> {
+    let value = serde_json::to_value(document).map_err(|_| Error::Decode)?;
+    let path = format!("/{STATE_INDEX}/_doc/{id}");
     match self
       .send(Method::PUT, &path, Some(Body::Json(value.clone())))
       .await
     {
-      Err(Error::Status { status: 404, .. }) => {
-        self.ensure_state_index().await?;
-        self
-          .send(Method::PUT, &path, Some(Body::Json(value)))
-          .await
-          .map(drop)
-      }
-      other => other.map(drop),
+      Err(Error::Status { status: 404, .. }) => (),
+      Err(Error::Status {
+        status: 400,
+        kind: Some(kind),
+        ..
+      }) if kind == "strict_dynamic_mapping_exception" => (),
+      other => return other.map(drop),
     }
+    self.ensure_state_index().await?;
+    self
+      .send(Method::PUT, &path, Some(Body::Json(value)))
+      .await
+      .map(drop)
   }
 
   /// Every request goes through here (the TLS/basic-auth hook point). Returns the parsed JSON
@@ -1036,6 +1145,26 @@ fn bulk_item(item: &Value) -> Result<BulkItem, Error> {
     status,
     outcome,
   })
+}
+
+/// The event and `origin_seq` a hit's `_source` holds, if it has one.
+fn source_of(hit: &Value) -> Result<(Option<Event>, Option<u64>), Error> {
+  let Some(source) = hit.get("_source") else {
+    return Ok((None, None));
+  };
+  let event = source
+    .get("event")
+    .map(|event| serde_json::from_value(event.clone()).map_err(|_| Error::Decode))
+    .transpose()?;
+  let origin_seq = source
+    .get("origin_seq")
+    .map(|seq| seq.as_u64().ok_or(Error::Decode))
+    .transpose()?;
+  Ok((event, origin_seq))
+}
+
+fn long(value: u64) -> i64 {
+  i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// `timed_out` or failed shards.

@@ -6,7 +6,6 @@ import base64
 from contextlib import suppress
 import json
 from pathlib import Path
-import re
 import secrets
 import socket
 import struct
@@ -70,11 +69,6 @@ def monitor():
     rss = next(
       int(line.split()[1]) * 1024 for line in (proc / "status").read_text().splitlines() if line.startswith("VmRSS:")
     )
-    mapped = (proc / "maps").read_text()
-    generations = sorted({int(value) for value in re.findall(r"/snapshots/(\d+)/", mapped)})
-    snapshots = Path("/var/lib/argus/snapshots")
-    current = int((snapshots / "CURRENT").read_text())
-    segments = len(json.loads((snapshots / str(current) / "meta.json").read_text())["segments"])
     stop = (
       max(mem["current"], mem["peak"]) >= STOP_BYTES
       or mem["max"] != 8 * GIB
@@ -93,9 +87,6 @@ def monitor():
         "rss": rss,
         "fd": fd,
         "nofile": [16384, 16384],
-        "current_batch": current,
-        "mapped_generations": generations,
-        "current_segments": segments,
         "tcp": tcp_histogram(),
         "stop": bool(stop),
       }

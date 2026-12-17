@@ -1,9 +1,9 @@
 [
-  {"input":["REQ","empty",{"search":"absent"}],"response":["EOSE","empty"],"completion":["CLOSED","empty","live updates require live:true"]},
+  {"input":["REQ","empty",{"search":"absent sort:relevance"}],"response":["EOSE","empty"],"completion":["CLOSED","empty","live updates only in newest order without offset:"]},
   {"input":["REQ","mixed",{"search":"sample"},{}],"response":["CLOSED","mixed","unsupported: search required"]},
   {"input":["REQ","bad",{"search":"foo OR"}],"response":["CLOSED","bad","invalid: query syntax"]},
   {"input":["REQ","unsupported",{"search":"has:zap"}],"response":["CLOSED","unsupported","unsupported: has:zap requires zap receipts"]},
-  {"input":["COUNT","count",{}],"response":["CLOSED","count","unsupported: COUNT"]},
+  {"input":["COUNT","count",{}],"response":["CLOSED","count","unsupported: COUNT needs search"]},
   {"input":["NEG-OPEN","neg",{},"00"],"response":["NEG-ERR","neg","unsupported: negentropy"]},
   {"input":["NEG-MSG","neg","00"],"response":["NEG-ERR","neg","unsupported: negentropy"]},
   {"input":["CLOSE","id","extra"],"response":["NOTICE","invalid: malformed request"]},

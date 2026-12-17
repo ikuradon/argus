@@ -61,10 +61,10 @@ tests:
         exp_alerts:
           - exp_labels: { job: argus-serve, instance: full, reason: subscription_limit_global }
             exp_annotations:
-              summary: Argus refused registrations at the global subscription limit
+              summary: Argus answered searches without live updates at the global subscription limit
           - exp_labels: { job: argus-serve, instance: credits-full, reason: subscription_limit_global }
             exp_annotations:
-              summary: Argus refused registrations at the global subscription limit
+              summary: Argus answered searches without live updates at the global subscription limit
       - eval_time: 7m
         alertname: ArgusSubscriptionCapacityFull
         exp_alerts: []

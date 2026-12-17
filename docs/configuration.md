@@ -13,16 +13,15 @@ Argus の設定は 3 か所にある。
 などの固定の文言で終わる）。設定は起動時にだけ読む。変えたらそのサービスを作り直す。キーを
 足した版から古い版へイメージを戻すときは、先にそのキーを外す（古い版が起動しない）。
 
-## 1. argus.toml: 全体（ingest・mirror・backfill）
+## 1. argus.toml: 全体（ingest・backfill）
 
 | キー | 既定値 | 意味 |
 | --- | --- | --- |
-| `data_dir` | `"data"` | データディレクトリ。ingest が書き、serve・mirror は `snapshots/` を読む |
+| `data_dir` | `"data"` | データディレクトリ。ingest だけが書く（`events.redb`・`meta.redb`・`journal-archive/` ほか） |
 | `denylist` | `<data_dir>/denylist.json` | 拒否リストの JSON（[運用ガイド §7.1](operations.md#71-拒否リスト)） |
 | `spool_dir` | 設定した spool のソースの場所、無ければ `<data_dir>/spool` | backfill が書き ingest が読む spool |
-| `backup_dir` | `<data_dir>` に拡張子 `.backup` を付けた場所 | 日次の書き出しの置き場（別ボリュームに置く） |
-| `signal_socket` | `<data_dir>/generation.sock` | 新しい世代を serve に知らせる Unix ソケット（無くても serve は毎秒 `CURRENT` を読む） |
-| `snapshot_retention_seconds` | `600` | 古い公開世代を残す秒数。serve の下限は 260 |
+| `backup_dir` | `<data_dir>` に拡張子 `.backup` を付けた場所 | 日次の書き出しと events.redb の日次の写し（`events/`）の置き場（別ボリュームに置く） |
+| `signal_socket`・`snapshot_retention_seconds` | なし | 廃止（R3 で公開世代が無くなった）。書いてあっても無視する。消してよい |
 | `absolute_input_bytes` | `524288`（512 KiB） | 取り込み元から受ける 1 メッセージの上限。`[size_limits]` の `content_bytes`・`event_bytes` 以上。取り込み元のリレーの最大のメッセージ（strfry の `maxWebsocketPayloadSize`）以上にする。kind 5 の大きさの上限はこれだけ |
 | `neg_control_bytes` | `2097152`（2 MiB） | NEG の制御フレームの上限。最小 128 |
 | `artemis_capacity` | `1024` | 収集から判定への待ち行列の長さ |
@@ -30,8 +29,12 @@ Argus の設定は 3 か所にある。
 | `batch_events` | `1000` | 1 バッチの最大件数 |
 | `batch_millis` | `1000` | バッチを確定するまでの最大の待ち（ミリ秒） |
 | `spool_batch_events` | `250` | spool から 1 回に読む最大件数 |
-| `maintenance_seconds` | `60` | 定期の保守の間隔: 拒否リストの読み直し、期限切れ（NIP-40）・拒否・拒否の解除の反映、期限の過ぎた記録と古い世代の掃除 |
-| `shutdown_seconds` | `45` | ingest（と mirror）の停止の上限秒数。超えると終了コード 1。Compose の `stop_grace_period`（60 秒）より短くする |
+| `maintenance_seconds` | `60` | 定期の保守の間隔: 拒否リストの読み直し、期限切れ（NIP-40）・拒否・拒否の解除の反映、期限の過ぎた記録の掃除、events.redb の写しの要否の確認 |
+| `shutdown_seconds` | `45` | ingest（ingest の中の mirror を含む）の停止の上限秒数。超えると終了コード 1。Compose の `stop_grace_period`（60 秒）より短くする |
+| `gone_retention_days` | `7` | 削除の記録（events.redb の `gone`）を mirror が書いた後に残す日数（1 以上）。mirror がこれより長く止まると、次の起動で照合（reconcile）になる |
+| `journal_archive_max_bytes` | `2147483648`（2 GiB） | ジャーナルの保管（`journal-archive/`）がこれを超え、最新の写しが 1 時間より古ければ、日次を待たずに events.redb の写しを取る |
+| `mirror_once_wait_seconds` | `3600` | `ingest --once` が最後の確定を mirror が書くまで待つ秒数。超えると失敗で終わる |
+| `mirror_drain_seconds` | `15` | 止まる ingest が、mirror に残りの確定を書かせる秒数（`shutdown_seconds` の内側） |
 | `monthly_night_utc` | `[17, 20]` | 夜間枠（UTC の時の範囲、終わりは含まない）。月次の全期間の照合と週次の検査はこの中だけで動く |
 | `backfill_threads` | `1` | JSONL からの backfill の並列数 |
 | `backfill_source` | `"backfill"` | JSONL からの backfill で付ける出どころの名前 |
@@ -80,8 +83,10 @@ Argus の設定は 3 か所にある。
 | --- | --- | --- |
 | `url` | `"http://127.0.0.1:9200"` | OpenSearch の URL。`http://` だけ（TLS・資格情報・クエリ・`#` は不可）。環境変数 `ARGUS_OPENSEARCH_URL` が優先 |
 | `timeout_ms` | `2000` | 1 要求の時間の上限（正の整数） |
+| `mirror` | `"auto"` | ingest が events.redb を OpenSearch へ写すか。`"auto"` は `url`（ファイルか `ARGUS_OPENSEARCH_URL`）を明示したときだけ写す。`"on"`・`"off"` で強制。環境変数 `ARGUS_MIRROR` が優先 |
 
-serve（`search_backend = "opensearch"` のとき）と argus-mirror が使う。
+serve（検索）と ingest の中の mirror（書き込み）が使う。mirror は R3 で ingest のスレッドになった
+（別のサービス `argus-mirror` は無い）。
 
 ## 2. argus.toml: `[serve]`
 
@@ -101,9 +106,9 @@ serve（`search_backend = "opensearch"` のとき）と argus-mirror が使う�
 
 | キー | 既定値 | 意味 |
 | --- | --- | --- |
-| `search_backend` | `"tantivy"` | `"opensearch"` で OpenSearch を使う。本番は `opensearch`（環境変数 `ARGUS_SEARCH_BACKEND` で渡す）。`tantivy` は旧方式で、取り除く予定（[構成 §6](architecture.md#6-tantivy-の現状)） |
-| `mirror_lag_limit_seconds` | `60` | `opensearch` のとき、mirror の状態の更新がこれより古く、serve が mirror より先にいれば live の REQ を断る |
-| `mirror_lag_limit_seq` | `10000` | 同じく、mirror と serve の位置の差がこれを超えたら live の REQ を断る |
+| `search_backend` | なし | 廃止。serve はいつも OpenSearch で検索する。`"opensearch"` は警告を出して受け付け、`"tantivy"` は起動を止める（[構成 §6](architecture.md#6-tantivy-の現状)） |
+| `mirror_lag_limit_seconds` | `60` | ストア（`_doc/source`）が mirror の位置（`_doc/state`）より先にいて、mirror の状態の更新がこれより古ければ、新しい順の REQ も一度きりで答える（`live updates unavailable: search index behind`） |
+| `mirror_lag_limit_seq` | `10000` | 同じく、ストアと mirror の位置の差がこれを超えたら同じく一度きりにする |
 
 ### 2.3 接続と要求の上限
 
@@ -129,12 +134,15 @@ serve（`search_backend = "opensearch"` のとき）と argus-mirror が使う�
 | `default_limit` | `20` | `limit` を省いたときの件数 |
 | `max_filters` | `8` | REQ のフィルタの数（1〜8） |
 | `max_subscriptions` | `32` | 1 接続の検索の購読（1〜32） |
-| `max_total_subscriptions` | `1024` | live の購読の全体（1〜4096） |
+| `max_total_subscriptions` | `1024` | live の購読（新しい順の REQ は CLOSE まで live。過去で終わる `until` と空きの無いときは一度きり）の全体（1〜4096） |
 | `max_subscriptions_per_ip` | 接続の上限から計算 | アドレスごとの live の購読。省略時は `(http_connections_per_ip + ws_connections_per_ip) × 4` を 32〜1024 に収め、全体以下にした値 |
 | `subscription_memory_per_ip` | `8388608` | アドレスごとの購読が使うメモリの計上枠（全体は 64 MiB） |
 | `max_subid_length` | `64` | 購読 ID の長さ（1〜64） |
 | `live_park_max` | `600` | live の配信が同じ位置で待てる秒数。超えると接続を閉じる |
 | `live_access` | `"anyone"` | live を使える人。`"anyone"` だけ |
+
+live の購読の上限（全体・アドレスごと・1 接続の `max_subscriptions`）に達しても REQ は断らない。
+一度きりで答え、EOSE の後に `CLOSED`（`live updates unavailable: ...`）で終える（[API §4.4](api.md#44-購読と接続の上限)）。
 
 ### 2.5 NIP-05
 
@@ -163,7 +171,8 @@ serve（`search_backend = "opensearch"` のとき）と argus-mirror が使う�
 | `ARGUS_DENYLIST` | `denylist` |
 | `ARGUS_MONTHLY_NIGHT_UTC` | `monthly_night_utc`（`17,20` か `[17,20]`） |
 | `ARGUS_OPENSEARCH_URL` | `[opensearch] url` |
-| `ARGUS_SEARCH_BACKEND` | `[serve] search_backend`（`tantivy`・`opensearch`） |
+| `ARGUS_MIRROR` | `[opensearch] mirror`（`auto`・`on`・`off`） |
+| `ARGUS_SEARCH_BACKEND` | `[serve] search_backend`（廃止。空で未設定） |
 | `ARGUS_NIP05_DENY_CIDRS` | `[serve] nip05_deny_cidrs`（空白かカンマで区切る。空で一覧を空に） |
 | `ARGUS_UPSTREAM_URL` | `[serve] upstream_url`（空で無効） |
 | `ARGUS_ARTEMIS_CAPACITY`・`ARGUS_PANOPTES_CAPACITY` | `artemis_capacity`・`panoptes_capacity` |
@@ -172,12 +181,11 @@ serve（`search_backend = "opensearch"` のとき）と argus-mirror が使う�
 
 | 変数 | 意味 |
 | --- | --- |
-| `ARGUS_INGEST_METRICS_ADDR` | ingest の `/metrics` の待ち受け（`--metrics-listen`）。常駐の ingest だけが待ち受ける |
-| `ARGUS_MIRROR_METRICS_ADDR` | argus-mirror の `/metrics` の待ち受け（既定 `0.0.0.0:19191`） |
+| `ARGUS_INGEST_METRICS_ADDR` | ingest の `/metrics` の待ち受け（`--metrics-listen`）。常駐の ingest だけが待ち受ける。mirror の指標（`argus_mirror_*`）もここに出る |
 
-### 3.3 argus-mirror の書き込みの速さ
+### 3.3 mirror の書き込みの速さ
 
-backfill・作り直し・修復の書き込みに効く。空か未設定なら既定値。10 進の整数でなければ起動しない。
+ingest の中の mirror の作り直し・修復の書き込みに効く。空か未設定なら既定値。10 進の整数でなければ起動しない。
 
 | 変数 | 既定値 | 意味 |
 | --- | --- | --- |
@@ -202,7 +210,7 @@ backfill・作り直し・修復の書き込みに効く。空か未設定なら
 
 | 変数 | 意味 |
 | --- | --- |
-| `ARGUS_IMAGE` | Argus のイメージ（承認した digest で固定する）。ingest・serve・argus-mirror・backfill が使う |
+| `ARGUS_IMAGE` | Argus のイメージ（承認した digest で固定する）。ingest・serve・backfill・events-migrate が使う |
 | `ARGUS_BACKUP_DIR` | 日次の書き出しを置く別ボリュームの上のディレクトリ（ingest に `/var/backups/argus` としてマウント） |
 | `ARGUS_RESOLVER_IP` | serve が使う管理済みの DNS resolver（IPv4 1 個、引用符なし）。`resolver.conf` と同じ値にする |
 | `ARGUS_NIP05_DENY_CIDRS` | §2.5。該当が無ければ空文字を設定する（未設定なら Compose が止める） |
@@ -211,12 +219,13 @@ backfill・作り直し・修復の書き込みに効く。空か未設定なら
 
 | 変数 | 既定値 | 意味 |
 | --- | --- | --- |
-| `ARGUS_SEARCH_BACKEND` | `tantivy` | serve の検索のバックエンド。**OpenSearch で動かすには `opensearch` を設定する** |
-| `ARGUS_OPENSEARCH_URL` | `http://opensearch:9200` | serve と argus-mirror の接続先 |
+| `ARGUS_OPENSEARCH_URL` | `http://opensearch:9200` | serve と ingest（mirror）の接続先。Compose は ingest に必ず渡すので、`auto` の mirror は動く |
+| `ARGUS_MIRROR` | `auto` | ingest の mirror（§1.4 の `mirror`）。OpenSearch を使わない配備では `off` |
 | `ARGUS_OPENSEARCH_IMAGE` | `argus-opensearch:3.5.0-sudachi` | `deploy/opensearch/` からビルドしたイメージ |
 | `ARGUS_OPENSEARCH_HEAP` | `1g` | OpenSearch のヒープ |
 | `ARGUS_OPENSEARCH_MEM_LIMIT` | `2560m` | OpenSearch のメモリの上限（ヒープ + 1.5 GiB） |
 | `ARGUS_OPENSEARCH_CPUS` | `4` | OpenSearch の CPU の上限 |
+| `ARGUS_SERVE_IMAGE` | `ARGUS_IMAGE` | serve だけのイメージ。serve だけを入れるときに設定する。空なら `ARGUS_IMAGE`。OpenSearch だけで検索する前の serve へ戻すときは、この変数だけでなく `compose.yaml` も前のものに戻す（[運用ガイド §5.6](operations.md#56-戻す)） |
 | `ARGUS_MIRROR_BULK_CONCURRENCY` ほか 3 つ | 空 | §3.3 |
 
 ### 4.3 入口
@@ -246,7 +255,6 @@ backfill・作り直し・修復の書き込みに効く。空か未設定なら
 | `ARGUS_METRICS_SUBNET`・`ARGUS_METRICS_IP_RANGE`・`ARGUS_METRICS_GATEWAY_IP` | metrics ネットワークの範囲、動的な範囲、ホスト側のゲートウェイのアドレス |
 | `ARGUS_SERVE_METRICS_IP` | serve の metrics のアドレス。`argus.toml` の `metrics_listen` と合わせる（serve の healthcheck もこれを使う） |
 | `ARGUS_INGEST_METRICS_IP` | ingest の metrics のアドレス（ポート 9091） |
-| `ARGUS_MIRROR_METRICS_IP` | argus-mirror の metrics のアドレス（ポート 19191） |
 
 ## 5. 例の設定を本番に合わせるときに見る所
 

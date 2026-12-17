@@ -40,7 +40,7 @@ impl Serve {
   fn start(settings: &str, vars: &[(&str, &str)]) -> Self {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    fs::create_dir_all(data.join("snapshots")).unwrap();
+    fs::create_dir_all(&data).unwrap();
     let config = dir.path().join("argus.toml");
     fs::write(
       &config,

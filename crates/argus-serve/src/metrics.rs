@@ -18,7 +18,6 @@ pub(crate) struct Metrics {
   pub live: Histogram,
   pub live_stages: CounterVec,
   pub live_cache: IntCounterVec,
-  pub query_compiler_calls: IntCounterVec,
   pub registration_in_flight: IntGauge,
   live_publication: Mutex<LivePublication>,
   pub live_park_expired: IntCounter,
@@ -34,9 +33,7 @@ pub(crate) struct Metrics {
   pub reserved_live_subscriptions: IntGauge,
   pub max_total_subscriptions: IntGauge,
   pub seq: IntGauge,
-  pub reader_age: Gauge,
-  pub reader_available: IntGauge,
-  pub reload_failure: Gauge,
+  pub search_available: IntGauge,
   pub slow_client: IntCounter,
   pub ws_upgrade_rejected: IntCounter,
   pub ws_lifetime_closed: IntCounter,
@@ -45,8 +42,6 @@ pub(crate) struct Metrics {
   rate: IntCounterVec,
   pub registered: IntGauge,
   pub work: IntGaugeVec,
-  pub candidate: Histogram,
-  pub raw_bytes: Histogram,
   http_stage: HistogramVec,
   pub search_backend: IntGaugeVec,
   pub os_errors: IntCounterVec,
@@ -137,21 +132,11 @@ impl Metrics {
       opts("live_cache_total", "Live match cache outcomes"),
       &["result"],
     )?;
-    let query_compiler_calls = IntCounterVec::new(
-      opts(
-        "query_compiler_calls_total",
-        "Calls to the subscription query compiler",
-      ),
-      &["path"],
-    )?;
     let registration_in_flight = IntGauge::with_opts(opts(
       "registration_in_flight",
       "Subscription registration workers in progress",
     ))?;
-    for path in ["registration", "live"] {
-      query_compiler_calls.with_label_values(&[path]);
-    }
-    for stage in ["prepare", "roundtrip", "compile", "enqueue", "percolate"] {
+    for stage in ["prepare", "roundtrip", "enqueue", "percolate"] {
       live_stages.with_label_values(&[stage]);
     }
     for result in ["hit", "miss", "full"] {
@@ -207,17 +192,15 @@ impl Metrics {
     ))?;
     let registered = IntGauge::with_opts(opts(
       "registered_subscriptions",
-      "Subscriptions registered with the generation manager",
+      "Live subscriptions registered",
     ))?;
-    let seq = IntGauge::with_opts(opts("generation_seq", "Latest adopted commit sequence"))?;
-    let reader_age = Gauge::with_opts(opts("reader_age_seconds", "Age of the adopted reader"))?;
-    let reader_available = IntGauge::with_opts(opts(
-      "reader_available",
-      "Whether serve has an active reader with a valid lease",
+    let seq = IntGauge::with_opts(opts(
+      "generation_seq",
+      "P: the max_seq of the search index's mirror state (0 while search is unavailable)",
     ))?;
-    let reload_failure = Gauge::with_opts(opts(
-      "reload_failure_seconds",
-      "Age of the current uninterrupted reader reload failure",
+    let search_available = IntGauge::with_opts(opts(
+      "search_available",
+      "Whether serve reads the mirror state of an event index it can search (mapping 4 or later)",
     ))?;
     let slow_client = IntCounter::with_opts(opts(
       "slow_client_disconnects_total",
@@ -247,16 +230,6 @@ impl Metrics {
       opts("work", "Work occupying bounded resources"),
       &["resource"],
     )?;
-    let candidate = hist(
-      "candidate_documents",
-      "Candidate documents read per search",
-      vec![10., 100., 1_000., 10_000., 100_000., 250_000.],
-    )?;
-    let raw_bytes = hist(
-      "raw_bytes",
-      "Stored JSON bytes decoded per search",
-      vec![1_024., 65_536., 1_048_576., 16_777_216., 268_435_456.],
-    )?;
     let http_stage = HistogramVec::new(
       HistogramOpts::new(
         "argus_serve_http_search_stage_seconds",
@@ -271,7 +244,7 @@ impl Metrics {
     let search_backend = IntGaugeVec::new(
       opts(
         "search_backend_info",
-        "The configured search backend (1 for the active one)",
+        "The search backend (always opensearch)",
       ),
       &["backend"],
     )?;
@@ -335,7 +308,7 @@ impl Metrics {
     ))?;
     let mirror_behind = IntGauge::with_opts(opts(
       "mirror_behind",
-      "1 while the OpenSearch mirror is unknown, of another store or behind the lag limit",
+      "1 while search is unavailable or the index is behind the store beyond the lag limits",
     ))?;
     for collector in [
       Box::new(search_backend.clone()) as Box<dyn prometheus::core::Collector>,
@@ -354,7 +327,6 @@ impl Metrics {
       Box::new(live.clone()),
       Box::new(live_stages.clone()),
       Box::new(live_cache.clone()),
-      Box::new(query_compiler_calls.clone()),
       Box::new(registration_in_flight.clone()),
       Box::new(live_park_expired.clone()),
       Box::new(ws_live_park_closed.clone()),
@@ -370,9 +342,7 @@ impl Metrics {
       Box::new(max_total_subscriptions.clone()),
       Box::new(registered.clone()),
       Box::new(seq.clone()),
-      Box::new(reader_age.clone()),
-      Box::new(reader_available.clone()),
-      Box::new(reload_failure.clone()),
+      Box::new(search_available.clone()),
       Box::new(slow_client.clone()),
       Box::new(ws_upgrade_rejected.clone()),
       Box::new(ws_lifetime_closed.clone()),
@@ -380,8 +350,6 @@ impl Metrics {
       Box::new(ws_shutdown_close_failed.clone()),
       Box::new(rate.clone()),
       Box::new(work.clone()),
-      Box::new(candidate.clone()),
-      Box::new(raw_bytes.clone()),
       Box::new(http_stage.clone()),
     ] {
       registry.register(collector)?;
@@ -395,7 +363,6 @@ impl Metrics {
       live,
       live_stages,
       live_cache,
-      query_compiler_calls,
       registration_in_flight,
       live_publication: Mutex::default(),
       live_park_expired,
@@ -411,9 +378,7 @@ impl Metrics {
       reserved_live_subscriptions,
       max_total_subscriptions,
       seq,
-      reader_age,
-      reader_available,
-      reload_failure,
+      search_available,
       slow_client,
       ws_upgrade_rejected,
       ws_lifetime_closed,
@@ -422,8 +387,6 @@ impl Metrics {
       rate,
       registered,
       work,
-      candidate,
-      raw_bytes,
       http_stage,
       search_backend,
       os_errors,

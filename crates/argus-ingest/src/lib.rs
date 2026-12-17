@@ -17,8 +17,8 @@ use argus_minos::Pipeline;
 use argus_nostr::{EventId, Sensitive};
 use argus_obs::{Config, Metrics, SourceTransport, shutdown};
 use argus_panoptes::{
-  BACKUP_RETRY_SECONDS, Backup, BackupSchedule, Changes, Options, Recovery, Startup, Writer,
-  newest_export, write_metrics,
+  BACKUP_RETRY_SECONDS, Backup, BackupSchedule, Changes, EventsCopy, Options, Recovery, Startup,
+  Writer, newest_export, write_metrics,
 };
 use argus_proto::{ReconcileRequest, Rejection, SourceAction, SourceId, Verdict, Via};
 use argus_rules::{Denylist, records_invalid};
@@ -33,7 +33,12 @@ pub fn run(
   recovery: Recovery<'_>,
   once: bool,
   mut live: Option<SourceReceiver>,
+  mirror_metrics: Arc<argus_mirror::Metrics>,
 ) -> Result<()> {
+  let normal = matches!(recovery, Recovery::Normal);
+  // `--restore-events` is one-shot: it ends after the replay, as with `--once`, so the runbook's
+  // next step can start the service. (`--accept-meta-loss` may start the long run itself.)
+  let once = once || matches!(recovery, Recovery::RestoreEvents(_));
   let mut denylist = config.denylist()?;
   let mut pipeline = pipeline_for(config, &denylist);
   let metrics = Arc::new(Metrics::new(
@@ -51,11 +56,6 @@ pub fn run(
       .backup_dir
       .clone()
       .unwrap_or_else(|| root.with_extension("backup")),
-    signal: config
-      .signal_socket
-      .clone()
-      .unwrap_or_else(|| root.join("generation.sock")),
-    retention: Duration::from_secs(config.snapshot_retention_seconds),
   };
   // Known before the open, so that safety mode reports it too.
   metrics
@@ -76,6 +76,44 @@ pub fn run(
       bail!("metadata safety mode is active");
     }
   };
+  writer.set_gone_retention(Duration::from_secs(
+    config.gone_retention_days.get().saturating_mul(DAY),
+  ));
+  // Declared after the writer, so they are dropped, and so stopped, before it: both read
+  // events.redb.
+  let mut events_copy: Option<EventsCopy> = None;
+  let mut mirror = if normal && config.opensearch.mirror_enabled() {
+    let handle = argus_mirror::start(argus_mirror::Options {
+      url: config.opensearch.url.clone(),
+      timeout: Duration::from_millis(config.opensearch.timeout_ms),
+      db: writer.database(),
+      root: root.clone(),
+      committed: writer.committed(),
+      metrics: Arc::clone(&mirror_metrics),
+    })?;
+    let progress = Arc::clone(&mirror_metrics.progress);
+    writer.set_mirrored(Box::new(move || {
+      progress
+        .acked_seq
+        .load(std::sync::atomic::Ordering::Acquire)
+    }));
+    Some(handle)
+  } else {
+    None
+  };
+  let newest_copy = writer.newest_events_copy();
+  let mut copy_day = newest_copy.map_or(0, |(_, created_at)| created_at / DAY);
+  // The copy alert reads the newest copy, also one taken before this start.
+  if let Some((_, created_at)) = newest_copy {
+    metrics
+      .events_copy_last_success_timestamp_seconds
+      .set(created_at as i64);
+  }
+  metrics
+    .journal_archive_bytes
+    .set(writer.archive_bytes() as i64);
+  // When the archive size and the day of the copy are looked at next.
+  let mut copy_check_due = Instant::now();
   let spools = spools(config)?;
   for (id, _) in writer
     .payload()
@@ -144,6 +182,22 @@ pub fn run(
       // Between batches: nothing is half built, so no partial batch can be committed.
       if let Some(export) = export.take() {
         export.stop(&metrics);
+      }
+      if let Some(copy) = events_copy.take() {
+        copy.stop(&metrics);
+      }
+      if let Some(mirror) = mirror.take() {
+        // Let the mirror write the last commits, so search does not stay behind while ingest is
+        // down; its source writer then says where the index is.
+        let max_seq = writer.payload().max_seq;
+        if !mirror.wait_for(
+          max_seq,
+          Duration::from_secs(config.mirror_drain_seconds),
+          || {},
+        ) {
+          tracing::warn!(phase = "mirror_drain_incomplete", max_seq);
+        }
+        mirror.stop();
       }
       return stop(
         writer,
@@ -456,8 +510,39 @@ pub fn run(
       }
       write_metrics(root, &metrics)?;
     }
+    if events_copy.as_ref().is_some_and(EventsCopy::is_finished)
+      && let Some(copy) = events_copy.take()
+    {
+      if let Some(older) = copy.finish(&metrics) {
+        writer.prune_archive(older.unwrap_or(0), &metrics);
+      }
+      write_metrics(root, &metrics)?;
+    }
+    if !once && events_copy.is_none() && export.is_none() && Instant::now() >= copy_check_due {
+      copy_check_due = Instant::now() + Duration::from_secs(60);
+      let today = runtime.now() / DAY;
+      let archive = writer.archive_bytes();
+      metrics.journal_archive_bytes.set(archive as i64);
+      // Early: a full archive, or a gap in it (the copies before the gap cannot be restored).
+      let early = (archive > config.journal_archive_max_bytes
+        || metrics.journal_archive_gap.get() > 0)
+        && writer
+          .newest_events_copy()
+          .is_none_or(|(_, at)| runtime.now().saturating_sub(at) >= 3600);
+      if today > copy_day || early {
+        copy_day = today;
+        match writer.start_events_copy(shutdown::requested) {
+          Ok(copy) => events_copy = Some(copy),
+          Err(error) => {
+            metrics.events_copy_failures_total.inc();
+            tracing::warn!(phase = "events_copy_failed", %error);
+          }
+        }
+      }
+    }
     if !once
       && export.is_none()
+      && events_copy.is_none()
       && let Some(day) = schedule.due(now)
     {
       schedule.started(day);
@@ -492,6 +577,22 @@ pub fn run(
           continue;
         }
         write_metrics(root, &metrics)?;
+        if let Some(mirror) = mirror.take() {
+          // The feeder of tests and tools: done once OpenSearch holds what was committed.
+          let max_seq = writer.payload().max_seq;
+          let reached = mirror.wait_for(
+            max_seq,
+            Duration::from_secs(config.mirror_once_wait_seconds),
+            || {},
+          );
+          mirror.stop();
+          ensure!(
+            reached,
+            "the mirror did not write max_seq {max_seq} to OpenSearch within \
+             mirror_once_wait_seconds"
+          );
+        }
+        (*writer).close()?;
         return Ok(());
       }
       thread::sleep(IDLE);

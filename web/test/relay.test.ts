@@ -5,6 +5,7 @@ import {
   FIRST_EOSE_MS,
   IDLE_CLOSE_MS,
   MAX_RETRIES,
+  ONCE_REASON,
   STABLE_MS,
   PageError,
   RESUME_OVERLAP_S,
@@ -19,7 +20,7 @@ function setup(opts: Partial<TimelineOptions> = {}) {
   const { ctor, sockets } = fakeSockets();
   const states: State[] = [];
   const stops: (string | undefined)[] = [];
-  const fellBack: boolean[] = [];
+  const unavailable: ('limit' | 'behind' | undefined)[] = [];
   const events: [number, Phase][] = [];
   const eose: { phase: Phase; count: number; limit: number }[] = [];
   const client = new TimelineClient({
@@ -30,11 +31,11 @@ function setup(opts: Partial<TimelineOptions> = {}) {
     onState: (s, info) => {
       states.push(s);
       stops.push(info.stop);
-      if (info.stop === 'limit') fellBack.push(info.fellBack === true);
+      unavailable.push(info.unavailable);
     },
     ...opts
   });
-  return { client, sockets, states, stops, events, eose, fellBack };
+  return { client, sockets, states, stops, events, eose, unavailable };
 }
 
 /** The socket rx-nostr opened (the n-th), once it exists, opened by the "server". */
@@ -55,19 +56,32 @@ afterEach(() => {
 });
 
 describe('CLOSED classification', () => {
-  it('treats the once-reason as completion only after EOSE of a one-shot REQ', () => {
-    expect(classifyClosed('live updates require live:true', { live: false, eose: true })).toEqual({ type: 'complete' });
-    expect(classifyClosed('live updates require live:true', { live: true, eose: true })).toEqual({
-      type: 'stop',
-      reason: 'mismatch'
+  it('treats the once-reason and the live-unavailable reasons as completion only after EOSE', () => {
+    expect(classifyClosed(ONCE_REASON, { eose: true })).toEqual({ type: 'complete' });
+    expect(classifyClosed(ONCE_REASON, { eose: false })).toEqual({ type: 'stop', reason: 'mismatch' });
+    // an older page (until in the past) and any later completion of the same family
+    expect(classifyClosed('live updates only without an until in the past', { eose: true })).toEqual({
+      type: 'complete'
     });
-    expect(classifyClosed('live updates require live:true', { live: false, eose: false })).toEqual({
+    expect(classifyClosed('live updates unavailable: subscription limit', { eose: true })).toEqual({
+      type: 'complete',
+      unavailable: 'limit'
+    });
+    expect(classifyClosed('live updates unavailable: connection subscription limit', { eose: true })).toEqual({
+      type: 'complete',
+      unavailable: 'limit'
+    });
+    expect(classifyClosed('live updates unavailable: search index behind', { eose: true })).toEqual({
+      type: 'complete',
+      unavailable: 'behind'
+    });
+    expect(classifyClosed('live updates unavailable: subscription limit', { eose: false })).toEqual({
       type: 'stop',
       reason: 'mismatch'
     });
   });
   it('maps the documented reasons', () => {
-    const c = (r: string) => classifyClosed(r, { live: true, eose: false });
+    const c = (r: string) => classifyClosed(r, { eose: false });
     expect(c('error: subscription limit')).toEqual({ type: 'stop', reason: 'limit' });
     expect(c('error: connection subscription limit')).toEqual({ type: 'stop', reason: 'limit' });
     expect(c('rate-limited: retry later')).toEqual({ type: 'pause' });
@@ -95,7 +109,7 @@ describe('TimelineClient (newest order over one REQ)', () => {
     t.client.start({ search: '猫 OR 犬', limit: 20, live: true });
     const s = await socket(t.sockets);
     const [, sub, filter] = await req(s);
-    expect(filter).toEqual({ search: '猫 OR 犬 live:true', limit: 20 });
+    expect(filter).toEqual({ search: '猫 OR 犬', limit: 20 });
     s.recv('EVENT', sub, ev(2));
     s.recv('EVENT', sub, ev(1));
     s.recv('EOSE', sub);
@@ -129,7 +143,7 @@ describe('TimelineClient (newest order over one REQ)', () => {
     const s2 = await socket(t.sockets, 1);
     const [, sub2, filter2] = await req(s2);
     expect(sub2).toBe(sub);
-    expect(filter2).toEqual({ search: '猫 live:true', limit: 2, since: 5000 - RESUME_OVERLAP_S });
+    expect(filter2).toEqual({ search: '猫', limit: 2, since: 5000 - RESUME_OVERLAP_S });
     s2.recv('EVENT', sub2, ev(5, 5000)); // already held: dropped
     s2.recv('EVENT', sub2, ev(6, 5100));
     s2.recv('EOSE', sub2);
@@ -144,48 +158,72 @@ describe('TimelineClient (newest order over one REQ)', () => {
     t.client.dispose();
   });
 
-  it('a one-shot search (stop at EOSE) sends no live:true and ends quietly on the once-reason', async () => {
+  it('the switch off: the same REQ (never live:true), and this client sends CLOSE at its EOSE', async () => {
     const t = setup();
     t.client.start({ search: '猫', limit: 20, live: false });
     const s = await socket(t.sockets);
     const [, sub, filter] = await req(s);
-    expect(filter.search).toBe('猫');
+    expect(filter).toEqual({ search: '猫', limit: 20 });
+    s.recv('EVENT', sub, ev(1));
     s.recv('EOSE', sub);
-    s.recv('CLOSED', sub, 'live updates require live:true');
     await vi.waitFor(() => expect(t.states.at(-1)).toBe('idle'));
+    expect(s.sent.filter((m) => m[0] === 'CLOSE')).toEqual([['CLOSE', sub]]);
+    // a late frame of the closed subscription is not shown
+    s.recv('EVENT', sub, ev(2));
+    expect(t.events).toEqual([[1, 'initial']]);
     expect(t.stops.filter(Boolean)).toEqual([]);
     t.client.dispose();
   });
 
-  it('no live slot before EOSE: the search runs once without live:true and is not retried live', async () => {
+  it('the switch turned on before EOSE keeps the subscription open (no CLOSE, no second REQ)', async () => {
     const t = setup();
-    t.client.start({ search: '猫', limit: 20, live: true });
+    t.client.start({ search: '猫', limit: 20, live: false });
     const s = await socket(t.sockets);
     const [, sub] = await req(s);
-    s.recv('CLOSED', sub, 'error: subscription limit');
-    const [, once, filter] = await req(s, 1);
-    expect(filter).toEqual({ search: '猫', limit: 20 });
-    expect(t.stops).toContain('limit');
-    s.recv('EVENT', once, ev(1));
-    s.recv('EOSE', once);
-    s.recv('CLOSED', once, 'live updates require live:true');
-    await vi.waitFor(() => expect(t.states.at(-1)).toBe('idle'));
-    expect(t.events).toEqual([[1, 'initial']]);
-    expect(s.reqs().length).toBe(2);
+    t.client.keepAfterEose();
+    expect(t.client.keeps).toBe(true);
+    s.recv('EOSE', sub);
+    s.recv('EVENT', sub, ev(3));
+    await vi.waitFor(() => expect(t.events).toEqual([[3, 'live']]));
+    expect(t.states.at(-1)).toBe('live');
+    expect(s.sent.filter((m) => m[0] === 'CLOSE')).toEqual([]);
+    expect(s.reqs().length).toBe(1);
     t.client.dispose();
   });
 
-  it('limit CLOSED after EOSE stops without retry; invalid fails; the once-reason on a live REQ is a mismatch', async () => {
-    for (const [reason, state, stop] of [
-      ['error: connection subscription limit', 'stopped', 'limit'],
-      ['invalid: request', 'failed', 'invalid'],
-      ['live updates require live:true', 'failed', 'mismatch']
+  it('no live slot on the server: the answer stays and the search ends quietly, saying why (no retry)', async () => {
+    for (const [reason, why] of [
+      ['live updates unavailable: subscription limit', 'limit'],
+      ['live updates unavailable: client subscription limit', 'limit'],
+      ['live updates unavailable: search index behind', 'behind']
     ] as const) {
       const t = setup();
       t.client.start({ search: '猫', limit: 20, live: true });
       const s = await socket(t.sockets);
       const [, sub] = await req(s);
-      if (reason.startsWith('live') || reason.includes('limit')) s.recv('EOSE', sub);
+      s.recv('EVENT', sub, ev(1));
+      s.recv('EOSE', sub);
+      s.recv('CLOSED', sub, reason);
+      await vi.waitFor(() => expect(t.states.at(-1)).toBe('idle'));
+      expect(t.unavailable.at(-1)).toBe(why);
+      expect(t.events).toEqual([[1, 'initial']]);
+      expect(t.stops.filter(Boolean)).toEqual([]);
+      expect(s.reqs().length).toBe(1);
+      t.client.dispose();
+    }
+  });
+
+  it('limit CLOSED after EOSE stops without retry; invalid fails; the once-reason before EOSE is a mismatch', async () => {
+    for (const [reason, state, stop] of [
+      ['error: connection subscription limit', 'stopped', 'limit'],
+      ['invalid: request', 'failed', 'invalid'],
+      [ONCE_REASON, 'failed', 'mismatch']
+    ] as const) {
+      const t = setup();
+      t.client.start({ search: '猫', limit: 20, live: true });
+      const s = await socket(t.sockets);
+      const [, sub] = await req(s);
+      if (reason.includes('limit')) s.recv('EOSE', sub);
       s.recv('CLOSED', sub, reason);
       await vi.waitFor(() => expect(t.states.at(-1)).toBe(state));
       expect(t.stops.at(-1)).toBe(stop);
@@ -239,7 +277,7 @@ describe('TimelineClient (newest order over one REQ)', () => {
     const s2 = t.sockets[1] as FakeWS;
     s2.open();
     await vi.advanceTimersByTimeAsync(10);
-    expect(s2.reqs()[0]?.[2]).toEqual({ search: '猫 live:true', limit: 20, since: 5000 - RESUME_OVERLAP_S });
+    expect(s2.reqs()[0]?.[2]).toEqual({ search: '猫', limit: 20, since: 5000 - RESUME_OVERLAP_S });
     s2.recv('EOSE', s2.reqs()[0]?.[1]);
     expect(t.eose.at(-1)?.phase).toBe('recovery');
     t.client.dispose();
@@ -295,7 +333,7 @@ describe('TimelineClient (newest order over one REQ)', () => {
     const [, first] = await req(s);
     t.client.start({ search: '犬', limit: 20, live: true });
     const [, second, filter] = await req(s, 1);
-    expect(filter.search).toBe('犬 live:true');
+    expect(filter.search).toBe('犬');
     expect(s.sent.some((m) => m[0] === 'CLOSE' && m[1] === first)).toBe(true);
     s.recv('EVENT', first, ev(1));
     t.client.stop();
@@ -391,7 +429,7 @@ describe('TimelineClient failure paths', () => {
     t.client.start({ search: '猫', limit: 20, live: false });
     const s = await opened(t, 0);
     s.recv('EOSE', s.reqs()[0]?.[1]);
-    s.recv('CLOSED', s.reqs()[0]?.[1], 'live updates require live:true');
+    s.recv('CLOSED', s.reqs()[0]?.[1], ONCE_REASON);
     expect(t.states.at(-1)).toBe('idle');
     await vi.advanceTimersByTimeAsync(IDLE_CLOSE_MS + 1000);
     expect(s.closedWith).not.toBeNull();
@@ -538,7 +576,7 @@ describe('TimelineClient failure paths', () => {
     s.drop(1001);
     await vi.advanceTimersByTimeAsync(6000);
     const s2 = await opened(t, 1);
-    expect(s2.reqs()[0]?.[2]).toEqual({ search: '猫 live:true', limit: 4 });
+    expect(s2.reqs()[0]?.[2]).toEqual({ search: '猫', limit: 4 });
     for (const n of [9, 8, 7, 6]) s2.recv('EVENT', sub, ev(n));
     s2.recv('EOSE', sub);
     expect(t.events.map(([n]) => n)).toEqual([9, 8, 7, 6]);
@@ -639,22 +677,19 @@ describe('TimelineClient failure paths', () => {
     t.client.dispose();
   });
 
-  it('a one-shot REQ refused for a limit stops without a fallback; a live one falls back once', async () => {
+  it('a REQ refused for a limit before EOSE stops without sending it again', async () => {
     vi.useFakeTimers();
-    const u = setup();
-    u.client.start({ search: '猫', limit: 20, live: false });
-    const s1 = await opened(u, 0);
-    s1.recv('CLOSED', s1.reqs()[0]?.[1], 'error: subscription memory limit');
-    expect(u.states.at(-1)).toBe('stopped');
-    expect(u.stops.at(-1)).toBe('limit');
-    expect(s1.reqs().length).toBe(1);
-    u.client.start({ search: '犬', limit: 20, live: true });
-    await vi.advanceTimersByTimeAsync(10);
-    s1.recv('CLOSED', s1.reqs()[1]?.[1], 'error: subscription limit');
-    await vi.advanceTimersByTimeAsync(10);
-    expect(s1.reqs()[2]?.[2]).toEqual({ search: '犬', limit: 20 });
-    expect(u.fellBack).toEqual([false, true]);
-    u.client.dispose();
+    for (const live of [false, true]) {
+      const u = setup();
+      u.client.start({ search: '猫', limit: 20, live });
+      const s1 = await opened(u, 0);
+      s1.recv('CLOSED', s1.reqs()[0]?.[1], 'error: subscription memory limit');
+      expect(u.states.at(-1)).toBe('stopped');
+      expect(u.stops.at(-1)).toBe('limit');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(s1.reqs().length).toBe(1);
+      u.client.dispose();
+    }
   });
 
   it('a close 1008 with only an older page waiting still pauses every request', async () => {
@@ -664,7 +699,7 @@ describe('TimelineClient failure paths', () => {
     t.client.start({ search: '猫', limit: 20, live: false });
     const s = await opened(t, 0);
     s.recv('EOSE', s.reqs()[0]?.[1]);
-    s.recv('CLOSED', s.reqs()[0]?.[1], 'live updates require live:true');
+    s.recv('CLOSED', s.reqs()[0]?.[1], ONCE_REASON);
     const page = t.client.page('猫', 100, 20);
     await vi.advanceTimersByTimeAsync(10);
     s.drop(1008);

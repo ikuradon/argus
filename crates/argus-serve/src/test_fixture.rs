@@ -1,67 +1,63 @@
+//! The test server: serve on the in-memory index ([`fake::Fake`]) and the tests of the protocol,
+//! limits, live, web, entrance and shutdown paths. Matching semantics are `os_container`'s.
+
+pub(crate) mod fake;
+
 use std::{
   fs,
-  path::Path,
   sync::{Arc, Mutex, atomic::AtomicU64},
   time::{Duration, Instant},
 };
 
-use argus_index::{CommitPayload, Fields};
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_proto::ServeConfig;
-use argus_rules::IndexedEvent;
 use secp256k1::{Keypair, Secp256k1, SecretKey};
-use tantivy::{Index, Searcher, merge_policy::NoMergePolicy, schema::Schema};
 
 use crate::{
   Server,
   cursor::CursorCodec,
-  generation::{GenerationManager, HintSocket, Snapshot, unix_now},
   http,
+  index::Index,
   live::LiveHub,
   metrics::Metrics,
   nip05::Nip05Resolver,
   resources::{Endpoint, Limits},
-  ws::DeliveryCache,
+  view::{Lag, Views, unix_now},
 };
 
-pub(crate) fn test_server(root: &Path) -> Arc<Server> {
-  test_server_with(root, ServeConfig::default())
+pub(crate) fn test_server() -> Arc<Server> {
+  test_server_with(ServeConfig::default())
 }
 
-pub(crate) fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
-  test_server_os(root, config, None)
+pub(crate) fn test_server_with(config: ServeConfig) -> Arc<Server> {
+  test_server_on(config, Index::Fake(Arc::new(fake::Fake::new())))
 }
 
-/// A test server; with `os` (client, mirror lag limits) it uses the OpenSearch backend.
-fn test_server_os(
-  root: &Path,
-  config: ServeConfig,
-  os: Option<(argus_os::Client, crate::os::Lag)>,
-) -> Arc<Server> {
-  let generations = Arc::new(GenerationManager::new(
-    root.into(),
-    Duration::from_secs(600),
-  ));
+/// A test server on `index` (the fake, or a disposable OpenSearch in `os_container`).
+pub(crate) fn test_server_on(config: ServeConfig, index: Index) -> Arc<Server> {
   let upstream = crate::relay::Upstream::from_config(&config).unwrap();
+  let lag = Lag {
+    seconds: config.mirror_lag_limit_seconds,
+    seq: config.mirror_lag_limit_seq,
+  };
   let limits = Limits::new(config).unwrap();
   let metrics = Arc::new(Metrics::new().unwrap());
-  let os =
-    os.map(|(client, lag)| Arc::new(crate::os::OsBackend::new(client, lag, Arc::clone(&metrics))));
+  let views = Arc::new(Views::new(index.clone(), lag, Arc::clone(&metrics)));
+  let os = Arc::new(crate::os::OsBackend::new(index, Arc::clone(&metrics)));
   Arc::new(Server {
     live: LiveHub::new(
-      Arc::clone(&generations),
+      Arc::clone(&views),
       Arc::clone(&limits),
       Arc::clone(&metrics),
-      os.clone(),
+      Arc::clone(&os),
     ),
-    generations,
+    views,
     os,
     resolver: Nip05Resolver::new(Vec::new()),
     upstream,
     limits,
     metrics,
     cursor: CursorCodec::new().unwrap(),
-    delivery: DeliveryCache::default(),
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
     before_initial_fifo: Mutex::default(),
@@ -76,17 +72,37 @@ fn test_server_os(
   })
 }
 
-pub(crate) async fn wait_for_batch(manager: &GenerationManager, batch: u64) {
-  let mut changed = manager.updates();
+/// The fake under `server`.
+pub(crate) fn fake(server: &Server) -> &fake::Fake {
+  match &server.os.index {
+    Index::Fake(fake) => fake,
+    Index::Os(_) => panic!("not a fake index"),
+  }
+}
+
+/// Make `events` (event, origin_seq) the whole index as mirrored batch `batch`, and read it.
+pub(crate) async fn publish(
+  server: &Server,
+  batch: u64,
+  events: impl IntoIterator<Item = (Event, u64)>,
+) {
+  fake(server).publish(batch, events);
+  wait_for_batch(server, batch).await;
+}
+
+/// Wait until serve's view is mirrored batch `batch` (polling now rather than on the next tick).
+pub(crate) async fn wait_for_batch(server: &Server, batch: u64) {
   tokio::time::timeout(Duration::from_secs(5), async {
     loop {
-      if manager
-        .selected(Instant::now())
-        .is_ok_and(|snapshot| snapshot.generation.batch == batch)
+      server.views.poll_now().await;
+      if server
+        .views
+        .selected()
+        .is_ok_and(|view| view.batch == batch)
       {
         return;
       }
-      changed.changed().await.unwrap();
+      tokio::time::sleep(Duration::from_millis(5)).await;
     }
   })
   .await
@@ -96,6 +112,14 @@ pub(crate) async fn wait_for_batch(manager: &GenerationManager, batch: u64) {
 pub(crate) struct Gate {
   pub(crate) reached: tokio::sync::oneshot::Sender<()>,
   pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Gate {
+  pub async fn stop(self) {
+    if self.reached.send(()).is_ok() {
+      let _ = self.release.await;
+    }
+  }
 }
 
 pub(crate) struct BlockingGate {
@@ -122,7 +146,7 @@ impl BlockingGate {
   }
 
   pub fn stop(self) {
-    self.stop_for(crate::generation::WORK);
+    self.stop_for(crate::view::WORK);
   }
 
   pub fn stop_for(self, limit: Duration) {
@@ -132,26 +156,19 @@ impl BlockingGate {
   }
 }
 
-impl Gate {
-  pub async fn stop(self) {
-    if self.reached.send(()).is_ok() {
-      let _ = self.release.await;
-    }
-  }
-}
-
 #[tokio::test]
-async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_admission() {
+async fn initial_fifo_catches_up_without_another_publish() {
   use futures_util::{SinkExt, StreamExt};
   use serde_json::{Value, json};
   use tokio::{sync::oneshot, time::timeout};
   use tokio_tungstenite::{connect_async, tungstenite::Message};
 
   const LIMIT: Duration = Duration::from_secs(5);
+  // `reentry`: the event of the initial page is deleted and admitted again (a new origin_seq)
+  // while the page waits; both copies are delivered (serve no longer rechecks a page against the
+  // store, plan option (c)).
   for reentry in [false, true] {
-    let root = tempfile::tempdir().unwrap();
-    let server = test_server(root.path());
-    let generations = &server.generations;
+    let server = test_server();
     let (stopped, observed) = oneshot::channel();
     let (release, blocked) = oneshot::channel();
     *server.before_initial_fifo.lock().unwrap() = Some(Gate {
@@ -164,20 +181,18 @@ async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_ad
     } else {
       event("sample next", 1, old.created_at, &[])
     };
-    published(&generations.fields, root.path(), 1, [(old.clone(), 1)]);
-    select(root.path(), 1);
+    publish(&server, 1, [(old.clone(), 1)]).await;
     let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
     let addr = listener.local_addr().unwrap();
     let accepting = tokio::spawn(http::listen(listener, Arc::clone(&server), Endpoint::Ws));
     let refreshing = tokio::spawn({
-      let generations = Arc::clone(generations);
-      async move { generations.run(None::<HintSocket>).await }
+      let views = Arc::clone(&server.views);
+      async move { views.run().await }
     });
     let matching = tokio::spawn({
       let server = Arc::clone(&server);
       async move { server.live.run().await }
     });
-    wait_for_batch(generations, 1).await;
     let (mut ws, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
     ws.send(Message::Text(
       json!(["REQ","live",{"search":"sample live:true"}])
@@ -189,26 +204,11 @@ async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_ad
     timeout(LIMIT, observed).await.unwrap().unwrap();
     if reentry {
       let keep = event("unrelated position", 1, old.created_at, &[]);
-      published(&generations.fields, root.path(), 2, [(keep.clone(), 2)]);
-      select(root.path(), 2);
-      wait_for_batch(generations, 2).await;
-      published(
-        &generations.fields,
-        root.path(),
-        3,
-        [(keep, 2), (next.clone(), 3)],
-      );
-      select(root.path(), 3);
+      publish(&server, 2, [(keep.clone(), 2)]).await;
+      publish(&server, 3, [(keep, 2), (next.clone(), 3)]).await;
     } else {
-      published(
-        &generations.fields,
-        root.path(),
-        3,
-        [(old.clone(), 1), (next.clone(), 3)],
-      );
-      select(root.path(), 3);
+      publish(&server, 3, [(old.clone(), 1), (next.clone(), 3)]).await;
     }
-    wait_for_batch(generations, 3).await;
     release.send(()).unwrap();
     async fn recv(
       stream: &mut tokio_tungstenite::WebSocketStream<
@@ -222,9 +222,7 @@ async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_ad
         .unwrap();
       serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
-    if !reentry {
-      assert_eq!(recv(&mut ws).await, json!(["EVENT", "live", old]));
-    }
+    assert_eq!(recv(&mut ws).await, json!(["EVENT", "live", old]));
     assert_eq!(recv(&mut ws).await, json!(["EOSE", "live"]));
     assert_eq!(recv(&mut ws).await, json!(["EVENT", "live", next]));
     ws.send(Message::Text(
@@ -244,94 +242,6 @@ async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_ad
     accepting.abort();
     let _ = accepting.await;
   }
-}
-
-#[tokio::test]
-async fn http_rebuilds_pages_when_final_confirmation_observes_a_new_generation() {
-  use serde_json::{Value, json};
-  use std::net::SocketAddr;
-  use tokio::time::timeout;
-
-  async fn page(addr: SocketAddr, input: Value) -> Value {
-    let (status, value) = http_page(addr, input).await;
-    assert_eq!(status, 200);
-    value
-  }
-
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
-  let generations = &app.generations;
-  let now = unix_now();
-  let mut candidates: Vec<_> = (0..4)
-    .map(|n| event(&format!("sample {n}"), 1, now, &[]))
-    .collect();
-  candidates.sort_unstable_by_key(|event| event.id);
-  let anchor = event("anchor", 0, now, &[]);
-  let commit = |batch, active: Vec<(Event, u64)>| {
-    published(
-      &generations.fields,
-      root.path(),
-      batch,
-      active.into_iter().chain([(anchor.clone(), 99)]),
-    );
-    select(root.path(), batch);
-  };
-  commit(1, candidates.iter().cloned().zip(1..).collect());
-  let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
-  let addr = listener.local_addr().unwrap();
-  let accepting = tokio::spawn(http::listen(listener, Arc::clone(&app), Endpoint::Http));
-  let refreshing = tokio::spawn({
-    let generations = Arc::clone(generations);
-    async move { generations.run(None::<HintSocket>).await }
-  });
-  wait_for_batch(generations, 1).await;
-  let prepare = || {
-    let (reached, stopped) = tokio::sync::oneshot::channel();
-    let (release, gate) = std::sync::mpsc::channel();
-    *app.before_page_confirm.lock().unwrap() = Some(BlockingGate {
-      reached,
-      release: gate,
-    });
-    (stopped, release)
-  };
-  let (stopped, release) = prepare();
-  let first = tokio::spawn(page(addr, json!({"q":"kind:1","limit":1})));
-  tokio::time::timeout(crate::generation::WORK, stopped)
-    .await
-    .unwrap()
-    .unwrap();
-  commit(2, candidates[1..].iter().cloned().zip(2..).collect());
-  wait_for_batch(generations, 2).await;
-  release.send(()).unwrap();
-  let first = timeout(crate::generation::WORK, first)
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(first["generation"]["batch"], 1);
-  assert_eq!(first["hits"][0]["event"]["id"], json!(candidates[1].id));
-  let (stopped, release) = prepare();
-  let following = tokio::spawn(page(
-    addr,
-    json!({"q":"kind:1","limit":3,"cursor":first["next_cursor"]}),
-  ));
-  tokio::time::timeout(crate::generation::WORK, stopped)
-    .await
-    .unwrap()
-    .unwrap();
-  let outside = event("sample from new generation", 1, now, &[]);
-  commit(3, vec![(candidates[3].clone(), 4), (outside, 100)]);
-  wait_for_batch(generations, 3).await;
-  release.send(()).unwrap();
-  let result = timeout(crate::generation::WORK, following)
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(result["generation"]["batch"], 1);
-  assert_eq!(result["hits"].as_array().unwrap().len(), 1);
-  assert_eq!(result["hits"][0]["event"]["id"], json!(candidates[3].id));
-  assert_eq!(result["next_cursor"], Value::Null);
-  accepting.abort();
-  refreshing.abort();
 }
 
 pub(crate) async fn http_page(
@@ -383,55 +293,49 @@ fn http_handoff_gate(
 }
 
 #[tokio::test]
-async fn http_handoff_confirms_the_generation_and_starts_the_cursor_ttl() {
-  use crate::generation::{CURSOR, WORK};
+async fn http_handoff_starts_the_cursor_ttl() {
+  use crate::view::{CURSOR, WORK};
   use serde_json::json;
   use tokio::time::{sleep, timeout};
 
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
+  let app = test_server();
   let when = unix_now();
-  let a = event("old", 1, when, &[]);
-  let b = event("new", 1, when, &[]);
-  let c = event("other", 1, when, &[]);
-  published(&app.generations.fields, root.path(), 1, [(a, 1)]);
-  select(root.path(), 1);
+  publish(
+    &app,
+    1,
+    [
+      (event("old", 1, when, &[]), 1),
+      (event("new", 1, when, &[]), 2),
+    ],
+  )
+  .await;
   let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let addr = listener.local_addr().unwrap();
   let accept = tokio::spawn(http::listen(listener, app.clone(), Endpoint::Http));
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
-  wait_for_batch(&app.generations, 1).await;
-  let (stopped, release) = http_handoff_gate(&app);
+  let views = Arc::clone(&app.views);
+  let refresh = tokio::spawn(async move { views.run().await });
   let request = || http_page(addr, json!({"q":"kind:1", "limit":1}));
-  let first = tokio::spawn(request());
-  timeout(WORK, stopped).await.unwrap().unwrap();
-  published(&app.generations.fields, root.path(), 2, [(b, 2), (c, 3)]);
-  select(root.path(), 2);
-  wait_for_batch(&app.generations, 2).await;
-  release.send(()).unwrap();
-  let (status, body) = timeout(WORK, first).await.unwrap().unwrap();
-  assert_eq!(status, 200);
-  assert_eq!(body["generation"]["batch"], 1);
-  assert!(body["hits"].as_array().unwrap().is_empty());
-
   let (stopped, release) = http_handoff_gate(&app);
-  let second = tokio::spawn(request());
+  let first = tokio::spawn(request());
   timeout(WORK, stopped).await.unwrap().unwrap();
   sleep(Duration::from_millis(10)).await;
   let min_expiry = app.cursor.expires(Instant::now());
   release.send(()).unwrap();
-  let (status, body) = timeout(WORK, second).await.unwrap().unwrap();
+  let (status, body) = timeout(WORK, first).await.unwrap().unwrap();
   assert_eq!(status, 200);
+  assert_eq!(
+    body["generation"],
+    json!({"store_id": "fixture", "batch": 1})
+  );
   let max_expiry = app.cursor.expires(Instant::now());
   let token = body["next_cursor"].as_str().unwrap();
   let canonical = argus_query::parse("kind:1").unwrap();
   let page = app
     .cursor
-    .decode(token, canonical.canonical(), Instant::now())
+    .decode(token, canonical.canonical(), false, Instant::now())
     .unwrap();
   assert!((min_expiry..=max_expiry).contains(&page.expires_ms));
-  let ranked_searches = app.metrics.candidate.get_sample_count();
+  assert_eq!(page.bound, 2);
   let (status, next) = timeout(
     WORK,
     http_page(addr, json!({"q":"kind:1", "limit":1, "cursor":token})),
@@ -444,11 +348,10 @@ async fn http_handoff_confirms_the_generation_and_starts_the_cursor_ttl() {
     next["hits"][0]["event"]["id"],
     body["hits"][0]["event"]["id"]
   );
-  assert_eq!(app.metrics.candidate.get_sample_count(), ranked_searches);
   assert!(
     app
       .cursor
-      .decode(token, canonical.canonical(), Instant::now() + CURSOR)
+      .decode(token, canonical.canonical(), false, Instant::now() + CURSOR)
       .is_err()
   );
   accept.abort();
@@ -457,37 +360,30 @@ async fn http_handoff_confirms_the_generation_and_starts_the_cursor_ttl() {
 
 #[tokio::test]
 async fn http_output_saturation_keeps_ws_initial_and_live_delivery_and_flushes_close() {
-  use crate::{generation::WORK, resources::HTTP_PAGE_CLASS_BYTES};
+  use crate::{resources::HTTP_PAGE_CLASS_BYTES, view::WORK};
   use futures_util::{SinkExt, StreamExt};
   use serde_json::json;
   use tokio::time::timeout;
   use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
+  let app = test_server();
   let now = unix_now();
   let first = event("sample stored", 1, now, &[]);
   let second = event("sample live", 1, now, &[]);
-  published(
-    &app.generations.fields,
-    root.path(),
-    1,
-    [(first.clone(), 1)],
-  );
-  select(root.path(), 1);
+  publish(&app, 1, [(first.clone(), 1)]).await;
   let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let addr = listener.local_addr().unwrap();
   let accept = tokio::spawn(http::listen(listener, app.clone(), Endpoint::Http));
   let ws_listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let ws_addr = ws_listener.local_addr().unwrap();
   let accept_ws = tokio::spawn(http::listen(ws_listener, app.clone(), Endpoint::Ws));
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
+  let views = Arc::clone(&app.views);
+  let refresh = tokio::spawn(async move { views.run().await });
   let live = {
     let app = app.clone();
     tokio::spawn(async move { app.live.run().await })
   };
-  wait_for_batch(&app.generations, 1).await;
+  wait_for_batch(&app, 1).await;
   let held = app
     .limits
     .http_first_output
@@ -514,13 +410,7 @@ async fn http_output_saturation_keeps_ws_initial_and_live_delivery_and_flushes_c
   ];
   for (index, expected) in expected.into_iter().enumerate() {
     if index == 2 {
-      published(
-        &app.generations.fields,
-        root.path(),
-        2,
-        [(first.clone(), 1), (second.clone(), 2)],
-      );
-      select(root.path(), 2);
+      publish(&app, 2, [(first.clone(), 1), (second.clone(), 2)]).await;
     }
     let reply = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(
@@ -542,28 +432,28 @@ async fn http_output_saturation_keeps_ws_initial_and_live_delivery_and_flushes_c
 }
 
 #[tokio::test]
-async fn ws_handoff_rechecks_an_event_when_publication_wins_the_send_boundary() {
-  use crate::generation::WORK;
+async fn ws_handoff_drops_an_event_that_expired_at_the_send_boundary() {
+  use crate::view::WORK;
   use futures_util::{SinkExt, StreamExt};
+  use std::sync::atomic::Ordering;
   use tokio::{sync::oneshot, time::timeout};
   use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
+  let app = test_server();
   let now = unix_now();
-  published(
-    &app.generations.fields,
-    root.path(),
+  app.views.clock.store(now, Ordering::Relaxed);
+  let expiry = (now + 1).to_string();
+  publish(
+    &app,
     1,
-    [(event("sample", 1, now, &[]), 1)],
-  );
-  select(root.path(), 1);
+    [(event("sample", 1, now, &[&["expiration", &expiry]]), 1)],
+  )
+  .await;
   let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let addr = listener.local_addr().unwrap();
   let accept = tokio::spawn(http::listen(listener, app.clone(), Endpoint::Ws));
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
-  wait_for_batch(&app.generations, 1).await;
+  let views = Arc::clone(&app.views);
+  let refresh = tokio::spawn(async move { views.run().await });
   let (reached, stopped) = oneshot::channel();
   let (release, resume) = oneshot::channel();
   *app.before_ws_event_handoff.lock().unwrap() = Some(Gate {
@@ -577,14 +467,7 @@ async fn ws_handoff_rechecks_an_event_when_publication_wins_the_send_boundary() 
   .await
   .unwrap();
   timeout(WORK, stopped).await.unwrap().unwrap();
-  published(
-    &app.generations.fields,
-    root.path(),
-    2,
-    [(event("different", 1, now, &[]), 2)],
-  );
-  select(root.path(), 2);
-  wait_for_batch(&app.generations, 2).await;
+  app.views.clock.store(now + 1, Ordering::Relaxed);
   release.send(()).unwrap();
   let first = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
   assert_eq!(first.to_text().unwrap(), r#"["EOSE","one"]"#);
@@ -593,96 +476,23 @@ async fn ws_handoff_rechecks_an_event_when_publication_wins_the_send_boundary() 
 }
 
 #[tokio::test]
-async fn live_retries_an_uncommitted_interval_after_the_reader_lease_ends() {
-  use crate::generation::WORK;
-  use futures_util::{SinkExt, StreamExt};
-  use serde_json::{Value, json};
-  use tokio::{sync::oneshot, time::timeout};
-  use tokio_tungstenite::{connect_async, tungstenite::Message};
-
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
-  let now = unix_now();
-  let a = event("sample one", 1, now, &[]);
-  let b = event("sample two", 1, now, &[]);
-  let fields = &app.generations.fields;
-  let commit = |batch, events| {
-    published(fields, root.path(), batch, events);
-    select(root.path(), batch);
-  };
-  commit(1, vec![]);
-  let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
-  let addr = listener.local_addr().unwrap();
-  let accept = tokio::spawn(http::listen(listener, app.clone(), Endpoint::Ws));
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
-  let matching = {
-    let app = app.clone();
-    tokio::spawn(async move { app.live.run().await })
-  };
-  wait_for_batch(&app.generations, 1).await;
-  let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
-  ws.send(Message::text(
-    r#"["REQ","live",{"search":"sample live:true","limit":0}]"#,
-  ))
-  .await
-  .unwrap();
-  let eose = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
-  assert_eq!(eose.to_text().unwrap(), r#"["EOSE","live"]"#);
-  let (reached, stopped) = oneshot::channel();
-  let (release, resume) = oneshot::channel();
-  *app.live.before_interval_commit.lock().unwrap() = Some(Gate {
-    reached,
-    release: resume,
-  });
-  commit(2, vec![(a.clone(), 1)]);
-  wait_for_batch(&app.generations, 2).await;
-  let old = app.generations.selected(Instant::now()).unwrap();
-  timeout(WORK, stopped).await.unwrap().unwrap();
-  commit(3, vec![(a.clone(), 1), (b.clone(), 2)]);
-  wait_for_batch(&app.generations, 3).await;
-  old.expire_lease_for_test();
-  release.send(()).unwrap();
-  for expected in [a, b] {
-    let reply = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(
-      serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap(),
-      json!(["EVENT", "live", expected])
-    );
-  }
-  ws.send(Message::text(r#"["COUNT","sentinel",{}]"#))
-    .await
-    .unwrap();
-  let reply = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
-  assert_eq!(
-    reply.to_text().unwrap(),
-    r#"["CLOSED","sentinel","unsupported: COUNT needs search"]"#
-  );
-  accept.abort();
-  refresh.abort();
-  matching.abort();
-}
-
-#[tokio::test]
 async fn replacing_a_subscription_holds_its_initial_slot_until_the_worker_exits() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::{SinkExt, StreamExt};
   use tokio::{sync::oneshot, time::timeout};
   use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
-  published(&app.generations.fields, root.path(), 1, []);
-  select(root.path(), 1);
+  let app = test_server();
+  publish(&app, 1, []).await;
   let listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let addr = listener.local_addr().unwrap();
   let accept = tokio::spawn(http::listen(listener, app.clone(), Endpoint::Ws));
   let http_listener = http::bind("127.0.0.1:0".parse().unwrap(), 65536).unwrap();
   let http_addr = http_listener.local_addr().unwrap();
   let accept_http = tokio::spawn(http::listen(http_listener, app.clone(), Endpoint::Http));
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
-  wait_for_batch(&app.generations, 1).await;
+  let views = Arc::clone(&app.views);
+  let refresh = tokio::spawn(async move { views.run().await });
+  wait_for_batch(&app, 1).await;
   let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
   let req = Message::text(r#"["REQ","same",{"search":"sample live:true"}]"#);
   let mut workers = Vec::new();
@@ -733,108 +543,204 @@ async fn replacing_a_subscription_holds_its_initial_slot_until_the_worker_exits(
   refresh.abort();
 }
 
-#[tokio::test]
-async fn historical_stored_read_errors_use_the_cursor_generation_status() {
-  use crate::{api, generation::WORK};
-  use serde_json::json;
-  use tantivy::schema::TantivyDocument;
-  use tokio::time::timeout;
+// --- serve on the index (R2) -------------------------------------------------------------------
 
-  let root = tempfile::tempdir().unwrap();
-  let app = test_server(root.path());
-  let fields = &app.generations.fields;
-  let dir = root.path().join("1");
-  fs::create_dir(&dir).unwrap();
-  let index = Index::create_in_dir(dir, fields.schema.clone()).unwrap();
-  fields.register(&index).unwrap();
-  let mut writer = index
-    .writer_with_num_threads::<TantivyDocument>(1, 15_000_000)
-    .unwrap();
-  let now = unix_now();
-  let mut candidates = [event("first", 1, now, &[]), event("second", 1, now, &[])];
-  candidates.sort_by_key(|event| event.id);
-  for (i, event) in candidates.into_iter().enumerate() {
-    let origin = i as u64 + 1;
-    let mut doc = TantivyDocument::default();
-    doc.add_bytes(fields.id, event.id.as_bytes());
-    doc.add_u64(fields.kind, 1);
-    doc.add_u64(fields.origin_seq, origin);
-    if i == 0 {
-      doc.add_bytes(fields.raw, &serde_json::to_vec(&event).unwrap());
-    } else {
-      doc.add_bytes(fields.raw, b"invalid fixture JSON");
-    }
-    writer.add_document(doc).unwrap();
-  }
-  let mut commit = writer.prepare_commit().unwrap();
-  commit.set_payload(
-    &serde_json::to_string(&CommitPayload {
-      batch: 1,
-      max_seq: 2,
-      ..CommitPayload::default()
-    })
-    .unwrap(),
-  );
-  commit.commit().unwrap();
-  writer.wait_merging_threads().unwrap();
-  select(root.path(), 1);
-  let manager = Arc::clone(&app.generations);
-  let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
-  wait_for_batch(&app.generations, 1).await;
-
-  // A served page reads one extra hit to determine whether a cursor is needed.
-  // Issue a valid cursor for the known first hit to reach the corrupt second hit.
-  let ranked = crate::search::CompiledQuery::new(
-    fields,
-    &argus_query::parse("kind:1").unwrap(),
-    argus_nostr::Filter::default(),
-    &crate::search::QueryContext {
-      now,
-      keys: &Default::default(),
-    },
+/// An HTTP search from a forwarded client.
+async fn forwarded_page(
+  addr: std::net::SocketAddr,
+  input: serde_json::Value,
+) -> (u16, serde_json::Value) {
+  http_page_headers(
+    addr,
+    input,
+    &[
+      ("X-Forwarded-For", "192.0.2.41"),
+      ("Content-Type", "application/json"),
+    ],
   )
-  .unwrap();
-  let current = app.generations.selected(Instant::now()).unwrap();
-  let context = crate::search::QueryContext {
-    now,
-    keys: &Default::default(),
-  };
-  let hits = ranked
-    .search(
-      fields,
-      &current.searcher,
-      &context,
-      2,
-      true,
-      &mut crate::search::Budget::new(Instant::now() + WORK),
-    )
-    .unwrap();
-  let cursor = app
-    .cursor
-    .encode(&crate::cursor::PageCursor {
-      generation: current.generation.clone(),
-      evaluated: now,
-      keys: vec![],
-      last_score: hits[0].score,
-      last_id: hits[0].admission.id,
-      depth: 1,
-      expires_ms: app.cursor.expires(Instant::now()),
-      rank_id: app.cursor.rank_id(),
-      rank: crate::search::RANK_VERSION,
-      query: crate::cursor::PageCursor::query_hash(
-        argus_query::parse("kind:1").unwrap().canonical(),
-      ),
-    })
-    .unwrap();
-  let input = json!({"q":"kind:1","cursor":cursor}).to_string();
-  let err = timeout(WORK, api::search(&app, input.as_bytes()))
-    .await
+  .await
+}
+
+/// Hits come from the indexed event, up to P: a document above P (indexed, its state write still
+/// to come), an expired event and one the mirror deleted are not served; the footer names the
+/// mirrored batch, and a relevance continuation keeps its PIT open.
+#[tokio::test]
+async fn search_serves_indexed_events_up_to_p() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let index = fake(&gate.app);
+  let now = unix_now();
+  let kept: Vec<_> = (0..3)
+    .map(|i| (event(&format!("omega {i}"), 1, now - i, &[]), 2 + i))
+    .collect();
+  let expired = event("omega expired", 1, now, &[&["expiration", "1"]]);
+  let deleted = event("omega deleted", 1, now, &[]);
+  let mut events = kept.clone();
+  events.extend([(expired, 5), (deleted.clone(), 6)]);
+  gate.publish(2, events);
+  wait_for_batch(&gate.app, 2).await;
+  index.index([(event("omega above p", 1, now, &[]), 7)]);
+  index.remove(&[deleted.id]);
+  let (status, page) = forwarded_page(
+    gate.addr,
+    json!({"q": "omega", "limit": 2, "sort": "relevance"}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(
+    page["generation"],
+    json!({"store_id": "fixture", "batch": 2})
+  );
+  let hits: Vec<Event> = page["hits"]
+    .as_array()
     .unwrap()
-    .err()
-    .unwrap();
-  assert_eq!(err.code, "cursor_generation_unavailable");
-  assert_eq!(err.status, 409);
-  refresh.abort();
+    .iter()
+    .map(|hit| serde_json::from_value(hit["event"].clone()).unwrap())
+    .collect();
+  assert_eq!(
+    hits.iter().map(|e| e.id).collect::<Vec<_>>(),
+    [kept[0].0.id, kept[1].0.id]
+  );
+  assert_eq!(index.open_pits(), 1, "kept for the cursor");
+  let (status, rest) = forwarded_page(
+    gate.addr,
+    json!({"q": "omega", "limit": 2, "sort": "relevance", "cursor": page["next_cursor"]}),
+  )
+  .await;
+  assert_eq!(status, 200, "{rest}");
+  assert_eq!(rest["hits"].as_array().unwrap().len(), 1);
+  assert_eq!(rest["hits"][0]["event"]["id"], json!(kept[2].0.id));
+  assert_eq!(rest["next_cursor"], json!(null));
+}
+
+/// An events index below mapping 4 has no `_source.event` to serve: search is unavailable until
+/// the alias points at one that has.
+#[tokio::test]
+async fn search_needs_mapping_4() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let index = fake(&gate.app);
+  index.set_mapping(Some(3));
+  gate.app.views.poll_now().await;
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
+  assert_eq!(
+    (status, page["code"].as_str()),
+    (503, Some("search_unavailable")),
+    "{page}"
+  );
+  assert_eq!(gate.app.metrics.search_available.get(), 0);
+  index.set_mapping(Some(argus_os::mapping::MAPPING_VERSION));
+  gate.app.views.poll_now().await;
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(page["hits"].as_array().unwrap().len(), 1);
+}
+
+/// A failed index search is `search_unavailable`; the next one is served.
+#[tokio::test]
+async fn search_error_is_unavailable() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let index = fake(&gate.app);
+  index.fail("search", || argus_os::Error::Unreachable);
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
+  assert_eq!(
+    (status, page["code"].as_str()),
+    (503, Some("search_unavailable")),
+    "{page}"
+  );
+  index.fail("search", || argus_os::Error::Unreachable);
+  index.heal("search");
+  let (status, _) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
+  assert_eq!(status, 200);
+}
+
+/// The mirror state names another store (the store was rebuilt): open live subscriptions end with
+/// CLOSED, and a new REQ continues live on the new store.
+#[tokio::test]
+async fn a_store_change_ends_live_subscriptions() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let mut ws = gate.ws("192.0.2.42").await.unwrap();
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "a", {"search": "starting live:true", "limit": 10}])
+    )
+    .await[0],
+    "EVENT"
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "a"]));
+  gate.registered(1).await;
+  let now = unix_now();
+  fake(&gate.app).publish_store("rebuilt", 1, [(event("starting again", 1, now, &[]), 1)]);
+  gate.app.views.poll_now().await;
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!(["CLOSED", "a", crate::live::CATCH_UP])
+  );
+  gate.registered(0).await;
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "b", {"search": "starting live:true", "limit": 10}])
+    )
+    .await[0],
+    "EVENT"
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "b"]));
+  gate.registered(1).await;
+  let next = event("starting later", 1, now, &[]);
+  fake(&gate.app).publish_store(
+    "rebuilt",
+    2,
+    [(event("starting again", 1, now, &[]), 1), (next.clone(), 2)],
+  );
+  gate.app.views.poll_now().await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EVENT", "b", next]));
+}
+
+/// The store is further ahead than the seq limit: a live REQ is answered once, up to P, and ends
+/// with a CLOSED that says why.
+#[tokio::test]
+async fn behind_index_answers_live_once() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig {
+    mirror_lag_limit_seq: 10,
+    ..ServeConfig::default()
+  })
+  .await;
+  let index = fake(&gate.app);
+  index.set_source(Some(argus_os::SourceState {
+    store_id: "fixture".into(),
+    source_max_seq: 100,
+    updated_at: unix_now(),
+  }));
+  gate.app.views.poll_now().await;
+  assert!(gate.app.views.selected().unwrap().behind);
+  let mut ws = gate.ws("192.0.2.40").await.unwrap();
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "s", {"search": "starting live:true", "limit": 10}])
+    )
+    .await[0],
+    "EVENT"
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "s"]));
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!([
+      "CLOSED",
+      "s",
+      "live updates unavailable: search index behind"
+    ])
+  );
 }
 
 mod os_container;
@@ -843,7 +749,6 @@ type GateClient =
   tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct GateFixture {
-  root: tempfile::TempDir,
   app: Arc<Server>,
   addr: std::net::SocketAddr,
   ws_addr: std::net::SocketAddr,
@@ -853,20 +758,17 @@ struct GateFixture {
 
 impl GateFixture {
   async fn new(config: ServeConfig) -> Self {
-    Self::with_os(config, None).await
+    Self::on(config, Index::Fake(Arc::new(fake::Fake::new()))).await
   }
 
-  /// [`Self::new`] on the OpenSearch backend when `os` is given (client, mirror lag limits).
-  async fn with_os(
-    mut config: ServeConfig,
-    os: Option<(argus_os::Client, crate::os::Lag)>,
-  ) -> Self {
+  /// [`Self::new`] on `index` (the fake, or OpenSearch in `os_container`), its mirror state
+  /// already written (batch 1).
+  async fn on(mut config: ServeConfig, index: Index) -> Self {
     config.trusted_proxies = vec!["127.0.0.1/32".into()];
-    let root = tempfile::tempdir().unwrap();
-    let app = test_server_os(root.path(), config, os);
-    let first = event("starting fixture", 1, unix_now(), &[]);
-    published(&app.generations.fields, root.path(), 1, [(first, 1)]);
-    select(root.path(), 1);
+    let app = test_server_on(config, index);
+    if let Index::Fake(fake) = &app.os.index {
+      fake.publish(1, [(event("starting fixture", 1, unix_now(), &[]), 1)]);
+    }
     let bind = || {
       http::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -883,15 +785,14 @@ impl GateFixture {
     let listener = bind();
     let metrics_addr = listener.local_addr().unwrap();
     let scrape = tokio::spawn(http::metrics(listener, Arc::clone(&app)));
-    let manager = Arc::clone(&app.generations);
-    let refresh = tokio::spawn(async move { manager.run(None::<HintSocket>).await });
+    let views = Arc::clone(&app.views);
+    let refresh = tokio::spawn(async move { views.run().await });
     let server = Arc::clone(&app);
     let live = tokio::spawn(async move { server.live.run().await });
     let server = Arc::clone(&app);
-    let backend = tokio::spawn(async move { crate::os::run(server.os.as_deref()).await });
-    wait_for_batch(&app.generations, 1).await;
+    let backend = tokio::spawn(async move { crate::os::run(&server.os).await });
+    wait_for_batch(&app, 1).await;
     Self {
-      root,
       app,
       addr,
       ws_addr,
@@ -913,7 +814,7 @@ impl GateFixture {
     use hyper_util::rt::TokioIo;
     use tokio::{net::TcpStream, time::timeout};
 
-    timeout(crate::generation::WORK, async {
+    timeout(crate::view::WORK, async {
       let tcp = TcpStream::connect(self.metrics_addr).await.unwrap();
       let (mut request, driver) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
       let driver = tokio::spawn(driver);
@@ -946,18 +847,16 @@ impl GateFixture {
     request
       .headers_mut()
       .insert("X-Forwarded-For", ip.parse().unwrap());
-    let (ws, _) = tokio::time::timeout(
-      crate::generation::WORK,
-      tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .unwrap()?;
+    let (ws, _) =
+      tokio::time::timeout(crate::view::WORK, tokio_tungstenite::connect_async(request))
+        .await
+        .unwrap()?;
     Ok(ws)
   }
 
   async fn search(&self, ip: &str) -> (u16, serde_json::Value) {
     tokio::time::timeout(
-      crate::generation::WORK,
+      crate::view::WORK,
       http_page_headers(
         self.addr,
         serde_json::json!({"q": "starting"}),
@@ -972,7 +871,7 @@ impl GateFixture {
   }
 
   async fn registered(&self, expected: i64) {
-    tokio::time::timeout(crate::generation::WORK, async {
+    tokio::time::timeout(crate::view::WORK, async {
       while self.app.metrics.registered.get() != expected {
         tokio::task::yield_now().await;
       }
@@ -981,14 +880,9 @@ impl GateFixture {
     .unwrap();
   }
 
+  /// Make `events` the whole index as batch `batch`; serve reads it on its next poll.
   fn publish(&self, batch: u64, events: impl IntoIterator<Item = (Event, u64)>) {
-    published(
-      &self.app.generations.fields,
-      self.root.path(),
-      batch,
-      events,
-    );
-    select(self.root.path(), batch);
+    fake(&self.app).publish(batch, events);
   }
 }
 
@@ -1020,7 +914,7 @@ async fn gate_recv(ws: &mut GateClient) -> serde_json::Value {
   use tokio_tungstenite::tungstenite::Message;
 
   loop {
-    let reply = tokio::time::timeout(crate::generation::WORK, ws.next())
+    let reply = tokio::time::timeout(crate::view::WORK, ws.next())
       .await
       .unwrap()
       .unwrap()
@@ -1035,7 +929,7 @@ async fn gate_recv(ws: &mut GateClient) -> serde_json::Value {
 
 #[tokio::test]
 async fn s3r_cursor_output_saturation_spares_first_http_page() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::time::timeout;
 
@@ -1048,7 +942,7 @@ async fn s3r_cursor_output_saturation_spares_first_http_page() {
       (event("sample second", 1, now, &[]), 3),
     ],
   );
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   let headers = |ip| {
     [
       ("Content-Type", "application/json"),
@@ -1105,18 +999,36 @@ async fn s3r_cursor_output_saturation_spares_first_http_page() {
 
 #[tokio::test]
 async fn s3r_http_rebuild_and_disconnect_release_the_page_class() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 
   const FIRST: &str = "argus_serve_work{resource=\"http_first_output_bytes\"}";
   const CURSOR: &str = "argus_serve_work{resource=\"http_cursor_output_bytes\"}";
   let fixture = GateFixture::new(ServeConfig::default()).await;
-  let a = event("sample A", 1, unix_now(), &[]);
-  let b = event("sample B", 1, unix_now(), &[]);
-  let events = [(a, 2), (b, 3)];
+  // The first two hits in order expire one after the other: each page is prepared again at its
+  // handoff, without the event that expired meanwhile.
+  let now = unix_now();
+  let clock = |at| {
+    fixture
+      .app
+      .views
+      .clock
+      .store(at, std::sync::atomic::Ordering::Relaxed)
+  };
+  clock(now);
+  let (first, second) = ((now + 1).to_string(), (now + 2).to_string());
+  let events = [
+    (event("sample A", 1, now, &[&["expiration", &first]]), 2),
+    (
+      event("sample B", 1, now - 1, &[&["expiration", &second]]),
+      3,
+    ),
+    (event("sample C", 1, now - 2, &[]), 4),
+    (event("sample D", 1, now - 3, &[]), 5),
+  ];
   fixture.publish(2, events.clone());
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   let headers = [
     ("Content-Type", "application/json"),
     ("X-Forwarded-For", "192.0.2.1"),
@@ -1127,9 +1039,9 @@ async fn s3r_http_rebuild_and_disconnect_release_the_page_class() {
   assert_eq!(status, 200);
   let cursor = json!({"q":"sample","limit":1,"cursor":baseline["next_cursor"]});
   let mut samples = Vec::new();
-  for (batch, request, bucket, other) in [
-    (3, initial, FIRST, CURSOR),
-    (4, cursor.clone(), CURSOR, FIRST),
+  for (expired, request, bucket, other) in [
+    (now + 1, initial, FIRST, CURSOR),
+    (now + 2, cursor.clone(), CURSOR, FIRST),
   ] {
     let (stopped, release) = http_handoff_gate(&fixture.app);
     let page = tokio::spawn(async move { http_page_headers(addr, request, &headers).await });
@@ -1137,23 +1049,21 @@ async fn s3r_http_rebuild_and_disconnect_release_the_page_class() {
     let reserved = fixture.scrape().await;
     let (gate, rebuilding, rebuild) = BlockingGate::pair();
     *fixture.app.before_page_confirm.lock().unwrap() = Some(gate);
-    fixture.publish(batch, events.clone());
-    wait_for_batch(&fixture.app.generations, batch).await;
+    clock(expired);
     release.send(()).unwrap();
     timeout(WORK, rebuilding).await.unwrap().unwrap();
     let during_rebuild = fixture.scrape().await;
     rebuild.send(()).unwrap();
     let (status, rebuilt) = timeout(WORK, page).await.unwrap().unwrap();
     assert_eq!(status, 200);
-    assert_eq!(
-      rebuilt["generation"]["batch"],
-      if batch == 3 {
-        2
-      } else {
-        baseline["generation"]["batch"].as_u64().unwrap()
-      }
-    );
+    assert_eq!(rebuilt["generation"]["batch"], 2);
     assert_eq!(rebuilt["hits"].as_array().unwrap().len(), 1);
+    let expected = if expired == now + 1 {
+      &events[1].0
+    } else {
+      &events[2].0
+    };
+    assert_eq!(rebuilt["hits"][0]["event"]["id"], json!(expected.id));
     samples.push((
       bucket,
       other,
@@ -1204,7 +1114,7 @@ async fn s3r_http_rebuild_and_disconnect_release_the_page_class() {
 #[tokio::test]
 #[ignore = "Node.js 24 is required. Run through just check-s3r."]
 async fn s3r_c10_rejects_delay_before_matching() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::{Value, json};
   use tokio::{
     sync::oneshot,
@@ -1235,8 +1145,7 @@ async fn s3r_c10_rejects_delay_before_matching() {
   let next = event("sample after adoption", 1, unix_now(), &[]);
   fixture.publish(2, [(next.clone(), 19)]);
   timeout(WORK, stopped).await.unwrap().unwrap();
-  let snapshot = fixture.app.generations.selected(Instant::now()).unwrap();
-  assert_eq!(snapshot.generation.batch, 2);
+  assert_eq!(fixture.app.views.selected().unwrap().batch, 2);
   let pause = Duration::from_secs(6);
   sleep(pause).await;
   release.send(()).unwrap();
@@ -1295,123 +1204,6 @@ async fn s3r_c10_rejects_delay_before_matching() {
 }
 
 #[tokio::test]
-async fn s3r_c10_matches_different_versions_without_compiling() {
-  use serde_json::json;
-
-  let fixture = GateFixture::new(ServeConfig::default()).await;
-  let mut ws = fixture.ws("192.0.2.1").await.unwrap();
-  let mut other = fixture.ws("192.0.2.2").await.unwrap();
-  for (socket, word) in [(&mut ws, "alpha since:2026-01-01"), (&mut other, "beta")] {
-    assert_eq!(
-      gate_wire(
-        socket,
-        json!(["REQ", "live", {"search":format!("{word} live:true"),"limit":0}])
-      )
-      .await,
-      json!(["EOSE", "live"])
-    );
-  }
-  fixture.registered(2).await;
-  let compile = "argus_serve_live_stage_seconds_total{stage=\"compile\"}";
-  let registration = "argus_serve_query_compiler_calls_total{path=\"registration\"}";
-  let live = "argus_serve_query_compiler_calls_total{path=\"live\"}";
-  let scrape = fixture.scrape().await;
-  let before = metric(&scrape, compile).unwrap();
-  assert_eq!(metric(&scrape, registration), Some(2.0));
-  assert_eq!(metric(&scrape, live), Some(0.0));
-  let alpha = event("alpha live", 1, unix_now(), &[]);
-  let beta = event("beta live", 1, unix_now(), &[]);
-  fixture.publish(2, [(alpha.clone(), 2), (beta.clone(), 3)]);
-  assert_eq!(gate_recv(&mut ws).await, json!(["EVENT", "live", alpha]));
-  assert_eq!(gate_recv(&mut other).await, json!(["EVENT", "live", beta]));
-  let after = fixture.scrape().await;
-  assert_eq!(metric(&after, compile), Some(before));
-  assert_eq!(metric(&after, live), Some(0.0));
-  assert_eq!(metric(&after, registration), Some(2.0));
-}
-
-#[tokio::test]
-async fn limits_reader_fd_recovers() {
-  use serde_json::json;
-  use std::sync::atomic::Ordering;
-
-  let fixture = GateFixture::new(ServeConfig::default()).await;
-  let mut sockets = o1_light_subscriptions(&fixture).await;
-  let first = event("signal first", 1, unix_now(), &[]);
-  let second = event("signal second", 1, unix_now(), &[]);
-  let events = [(first.clone(), 4), (second.clone(), 8)];
-  o1_damaged_publication(&fixture, 2, events.clone());
-  select(fixture.root.path(), 2);
-  let parked = o1_wait_parked(&fixture).await;
-  let incomplete = "argus_serve_live_publication_incomplete_total";
-  assert_eq!(metric(&parked, incomplete), Some(1.0));
-
-  let failure = &fixture.app.generations.fail_snapshot_open;
-  failure.store(3, Ordering::Relaxed);
-  fixture.publish(3, events);
-  tokio::time::timeout(crate::generation::WORK, async {
-    loop {
-      if fixture.app.generations.reload_failure_age().is_some() {
-        break;
-      }
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-  })
-  .await
-  .unwrap();
-
-  let (status, page) = fixture.search("192.0.2.2").await;
-  assert_eq!(status, 200);
-  assert_eq!(page["generation"]["batch"], 2);
-  let before = fixture.scrape().await;
-  assert_eq!(
-    metric(&before, "argus_serve_live_publication_batch"),
-    Some(2.0)
-  );
-  assert_eq!(
-    metric(&before, "argus_serve_live_publication_samples"),
-    Some(0.0)
-  );
-  assert_eq!(metric(&before, "argus_serve_live_reader_parked"), Some(1.0));
-  assert_eq!(
-    metric(&before, "argus_serve_registered_subscriptions"),
-    Some(2.0)
-  );
-  assert_eq!(metric(&before, incomplete), Some(1.0));
-  for ws in &mut sockets {
-    assert_eq!(
-      gate_wire(ws, json!(["COUNT", "ok", {}])).await,
-      json!(["CLOSED", "ok", "unsupported: COUNT needs search"])
-    );
-  }
-
-  failure.store(0, Ordering::Relaxed);
-  for ws in &mut sockets {
-    assert_eq!(gate_recv(ws).await, json!(["EVENT", "live", first]));
-    assert_eq!(gate_recv(ws).await, json!(["EVENT", "live", second]));
-    assert_eq!(
-      gate_wire(ws, json!(["COUNT", "after", {}])).await,
-      json!(["CLOSED", "after", "unsupported: COUNT needs search"])
-    );
-  }
-  let after = fixture.scrape().await;
-  assert_eq!(
-    metric(&after, "argus_serve_live_publication_batch"),
-    Some(3.0)
-  );
-  assert_eq!(
-    metric(&after, "argus_serve_live_publication_state"),
-    Some(2.0)
-  );
-  assert_eq!(
-    metric(&after, "argus_serve_live_publication_samples"),
-    Some(1.0)
-  );
-  assert_eq!(metric(&after, "argus_serve_live_reader_parked"), Some(0.0));
-  assert_eq!(metric(&after, incomplete), Some(1.0));
-}
-
-#[tokio::test]
 async fn limits_compiled_subscription_memory_admission_and_release() {
   use futures_util::SinkExt;
   use serde_json::json;
@@ -1463,7 +1255,7 @@ async fn limits_compiled_subscription_memory_admission_and_release() {
 
 #[tokio::test]
 async fn s3r_c10_publications_freeze_versions_and_distinguish_missing_samples() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::{sync::oneshot, time::timeout};
 
@@ -1494,7 +1286,6 @@ async fn s3r_c10_publications_freeze_versions_and_distinguish_missing_samples() 
   let a = event("sample A", 1, unix_now(), &[]);
   fixture.publish(2, [(a.clone(), 7)]);
   timeout(WORK, stopped).await.unwrap().unwrap();
-  let old = fixture.app.generations.selected(Instant::now()).unwrap();
   let pending = fixture.scrape().await;
   assert_eq!(
     gate_wire(
@@ -1507,8 +1298,7 @@ async fn s3r_c10_publications_freeze_versions_and_distinguish_missing_samples() 
   fixture.registered(2).await;
   let b = event("sample B", 1, unix_now(), &[]);
   fixture.publish(3, [(a.clone(), 7), (b.clone(), 11)]);
-  wait_for_batch(&fixture.app.generations, 3).await;
-  old.expire_lease_for_test();
+  wait_for_batch(&fixture.app, 3).await;
   release.send(()).unwrap();
   assert_eq!(gate_recv(&mut early).await, json!(["EVENT", "early", a]));
   assert_eq!(gate_recv(&mut early).await, json!(["EVENT", "early", b]));
@@ -1543,7 +1333,7 @@ async fn s3r_c10_publications_freeze_versions_and_distinguish_missing_samples() 
     5,
     [(marker, 23), (event("unmatched", 1, unix_now(), &[]), 42)],
   );
-  wait_for_batch(&fixture.app.generations, 5).await;
+  wait_for_batch(&fixture.app, 5).await;
   let unmatched = timeout(WORK, async {
     loop {
       let scrape = fixture.scrape().await;
@@ -1568,17 +1358,19 @@ async fn s3r_c10_publications_freeze_versions_and_distinguish_missing_samples() 
     sample(&pending),
     [Some(2.), Some(7.), Some(1.), Some(0.), Some(0.)]
   );
+  // A step held at its commit completes its own P (7) before the next P (11) is adopted: two
+  // samples, none incomplete. Replacing a target while P 23 is pending makes that one incomplete.
   assert_eq!(
     sample(&finished),
-    [Some(3.), Some(11.), Some(2.), Some(1.), Some(1.)]
+    [Some(3.), Some(11.), Some(2.), Some(2.), Some(0.)]
   );
   assert_eq!(
     sample(&incomplete),
-    [Some(4.), Some(23.), Some(3.), Some(1.), Some(2.)]
+    [Some(4.), Some(23.), Some(3.), Some(2.), Some(1.)]
   );
   assert_eq!(
     sample(&unmatched),
-    [Some(5.), Some(42.), Some(2.), Some(2.), Some(2.)]
+    [Some(5.), Some(42.), Some(2.), Some(3.), Some(1.)]
   );
 }
 
@@ -1628,10 +1420,7 @@ async fn s3r_split_listeners_ws_isolated_from_http_waiting_for_headers() {
     )
     .await
   });
-  timeout(crate::generation::WORK, stopped)
-    .await
-    .unwrap()
-    .unwrap();
+  timeout(crate::view::WORK, stopped).await.unwrap().unwrap();
   let mut pending = TcpStream::connect(addr).await.unwrap();
   // The backend has the beginning of a keep-alive request, but not its headers.
   pending
@@ -1741,7 +1530,7 @@ async fn s3r_ws_admission_leaves_http_search_and_nip11_available() {
     Some(1.)
   );
   drop(sockets);
-  tokio::time::timeout(crate::generation::WORK, async {
+  tokio::time::timeout(crate::view::WORK, async {
     loop {
       match fixture.ws("192.0.2.1").await {
         Ok(_) => break,
@@ -1992,20 +1781,19 @@ async fn s3r_ws_lifetime_closes_a_parked_subscription_during_generation_change()
   let damaged = event("signal damaged", 1, now, &[]);
   let next = event("signal next", 1, now, &[]);
   o1_damaged_publication(&fixture, 2, [(damaged.clone(), 4), (next.clone(), 8)]);
-  select(fixture.root.path(), 2);
   o1_wait_parked(&fixture).await;
   let (reached, stopped) = oneshot::channel();
   let (resume, release) = oneshot::channel();
   *fixture.app.live.before_interval_commit.lock().unwrap() = Some(Gate { reached, release });
   fixture.publish(3, [(damaged, 4), (next, 8)]);
-  tokio::time::timeout(crate::generation::WORK, stopped)
+  tokio::time::timeout(crate::view::WORK, stopped)
     .await
     .unwrap()
     .unwrap();
   let output = Arc::clone(&fixture.app.limits.ws_output)
     .try_acquire_many_owned(crate::resources::WS_OUTPUT_BYTES as u32)
     .expect("the parked connection holds no WS output");
-  let frame = timeout(crate::generation::WORK, socket.next())
+  let frame = timeout(crate::view::WORK, socket.next())
     .await
     .unwrap()
     .unwrap()
@@ -2070,7 +1858,7 @@ async fn forwarded_client_connection_exhaustion_spares_other_clients_and_rejects
       ("X-Forwarded-For", "192.0.2.1"),
     ],
   ));
-  tokio::time::timeout(crate::generation::WORK, stopped)
+  tokio::time::timeout(crate::view::WORK, stopped)
     .await
     .unwrap()
     .unwrap();
@@ -2117,7 +1905,7 @@ async fn ws_input_is_charged_per_client_before_decoding_on_either_socket() {
     let mut text = r#"["COUNT","probe",{}]"#.to_owned();
     text.extend(std::iter::repeat_n(' ', 16_384 - text.len()));
     socket.send(Message::text(text)).await.unwrap();
-    let reply = tokio::time::timeout(crate::generation::WORK, socket.next())
+    let reply = tokio::time::timeout(crate::view::WORK, socket.next())
       .await
       .unwrap()
       .unwrap()
@@ -2128,7 +1916,7 @@ async fn ws_input_is_charged_per_client_before_decoding_on_either_socket() {
     );
   }
   b.send(Message::text("X".repeat(16_384))).await.unwrap();
-  let reply = tokio::time::timeout(crate::generation::WORK, b.next())
+  let reply = tokio::time::timeout(crate::view::WORK, b.next())
     .await
     .unwrap()
     .unwrap()
@@ -2245,7 +2033,7 @@ async fn s3r_o1_large_escaped_publication_delivers_light_subscriptions_in_order(
     .collect();
   assert!(serde_json::to_vec(&events[0]).unwrap().len() > 130_000);
   fixture.publish(2, events.iter().cloned().zip(2..));
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   let reads = sockets[..3].iter_mut().map(|socket| async {
     for i in [3, 50, 100, 150, 199] {
       let wire = timeout(Duration::from_secs(50), socket.next())
@@ -2306,7 +2094,7 @@ async fn s3r_o1_large_escaped_publication_delivers_light_subscriptions_in_order(
 
 #[tokio::test]
 async fn s3r_o1_repeated_preparation_deadlines_preserve_positions_and_publication_time() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::time::timeout;
 
@@ -2428,7 +2216,7 @@ async fn s3r_o1_unidentified_deadline_is_not_a_second_failure_of_the_identified_
 }
 
 async fn assert_single_document_deadlines(first_unidentified: bool) {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::StreamExt;
   use serde_json::json;
   use tokio::time::{sleep, timeout};
@@ -2517,44 +2305,18 @@ async fn assert_single_document_deadlines(first_unidentified: bool) {
   fixture.registered(2).await;
 }
 
+/// Publish `events` as batch `batch` with the first one unreadable by the live feed (a `_source`
+/// that cannot be decoded): every step that reaches it fails until a later publication.
 fn o1_damaged_publication(fixture: &GateFixture, batch: u64, events: [(Event, u64); 2]) {
-  use tantivy::{Document, TantivyDocument};
-  let fields = &fixture.app.generations.fields;
-  let folder = fixture.root.path().join(batch.to_string());
-  fs::create_dir(&folder).unwrap();
-  let index = Index::create_in_dir(&folder, fields.schema.clone()).unwrap();
-  let documents = events
-    .into_iter()
-    .enumerate()
-    .map(|(index, (event, origin))| {
-      let event = IndexedEvent {
-        event,
-        sources: [Sensitive::new("test".into())].into(),
-        judge_version: 1,
-        annotations: Default::default(),
-      };
-      let full = fields
-        .document(&event, origin, origin)
-        .unwrap()
-        .into_tantivy_document();
-      if index != 0 {
-        return (full, origin);
-      }
-      let mut broken = TantivyDocument::default();
-      for (field, value) in full.field_values() {
-        if field != fields.raw {
-          broken.add_field_value(field, value);
-        }
-      }
-      (broken, origin)
-    });
-  write_documents(fields, &index, batch, documents);
+  let damaged = events[0].1;
+  fake(&fixture.app).publish(batch, events);
+  fake(&fixture.app).damage(damaged);
 }
 
 async fn o1_wait_parked(fixture: &GateFixture) -> String {
   use tokio::time::{sleep, timeout};
 
-  timeout(crate::generation::WORK, async {
+  timeout(crate::view::WORK, async {
     loop {
       let scrape = fixture.scrape().await;
       if metric(&scrape, "argus_serve_live_reader_parked") == Some(1.) {
@@ -2567,31 +2329,17 @@ async fn o1_wait_parked(fixture: &GateFixture) -> String {
   .unwrap()
 }
 
+/// The index is read again at the same P (a new poll, nothing new): parked positions stay parked.
 async fn o1_reopen_same_batch(fixture: &GateFixture, batch: u64) {
-  use tokio::time::{sleep, timeout};
-
-  let old = fixture.app.generations.selected(Instant::now()).unwrap();
-  old.expire_lease_for_test();
-  timeout(crate::generation::WORK, async {
-    loop {
-      if fixture
-        .app
-        .generations
-        .selected(Instant::now())
-        .is_ok_and(|snapshot| snapshot.generation.batch == batch && !Arc::ptr_eq(&snapshot, &old))
-      {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-  })
-  .await
-  .unwrap();
+  for _ in 0..3 {
+    fixture.app.views.poll_now().await;
+    assert_eq!(fixture.app.views.selected().unwrap().batch, batch);
+  }
 }
 
 #[tokio::test]
 async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::{SinkExt, StreamExt};
   use serde_json::json;
   use tokio::time::timeout;
@@ -2602,13 +2350,12 @@ async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication()
   let now = unix_now();
   let damaged = event("signal repaired", 1, now, &[]);
   let good = event("signal good", 1, now, &[]);
-  o1_damaged_publication(&fixture, 2, [(damaged.clone(), 4), (good.clone(), 8)]);
   let (gate, first, release_first) = BlockingGate::pair();
-  *fixture.app.live.before_live_prepare.lock().unwrap() = Some(gate);
-  select(fixture.root.path(), 2);
+  *fixture.app.live.before_live_origin.lock().unwrap() = Some(gate);
+  o1_damaged_publication(&fixture, 2, [(damaged.clone(), 4), (good.clone(), 8)]);
   timeout(WORK, first).await.unwrap().unwrap();
   let (gate, second, release_second) = BlockingGate::pair();
-  *fixture.app.live.before_live_prepare.lock().unwrap() = Some(gate);
+  *fixture.app.live.before_live_origin.lock().unwrap() = Some(gate);
   release_first.send(()).unwrap();
   tokio::select! {
       result = timeout(WORK, second) => result.unwrap().unwrap(),
@@ -2627,11 +2374,11 @@ async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication()
     Some(0.)
   );
   let (gate, retried, release) = BlockingGate::pair();
-  *fixture.app.live.before_live_prepare.lock().unwrap() = Some(gate);
+  *fixture.app.live.before_live_origin.lock().unwrap() = Some(gate);
   o1_reopen_same_batch(&fixture, 2).await;
   assert!(timeout(Duration::from_millis(200), retried).await.is_err());
   drop(release);
-  fixture.app.live.before_live_prepare.lock().unwrap().take();
+  fixture.app.live.before_live_origin.lock().unwrap().take();
   for socket in &mut sockets {
     assert_eq!(
       gate_wire(socket, json!(["COUNT", "still-open", {}])).await,
@@ -2684,13 +2431,6 @@ async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication()
     ),
     Some(2.0)
   );
-  assert_eq!(
-    metric(
-      &recovered,
-      "argus_serve_query_compiler_calls_total{path=\"live\"}"
-    ),
-    Some(0.0)
-  );
   for release in cancelled_workers {
     release.send(()).unwrap();
   }
@@ -2738,7 +2478,6 @@ async fn s3r_o1_park_deadline_survives_activity_reopen_and_adoption() {
       (event("signal initial later", 1, now, &[]), 8),
     ],
   );
-  select(fixture.root.path(), 2);
   o1_wait_parked(&fixture).await;
   let parked_at = Instant::now();
   let mut healthy = fixture.ws("192.0.2.3").await.unwrap();
@@ -2759,8 +2498,7 @@ async fn s3r_o1_park_deadline_survives_activity_reopen_and_adoption() {
   sleep_until((parked_at + Duration::from_millis(1400)).into()).await;
   let marker = event("signal unaffected", 1, now, &[]);
   o1_damaged_publication(&fixture, 3, [(damaged, 4), (marker.clone(), 12)]);
-  select(fixture.root.path(), 3);
-  wait_for_batch(&fixture.app.generations, 3).await;
+  wait_for_batch(&fixture.app, 3).await;
   o1_wait_parked(&fixture).await;
   let charged = fixture.app.limits.subscription_memory.available_permits();
   let (unaffected_at, closed_at) = tokio::join!(
@@ -2822,7 +2560,7 @@ async fn s3r_o1_park_deadline_survives_activity_reopen_and_adoption() {
 }
 
 async fn assert_live_subscription_isolation(stall_worker: bool) {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::{sync::oneshot, time::timeout};
 
@@ -2833,13 +2571,13 @@ async fn assert_live_subscription_isolation(stall_worker: bool) {
     .load(std::sync::atomic::Ordering::Relaxed);
   let mut heavy = fixture.ws("192.0.2.1").await.unwrap();
   let mut light = fixture.ws("192.0.2.2").await.unwrap();
-  let mut tags: Vec<_> = (1..512).map(|i| format!("different-{i}")).collect();
-  tags.push("match".into());
+  // Evaluating the heavy subscription takes longer than its share of a step.
+  *fixture.app.live.slow_match.lock().unwrap() = Some((heavy_number, Duration::from_millis(200)));
   assert_eq!(
     gate_wire(
       &mut heavy,
       json!(["REQ","heavy",{
-          "search":"sample live:true", "#t":tags, "limit":0
+          "search":"sample live:true", "#t":["match"], "limit":0
       }])
     )
     .await,
@@ -2931,7 +2669,7 @@ async fn assert_live_subscription_isolation(stall_worker: bool) {
 
 #[tokio::test]
 async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::SinkExt;
   use serde_json::json;
   use tokio::time::timeout;
@@ -2977,7 +2715,6 @@ async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
   let removed = event("sample removed", 1, unix_now(), &[]);
   fixture.publish(2, [(removed, 4)]);
   timeout(WORK, stopped).await.unwrap().unwrap();
-  let old = fixture.app.generations.selected(Instant::now()).unwrap();
   let available = fixture.app.limits.subscription_memory.available_permits();
   other
     .send(Message::text(r#"["CLOSE","close"]"#))
@@ -2997,8 +2734,7 @@ async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
   let first = event("sample current", 1, unix_now(), &[]);
   let expired = event("sample expired", 1, unix_now(), &[&["expiration", "1"]]);
   fixture.publish(3, [(first.clone(), 8), (expired, 9)]);
-  wait_for_batch(&fixture.app.generations, 3).await;
-  old.expire_lease_for_test();
+  wait_for_batch(&fixture.app, 3).await;
   let (gate, stopped_individual, release_individual) = BlockingGate::pair();
   *fixture.app.live.before_individual_match.lock().unwrap() = Some((slow_number, gate));
   timeout(WORK * 3, fixture.app.limits.live.grace_exceeded.notified())
@@ -3020,7 +2756,7 @@ async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
 
   let marker = event("sample marker", 1, unix_now(), &[]);
   fixture.publish(4, [(first.clone(), 8), (marker.clone(), 13)]);
-  wait_for_batch(&fixture.app.generations, 4).await;
+  wait_for_batch(&fixture.app, 4).await;
   timeout(WORK * 3, fixture.app.limits.live.grace_exceeded.notified())
     .await
     .unwrap();
@@ -3044,16 +2780,11 @@ async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
 
 #[tokio::test]
 async fn s3r_live_worker_deadlines_count_across_adoptions() {
-  assert_individual_interruptions_across_adoptions(false).await;
+  assert_individual_interruptions_across_adoptions().await;
 }
 
-#[tokio::test]
-async fn s3r_live_lease_expiration_does_not_spend_an_individual_attempt() {
-  assert_individual_interruptions_across_adoptions(true).await;
-}
-
-async fn assert_individual_interruptions_across_adoptions(lease_first: bool) {
-  use crate::generation::WORK;
+async fn assert_individual_interruptions_across_adoptions() {
+  use crate::view::WORK;
   use serde_json::json;
   use tokio::time::timeout;
 
@@ -3099,15 +2830,9 @@ async fn assert_individual_interruptions_across_adoptions(lease_first: bool) {
 
   let (second, second_started, release_second) = BlockingGate::pair();
   *fixture.app.live.before_individual_match.lock().unwrap() = Some((number, second));
-  let old = fixture.app.generations.selected(Instant::now()).unwrap();
   events.push((event("sample second", 1, unix_now(), &[]), 4));
   fixture.publish(3, events.clone());
-  wait_for_batch(&fixture.app.generations, 3).await;
-  if lease_first {
-    old.expire_lease_for_test();
-  } else {
-    assert!(old.valid_until(Instant::now() + WORK * 2));
-  }
+  wait_for_batch(&fixture.app, 3).await;
   timeout(WORK * 3, grace.notified()).await.unwrap();
   release_first.send(()).unwrap();
   assert_eq!(
@@ -3116,35 +2841,26 @@ async fn assert_individual_interruptions_across_adoptions(lease_first: bool) {
   );
   timeout(WORK, second_started).await.unwrap().unwrap();
 
-  let old = fixture.app.generations.selected(Instant::now()).unwrap();
   events.push((event("sample third", 1, unix_now(), &[]), 7));
   fixture.publish(4, events.clone());
-  wait_for_batch(&fixture.app.generations, 4).await;
-  assert!(old.valid_until(Instant::now() + WORK * 2));
+  wait_for_batch(&fixture.app, 4).await;
   timeout(WORK * 3, grace.notified()).await.unwrap();
   release_second.send(()).unwrap();
   assert_eq!(
     gate_recv(&mut light).await,
     json!(["EVENT", "light", events[2].0])
   );
-  if lease_first {
-    for (event, _) in &events {
-      assert_eq!(gate_recv(&mut slow).await, json!(["EVENT", "slow", event]));
-    }
-    fixture.registered(2).await;
-  } else {
-    let actual = gate_recv(&mut slow).await;
-    assert_eq!(
-      actual[0], "CLOSED",
-      "worker deadlines must survive adoption, got {}",
-      actual[0]
-    );
-    assert_eq!(
-      actual,
-      json!(["CLOSED", "slow", "error: live catch-up unavailable"])
-    );
-    fixture.registered(1).await;
-  }
+  let actual = gate_recv(&mut slow).await;
+  assert_eq!(
+    actual[0], "CLOSED",
+    "worker deadlines must survive a new P, got {}",
+    actual[0]
+  );
+  assert_eq!(
+    actual,
+    json!(["CLOSED", "slow", "error: live catch-up unavailable"])
+  );
+  fixture.registered(1).await;
   assert_eq!(
     gate_wire(&mut light, json!(["COUNT", "end", {}])).await,
     json!(["CLOSED", "end", "unsupported: COUNT needs search"])
@@ -3153,7 +2869,7 @@ async fn assert_individual_interruptions_across_adoptions(lease_first: bool) {
 
 #[tokio::test]
 async fn s3r_c10_excludes_versions_closed_before_adoption() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::SinkExt;
   use serde_json::json;
   use tokio::time::timeout;
@@ -3176,7 +2892,8 @@ async fn s3r_c10_excludes_versions_closed_before_adoption() {
   let (reached, pause) = tokio::sync::oneshot::channel();
   let (resume, release) = tokio::sync::oneshot::channel();
   *fixture.app.live.before_interval_commit.lock().unwrap() = Some(Gate { reached, release });
-  fixture.publish(2, [(event("sample superseded", 1, unix_now(), &[]), 3)]);
+  let superseded = event("sample superseded", 1, unix_now(), &[]);
+  fixture.publish(2, [(superseded.clone(), 3)]);
   timeout(WORK, pause).await.unwrap().unwrap();
   let (reached, stopped) = tokio::sync::oneshot::channel();
   let (release_removal, release) = tokio::sync::oneshot::channel();
@@ -3188,9 +2905,15 @@ async fn s3r_c10_excludes_versions_closed_before_adoption() {
   timeout(WORK, stopped).await.unwrap().unwrap();
   let marker = event("sample marker", 1, unix_now(), &[]);
   fixture.publish(3, [(marker.clone(), 6)]);
-  wait_for_batch(&fixture.app.generations, 3).await;
+  wait_for_batch(&fixture.app, 3).await;
   release_removal.send(()).unwrap();
   resume.send(()).unwrap();
+  // The held step completes its P (3) with the event it fetched, though the index has since
+  // dropped it (serve does not recheck a step against the store, plan option (c)).
+  assert_eq!(
+    gate_recv(&mut active).await,
+    json!(["EVENT", "active", superseded])
+  );
   assert_eq!(
     gate_recv(&mut active).await,
     json!(["EVENT", "active", marker])
@@ -3223,11 +2946,6 @@ async fn search_rejects_ambiguous_content_types_and_accepts_one_charset() {
     let result = http_page_headers(fixture.addr, json!({"q":"starting"}), &headers).await;
     assert_eq!(result.0, expected);
   }
-}
-
-pub(crate) fn select(root: &Path, batch: u64) {
-  fs::write(root.join("NEXT"), format!("{batch}\n")).unwrap();
-  fs::rename(root.join("NEXT"), root.join("CURRENT")).unwrap();
 }
 
 pub(crate) fn event(text: &str, kind: u16, created_at: u64, tags: &[&[&str]]) -> Event {
@@ -3263,69 +2981,6 @@ pub(crate) fn signed(
       .to_byte_array(),
   );
   event
-}
-
-pub(crate) fn searcher(fields: &Fields, events: &[Event]) -> Searcher {
-  let index = Index::create_in_ram(fields.schema.clone());
-  write(fields, &index, 0, events.iter().cloned().zip(1..));
-  index.reader().unwrap().searcher()
-}
-
-pub(crate) fn published(
-  fields: &Fields,
-  root: &Path,
-  batch: u64,
-  events: impl IntoIterator<Item = (Event, u64)>,
-) -> Snapshot {
-  let folder = root.join(batch.to_string());
-  fs::create_dir(&folder).unwrap();
-  let index = Index::create_in_dir(&folder, Schema::clone(&fields.schema)).unwrap();
-  write(fields, &index, batch, events);
-  Snapshot::open(fields, root, batch, Instant::now()).unwrap()
-}
-
-fn write(
-  fields: &Fields,
-  index: &Index,
-  batch: u64,
-  events: impl IntoIterator<Item = (Event, u64)>,
-) {
-  let documents = events.into_iter().map(|(event, origin)| {
-    let indexed = IndexedEvent {
-      event,
-      sources: [Sensitive::new("test".into())].into(),
-      judge_version: 1,
-      annotations: Default::default(),
-    };
-    (fields.document(&indexed, origin, origin).unwrap(), origin)
-  });
-  write_documents(fields, index, batch, documents);
-}
-
-fn write_documents<D: tantivy::Document>(
-  fields: &Fields,
-  index: &Index,
-  batch: u64,
-  documents: impl IntoIterator<Item = (D, u64)>,
-) {
-  fields.register(index).unwrap();
-  let mut writer = index.writer_with_num_threads::<D>(1, 15_000_000).unwrap();
-  writer.set_merge_policy(Box::new(NoMergePolicy));
-  let mut max_seq = 0;
-  for (document, origin) in documents {
-    writer.add_document(document).unwrap();
-    max_seq = max_seq.max(origin);
-  }
-  let payload = CommitPayload {
-    batch,
-    max_seq,
-    store_id: Some("fixture".into()),
-    ..CommitPayload::default()
-  };
-  let mut commit = writer.prepare_commit().unwrap();
-  commit.set_payload(&serde_json::to_string(&payload).unwrap());
-  commit.commit().unwrap();
-  writer.wait_merging_threads().unwrap();
 }
 
 #[test]
@@ -3467,7 +3122,7 @@ async fn limits_codec_drops_unused_growth_after_close() {
   });
   let posted = event(&format!("paid {}", "\"".repeat(65_000)), 1, unix_now(), &[]);
   fixture.publish(2, [(posted, 2)]);
-  tokio::time::timeout(crate::generation::WORK, sending)
+  tokio::time::timeout(crate::view::WORK, sending)
     .await
     .unwrap()
     .unwrap();
@@ -3514,7 +3169,7 @@ async fn limits_codec_retains_charge_after_close() {
     "CLOSED"
   );
   drop(ws);
-  tokio::time::timeout(crate::generation::WORK, async {
+  tokio::time::timeout(crate::view::WORK, async {
     while metric(&fixture.scrape().await, gauge).unwrap_or_default() != 0.0 {
       tokio::task::yield_now().await;
     }
@@ -3539,12 +3194,16 @@ async fn limits_subscription_rejection_reasons() {
       json!(["REQ",id,{"search":"starting live:true","limit":0}]),
     )
     .await;
-    if id == "one" {
-      assert_eq!(reply, json!(["EOSE", "one"]));
-    } else {
+    assert_eq!(reply, json!(["EOSE", id]));
+    if id == "two" {
+      // over the connection's live slots: answered once, then closed with the reason
       assert_eq!(
-        reply,
-        json!(["CLOSED", "two", "error: connection subscription limit"])
+        gate_recv(&mut ws).await,
+        json!([
+          "CLOSED",
+          "two",
+          "live updates unavailable: connection subscription limit"
+        ])
       );
     }
   }
@@ -3579,20 +3238,26 @@ async fn limits_ip_subscription_boundary_and_replacement() {
   assert_eq!(gate_wire(&mut one, req("a")).await, json!(["EOSE", "a"]));
   assert_eq!(gate_wire(&mut one, req("b")).await, json!(["EOSE", "b"]));
   assert_eq!(gate_wire(&mut two, req("c")).await, json!(["EOSE", "c"]));
-  assert_eq!(
-    gate_wire(&mut two, req("d")).await,
-    json!(["CLOSED", "d", "error: client subscription limit"])
-  );
-  assert_eq!(
-    gate_wire(&mut one, req("d")).await,
-    json!(["CLOSED", "d", "error: client subscription limit"])
-  );
+  let ip_full = json!([
+    "CLOSED",
+    "d",
+    "live updates unavailable: client subscription limit"
+  ]);
+  assert_eq!(gate_wire(&mut two, req("d")).await, json!(["EOSE", "d"]));
+  assert_eq!(gate_recv(&mut two).await, ip_full);
+  assert_eq!(gate_wire(&mut one, req("d")).await, json!(["EOSE", "d"]));
+  assert_eq!(gate_recv(&mut one).await, ip_full);
   assert_eq!(gate_wire(&mut other, req("a")).await, json!(["EOSE", "a"]));
   assert_eq!(gate_wire(&mut other, req("b")).await, json!(["EOSE", "b"]));
   fixture.registered(5).await;
+  assert_eq!(gate_wire(&mut spare, req("a")).await, json!(["EOSE", "a"]));
   assert_eq!(
-    gate_wire(&mut spare, req("a")).await,
-    json!(["CLOSED", "a", "error: subscription limit"])
+    gate_recv(&mut spare).await,
+    json!([
+      "CLOSED",
+      "a",
+      "live updates unavailable: subscription limit"
+    ])
   );
   assert_eq!(gate_wire(&mut two, req("c")).await, json!(["EOSE", "c"]));
   fixture.registered(5).await;
@@ -3600,6 +3265,88 @@ async fn limits_ip_subscription_boundary_and_replacement() {
   drop(two);
   fixture.registered(4).await;
   assert_eq!(gate_wire(&mut spare, req("a")).await, json!(["EOSE", "a"]));
+}
+
+/// A search in newest order stays open after EOSE without any modifier, and its client ends it.
+#[tokio::test]
+async fn newest_order_stays_open_until_close() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+  use tokio_tungstenite::tungstenite::Message;
+
+  let fixture = GateFixture::new(ServeConfig::default()).await;
+  let mut ws = fixture.ws("192.0.2.1").await.unwrap();
+  for (id, search) in [("plain", "starting"), ("newest", "starting sort:newest")] {
+    assert_eq!(
+      gate_wire(&mut ws, json!(["REQ",id,{"search":search,"limit":0}])).await,
+      json!(["EOSE", id])
+    );
+  }
+  fixture.registered(2).await;
+  let item = event("starting fresh", 1, unix_now(), &[]);
+  fixture.publish(2, [(item.clone(), 2)]);
+  let mut got = [gate_recv(&mut ws).await, gate_recv(&mut ws).await];
+  got.sort_by_key(|m| m[1].as_str().unwrap().to_owned());
+  assert_eq!(
+    got,
+    [
+      json!(["EVENT", "newest", item]),
+      json!(["EVENT", "plain", item])
+    ]
+  );
+  ws.send(Message::text(r#"["CLOSE","plain"]"#))
+    .await
+    .unwrap();
+  fixture.registered(1).await;
+  // an older page (every filter ends in the past) cannot get new posts: one-time
+  let past = unix_now() - 60;
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ","older",{"search":"starting","until":past,"limit":0}])
+    )
+    .await,
+    json!(["EOSE", "older"])
+  );
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!([
+      "CLOSED",
+      "older",
+      "live updates only without an until in the past"
+    ])
+  );
+  assert_eq!(fixture.app.limits.reserved_live_subscriptions(), 1);
+  // one filter open towards the future keeps the REQ live
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ","mixed",{"search":"starting","until":past,"limit":0},{"search":"starting","until":past + 3600,"limit":0}])
+    )
+    .await,
+    json!(["EOSE", "mixed"])
+  );
+  fixture.registered(2).await;
+  assert_eq!(fixture.app.limits.reserved_live_subscriptions(), 2);
+  // replacing a live REQ by a past one frees its slot and registration
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ","mixed",{"search":"starting","until":past,"limit":0}])
+    )
+    .await,
+    json!(["EOSE", "mixed"])
+  );
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!([
+      "CLOSED",
+      "mixed",
+      "live updates only without an until in the past"
+    ])
+  );
+  fixture.registered(1).await;
+  assert_eq!(fixture.app.limits.reserved_live_subscriptions(), 1);
 }
 
 #[tokio::test]
@@ -3621,7 +3368,7 @@ async fn limits_empty_subscription_survives() {
   fixture.registered(1).await;
   let no_match = event("unrelated", 1, unix_now(), &[]);
   fixture.publish(2, [(no_match.clone(), 2)]);
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   ws.send(Message::Ping(vec![9].into())).await.unwrap();
   assert_eq!(
     ws.next().await.unwrap().unwrap(),
@@ -3682,14 +3429,18 @@ async fn s3r_once_completes_in_wire_order() {
   let mut socket = fixture.ws("192.0.2.1").await.unwrap();
   let first = gate_wire(
     &mut socket,
-    json!(["REQ", "once", {"search":"starting","live":true}]),
+    json!(["REQ", "once", {"search":"starting sort:relevance"}]),
   )
   .await;
   assert_eq!(first[0], "EVENT");
   assert_eq!(gate_recv(&mut socket).await, json!(["EOSE", "once"]));
   assert_eq!(
     gate_recv(&mut socket).await,
-    json!(["CLOSED", "once", "live updates require live:true"])
+    json!([
+      "CLOSED",
+      "once",
+      "live updates only in newest order without offset:"
+    ])
   );
   fixture.registered(0).await;
   assert_eq!(
@@ -3762,7 +3513,6 @@ async fn s3r_live_park_expiry_disconnects_without_closed() {
       (event("signal later", 1, unix_now(), &[]), 8),
     ],
   );
-  select(fixture.root.path(), 2);
   o1_wait_parked(&fixture).await;
   assert_eq!(
     gate_wire(
@@ -3910,7 +3660,7 @@ async fn s3r_initial_worker_unhealthy_closes_only_affected_req() {
 
 #[test]
 fn s3r_initial_blocking_queue_unhealthy_closes_only_the_queued_req() {
-  use crate::{generation::WORK, resources::INITIAL_WORKER_UNHEALTHY};
+  use crate::{resources::INITIAL_WORKER_UNHEALTHY, view::WORK};
   use futures_util::{SinkExt, StreamExt};
   use serde_json::{Value, json};
   use tokio::time::timeout;
@@ -4017,33 +3767,55 @@ async fn s3r_once_and_live_budgets_are_independent() {
     .await,
     json!(["EOSE", "live"]),
   );
+  // no live slot left: the newest-order search is still answered, once (`live:false` is ignored)
   assert_eq!(
     gate_wire(
       &mut socket,
-      json!(["REQ","over",{"search":"starting live:true","limit":0}])
+      json!(["REQ","over",{"search":"starting live:false","limit":0}])
     )
     .await,
-    json!(["CLOSED", "over", "error: subscription limit"]),
+    json!(["EOSE", "over"]),
+  );
+  assert_eq!(
+    gate_recv(&mut socket).await,
+    json!([
+      "CLOSED",
+      "over",
+      "live updates unavailable: subscription limit"
+    ]),
   );
   assert_eq!(
     gate_wire(
       &mut socket,
-      json!(["REQ","once",{"search":"starting live:false","limit":0}])
+      json!(["REQ","once",{"search":"starting sort:relevance","limit":0}])
     )
     .await,
     json!(["EOSE", "once"]),
   );
   assert_eq!(
     gate_recv(&mut socket).await,
-    json!(["CLOSED", "once", "live updates require live:true"]),
+    json!([
+      "CLOSED",
+      "once",
+      "live updates only in newest order without offset:"
+    ]),
   );
+  // one filter in relevance order makes the whole REQ one-time (no longer an error)
   assert_eq!(
     gate_wire(
       &mut socket,
-      json!(["REQ","mixed",{"search":"starting live:true"},{"search":"starting"}])
+      json!(["REQ","mixed",{"search":"starting live:true","limit":0},{"search":"starting sort:relevance","limit":0}])
     )
     .await,
-    json!(["CLOSED", "mixed", "invalid: inconsistent live setting"]),
+    json!(["EOSE", "mixed"]),
+  );
+  assert_eq!(
+    gate_recv(&mut socket).await,
+    json!([
+      "CLOSED",
+      "mixed",
+      "live updates only in newest order without offset:"
+    ]),
   );
   fixture.registered(1).await;
   let metrics = fixture.scrape().await;
@@ -4071,7 +3843,10 @@ async fn s3r_once_and_live_share_subscription_bytes() {
     .reserve_subscription(ip.parse().unwrap(), 65_536)
     .unwrap();
   let mut socket = fixture.ws(ip).await.unwrap();
-  for (id, search) in [("once", "starting"), ("live", "starting live:true")] {
+  for (id, search) in [
+    ("once", "starting sort:relevance"),
+    ("live", "starting live:true"),
+  ] {
     assert_eq!(
       gate_wire(&mut socket, json!(["REQ",id,{"search":search,"limit":0}])).await,
       json!(["CLOSED", id, "error: subscription memory limit"]),
@@ -4081,14 +3856,18 @@ async fn s3r_once_and_live_share_subscription_bytes() {
   assert_eq!(
     gate_wire(
       &mut socket,
-      json!(["REQ","once",{"search":"starting","limit":0}])
+      json!(["REQ","once",{"search":"starting sort:relevance","limit":0}])
     )
     .await,
     json!(["EOSE", "once"]),
   );
   assert_eq!(
     gate_recv(&mut socket).await,
-    json!(["CLOSED", "once", "live updates require live:true"])
+    json!([
+      "CLOSED",
+      "once",
+      "live updates only in newest order without offset:"
+    ])
   );
   assert_eq!(
     gate_wire(
@@ -4108,7 +3887,7 @@ async fn s3r_ws_resend_of_completed_once_is_bounded() {
   let fixture = GateFixture::new(ServeConfig::default()).await;
   let ip = "192.0.2.1";
   let mut socket = fixture.ws(ip).await.unwrap();
-  let request = json!(["REQ", "once", {"search":"starting","limit":0}]);
+  let request = json!(["REQ", "once", {"search":"starting sort:relevance","limit":0}]);
   let mut rate_limited = 0;
   for n in 0..34 {
     if n >= 28 {
@@ -4122,7 +3901,11 @@ async fn s3r_ws_resend_of_completed_once_is_bounded() {
     );
     assert_eq!(
       gate_recv(&mut socket).await,
-      json!(["CLOSED", "once", "live updates require live:true"]),
+      json!([
+        "CLOSED",
+        "once",
+        "live updates only in newest order without offset:"
+      ]),
     );
   }
   assert!(
@@ -4131,7 +3914,7 @@ async fn s3r_ws_resend_of_completed_once_is_bounded() {
   );
   let (status, _) = fixture.search("192.0.2.2").await;
   assert_eq!(status, 200);
-  tokio::time::timeout(crate::generation::WORK, async {
+  tokio::time::timeout(crate::view::WORK, async {
     while fixture.app.limits.initial_count() != 0 {
       tokio::task::yield_now().await;
     }
@@ -4158,7 +3941,7 @@ async fn s3r_close_after_eose_cancels_once_completion() {
   assert_eq!(
     gate_wire(
       &mut socket,
-      json!(["REQ","id",{"search":"starting","limit":0}])
+      json!(["REQ","id",{"search":"starting sort:relevance","limit":0}])
     )
     .await,
     json!(["EOSE", "id"]),
@@ -4186,7 +3969,7 @@ async fn s3r_close_after_eose_cancels_once_completion() {
 
 #[test]
 fn s3r_initial_blocking_queue_cancellation_preserves_other_reqs_on_the_socket() {
-  use crate::{generation::WORK, resources::INITIAL_WAIT_EXCEEDED};
+  use crate::{resources::INITIAL_WAIT_EXCEEDED, view::WORK};
   use serde_json::json;
   use tokio::time::timeout;
 
@@ -4235,14 +4018,18 @@ fn s3r_initial_blocking_queue_cancellation_preserves_other_reqs_on_the_socket() 
       assert_eq!(
         gate_wire(
           &mut socket,
-          json!(["REQ","new",{"search":"starting","limit":0}])
+          json!(["REQ","new",{"search":"starting sort:relevance","limit":0}])
         )
         .await,
         json!(["EOSE", "new"])
       );
       assert_eq!(
         gate_recv(&mut socket).await,
-        json!(["CLOSED", "new", "live updates require live:true"])
+        json!([
+          "CLOSED",
+          "new",
+          "live updates only in newest order without offset:"
+        ])
       );
       fixture.registered(1).await;
       timeout(WORK, async {
@@ -4264,7 +4051,7 @@ fn s3r_initial_blocking_queue_cancellation_preserves_other_reqs_on_the_socket() 
 
 #[tokio::test]
 async fn s3r_live_capacity_scrape_includes_replacement_credit() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::SinkExt;
   use serde_json::json;
   use tokio::{
@@ -4340,7 +4127,7 @@ async fn s3r_live_capacity_scrape_includes_replacement_credit() {
 
 #[tokio::test]
 async fn s3r_once_backpressure_releases_all_initial_slots_after_completion() {
-  use crate::{generation::WORK, resources::INITIAL_REQUESTS_PER_WS};
+  use crate::{resources::INITIAL_REQUESTS_PER_WS, view::WORK};
   use futures_util::SinkExt;
   use serde_json::json;
   use tokio::{
@@ -4358,7 +4145,7 @@ async fn s3r_once_backpressure_releases_all_initial_slots_after_completion() {
   let (reached, waiting) = oneshot::channel();
   let (resume, release) = oneshot::channel();
   *fixture.app.before_once_completion.lock().unwrap() = Some(Gate { reached, release });
-  let req = |id: &str| json!(["REQ",id,{"search":"starting","limit":0}]);
+  let req = |id: &str| json!(["REQ",id,{"search":"starting sort:relevance","limit":0}]);
   assert_eq!(gate_wire(&mut socket, req("0")).await, json!(["EOSE", "0"]));
   timeout(WORK, waiting).await.unwrap().unwrap();
   assert_eq!(fixture.app.limits.initial_count(), 1);
@@ -4419,7 +4206,11 @@ async fn s3r_once_backpressure_releases_all_initial_slots_after_completion() {
         0 => assert_eq!(reply, json!(["EOSE", id])),
         1 => assert_eq!(
           reply,
-          json!(["CLOSED", id, "live updates require live:true"])
+          json!([
+            "CLOSED",
+            id,
+            "live updates only in newest order without offset:"
+          ])
         ),
         _ => panic!("extra reply {reply:?}"),
       }
@@ -4441,13 +4232,17 @@ async fn s3r_once_backpressure_releases_all_initial_slots_after_completion() {
   );
   assert_eq!(
     gate_recv(&mut socket).await,
-    json!(["CLOSED", "again", "live updates require live:true"])
+    json!([
+      "CLOSED",
+      "again",
+      "live updates only in newest order without offset:"
+    ])
   );
 }
 
 #[tokio::test]
 async fn s3r_once_in_flight_at_adoption_creates_no_c10_target_or_park() {
-  use crate::generation::WORK;
+  use crate::view::WORK;
   use futures_util::SinkExt;
   use serde_json::json;
   use tokio::time::{sleep, timeout};
@@ -4468,7 +4263,7 @@ async fn s3r_once_in_flight_at_adoption_creates_no_c10_target_or_park() {
     .push_back(gate);
   socket
     .send(Message::text(
-      r#"["REQ","once",{"search":"starting","limit":0}]"#,
+      r#"["REQ","once",{"search":"starting sort:relevance","limit":0}]"#,
     ))
     .await
     .unwrap();
@@ -4483,7 +4278,6 @@ async fn s3r_once_in_flight_at_adoption_creates_no_c10_target_or_park() {
       (event("starting later", 1, now, &[]), 3),
     ],
   );
-  select(fixture.root.path(), 2);
   let scrape = timeout(WORK, async {
     loop {
       let scrape = fixture.scrape().await;
@@ -4518,7 +4312,11 @@ async fn s3r_once_in_flight_at_adoption_creates_no_c10_target_or_park() {
   assert_eq!(gate_recv(&mut socket).await, json!(["EOSE", "once"]));
   assert_eq!(
     gate_recv(&mut socket).await,
-    json!(["CLOSED", "once", "live updates require live:true"])
+    json!([
+      "CLOSED",
+      "once",
+      "live updates only in newest order without offset:"
+    ])
   );
 }
 
@@ -4575,7 +4373,7 @@ async fn s3r_live_park_close_waits_for_partially_flushed_event() {
   fixture.publish(2, [(large.clone(), 2)]);
   let mut tcp = socket.into_inner();
   let mut prefix = vec![0; 256];
-  timeout(crate::generation::WORK, tcp.read_exact(&mut prefix))
+  timeout(crate::view::WORK, tcp.read_exact(&mut prefix))
     .await
     .unwrap()
     .unwrap();
@@ -4593,7 +4391,6 @@ async fn s3r_live_park_close_waits_for_partially_flushed_event() {
       (event("signal later", 1, now, &[]), 8),
     ],
   );
-  select(fixture.root.path(), 3);
   timeout(Duration::from_secs(4), async {
     while fixture.app.metrics.ws_live_park_closed.get() == 0 {
       sleep(Duration::from_millis(10)).await;
@@ -4614,7 +4411,7 @@ async fn s3r_live_park_close_waits_for_partially_flushed_event() {
     serde_json::to_string(&expected).unwrap().len() as u64,
     length
   );
-  let next = timeout(crate::generation::WORK, socket.next())
+  let next = timeout(crate::view::WORK, socket.next())
     .await
     .unwrap()
     .unwrap()
@@ -4861,7 +4658,6 @@ fn web_required_mode_embeds_the_real_ui() {
 
 #[tokio::test]
 async fn web_public_origin_is_validated_at_startup() {
-  let root = tempfile::tempdir().unwrap();
   for origin in [
     "https://x.example/path",
     "ftp://x.example",
@@ -4872,7 +4668,7 @@ async fn web_public_origin_is_validated_at_startup() {
       public_origin: Some(origin.into()),
       ..ServeConfig::default()
     };
-    let result = crate::run_server(&config, &Default::default(), root.path(), None, 600).await;
+    let result = crate::run_server(&config, &Default::default()).await;
     assert!(result.is_err(), "{origin}");
   }
   let fixture = GateFixture::new(ServeConfig {
@@ -5019,10 +4815,7 @@ async fn s3r_shutdown_lets_an_in_flight_http_request_finish_and_refuses_new_conn
       ("Content-Type", "application/json"),
     ],
   ));
-  timeout(crate::generation::WORK, stopped)
-    .await
-    .unwrap()
-    .unwrap();
+  timeout(crate::view::WORK, stopped).await.unwrap().unwrap();
   let app = Arc::clone(&fixture.app);
   let draining = tokio::spawn(async move { crate::shutdown(&app, Duration::from_secs(10)).await });
   assert!(refused(fixture.addr).await, "HTTP stops accepting");
@@ -5030,13 +4823,10 @@ async fn s3r_shutdown_lets_an_in_flight_http_request_finish_and_refuses_new_conn
   sleep(Duration::from_millis(100)).await;
   assert!(!draining.is_finished(), "the drain waits for the request");
   release.send(()).unwrap();
-  let (status, body) = timeout(crate::generation::WORK, request)
-    .await
-    .unwrap()
-    .unwrap();
+  let (status, body) = timeout(crate::view::WORK, request).await.unwrap().unwrap();
   assert_eq!(status, 200, "the in-flight request completes: {body}");
   assert!(body["hits"].is_array());
-  timeout(crate::generation::WORK, draining)
+  timeout(crate::view::WORK, draining)
     .await
     .unwrap()
     .unwrap()
@@ -5077,7 +4867,7 @@ async fn s3r_shutdown_closes_every_websocket_with_1001_and_never_sends_closed() 
     .await
     .expect("clean drain");
   for (index, socket) in sockets.iter_mut().enumerate() {
-    let frame = timeout(crate::generation::WORK, socket.next())
+    let frame = timeout(crate::view::WORK, socket.next())
       .await
       .unwrap_or_else(|_| panic!("socket {index} got no frame"))
       .unwrap()
@@ -5150,10 +4940,7 @@ async fn s3r_shutdown_beyond_the_bound_reports_a_fixed_reason_and_an_error() {
       ("Content-Type", "application/json"),
     ],
   ));
-  timeout(crate::generation::WORK, stopped)
-    .await
-    .unwrap()
-    .unwrap();
+  timeout(crate::view::WORK, stopped).await.unwrap().unwrap();
   let started = Instant::now();
   let error = crate::shutdown(&fixture.app, Duration::from_millis(300))
     .await
@@ -5179,7 +4966,11 @@ async fn once_ids(ws: &mut GateClient, sub: &str, search: &str, limit: u64) -> V
   assert_eq!(reply, json!(["EOSE", sub]), "{search}");
   assert_eq!(
     gate_recv(ws).await,
-    json!(["CLOSED", sub, "live updates require live:true"])
+    json!([
+      "CLOSED",
+      sub,
+      "live updates only in newest order without offset:"
+    ])
   );
   ids
 }
@@ -5197,7 +4988,7 @@ async fn v3_http_takes_a_nip01_filter_and_binds_its_cursor_to_it() {
   events.push((event("filtered reply", 1111, now - 10, &[]), 7));
   events.push((event("filtered reply two", 1111, now - 11, &[]), 8));
   fixture.publish(2, events.clone());
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   let post = |body: serde_json::Value| {
     http_page_headers(
       fixture.addr,
@@ -5296,9 +5087,9 @@ async fn v3_offset_pages_a_req_and_count_answers_search_filters() {
     .map(|n| (event(&format!("paged sample {n}"), 1, now - n, &[]), 2 + n))
     .collect();
   fixture.publish(2, events.clone());
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   let mut ws = fixture.ws("192.0.2.1").await.unwrap();
-  let all = once_ids(&mut ws, "all", "paged", 5).await;
+  let all = once_ids(&mut ws, "all", "paged sort:relevance", 5).await;
   assert_eq!(all.len(), 5);
   assert_eq!(
     once_ids(&mut ws, "page", "paged offset:2", 2).await,
@@ -5314,17 +5105,10 @@ async fn v3_offset_pages_a_req_and_count_answers_search_filters() {
       .await
       .is_empty()
   );
+  // the abolished live:true is ignored: an offset: page in newest order is still one-time
   assert_eq!(
-    gate_wire(
-      &mut ws,
-      json!(["REQ", "live", {"search": "paged offset:2 live:true", "limit": 2}])
-    )
-    .await,
-    json!([
-      "CLOSED",
-      "live",
-      "invalid: offset: is a page of the first results, not with live:true"
-    ])
+    once_ids(&mut ws, "live", "paged offset:2 live:true", 2).await,
+    all[2..4]
   );
   // NIP-45 COUNT: approximate, the union of the filters, no subscription held
   assert_eq!(
@@ -5473,7 +5257,7 @@ impl FakeRelay {
 
   /// Waits until the relay has received `n` messages in all.
   async fn wait_messages(&self, n: usize) -> Vec<(usize, String)> {
-    tokio::time::timeout(crate::generation::WORK, async {
+    tokio::time::timeout(crate::view::WORK, async {
       loop {
         let messages = self.messages();
         if messages.len() >= n {
@@ -5500,7 +5284,7 @@ async fn entrance_with(config: ServeConfig) -> GateFixture {
   let fixture = GateFixture::new(config).await;
   let now = unix_now();
   fixture.publish(2, [(event("entrance sample", 1, now, &[]), 2)]);
-  wait_for_batch(&fixture.app.generations, 2).await;
+  wait_for_batch(&fixture.app, 2).await;
   fixture
 }
 
@@ -5512,7 +5296,12 @@ async fn v3_entrance_answers_search_and_relays_the_rest_per_client() {
   let fixture = entrance(&relay.url, 64).await;
   let mut ws = fixture.ws("192.0.2.9").await.unwrap();
   // search stays with Argus: no upstream connection yet
-  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+  assert_eq!(
+    once_ids(&mut ws, "s", "entrance sort:relevance", 5)
+      .await
+      .len(),
+    1
+  );
   assert!(relay.forwarded.lock().unwrap().is_empty());
   // a REQ without search opens the client's own upstream connection
   assert_eq!(
@@ -5558,7 +5347,12 @@ async fn v3_entrance_answers_search_and_relays_the_rest_per_client() {
   );
   // a search REQ with the id of an upstream subscription takes it over: the upstream one is
   // closed and its late frames are dropped
-  assert_eq!(once_ids(&mut ws, "p", "entrance", 5).await.len(), 1);
+  assert_eq!(
+    once_ids(&mut ws, "p", "entrance sort:relevance", 5)
+      .await
+      .len(),
+    1
+  );
   // upstream, the subscription has Argus's own id
   let messages = relay.wait_messages(5).await;
   assert_eq!(messages[0].1, r#"["REQ","r1",{"kinds":[1],"limit":1}]"#);
@@ -5635,7 +5429,7 @@ async fn v3_entrance_answers_search_and_relays_the_rest_per_client() {
   assert_eq!(gate_recv(&mut other).await, json!(["NOTICE", "marker"]));
   // and a live post for that search is not delivered any more
   fixture.publish(3, [(event("entrance later", 1, unix_now(), &[]), 3)]);
-  wait_for_batch(&fixture.app.generations, 3).await;
+  wait_for_batch(&fixture.app, 3).await;
   relay
     .push
     .send(Some(json!(["NOTICE", "marker2"]).to_string()))
@@ -5662,7 +5456,12 @@ async fn v3_entrance_keeps_search_when_the_relay_is_down_or_lost() {
     gate_wire(&mut ws, json!(["EVENT", {"id": "e1", "kind": 1}])).await,
     json!(["OK", "e1", false, "error: relay unavailable"])
   );
-  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+  assert_eq!(
+    once_ids(&mut ws, "s", "entrance sort:relevance", 5)
+      .await
+      .len(),
+    1
+  );
   drop(ws);
   drop(fixture);
 
@@ -5863,7 +5662,12 @@ async fn v3_entrance_passes_large_messages_and_survives_an_oversized_one() {
     gate_recv(&mut ws).await,
     json!(["CLOSED", "p", "error: relay message too large"])
   );
-  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+  assert_eq!(
+    once_ids(&mut ws, "s", "entrance sort:relevance", 5)
+      .await
+      .len(),
+    1
+  );
 }
 
 /// A client that replays its follow-list REQs (tens of KiB each) while the relay restarts gets
@@ -5936,7 +5740,7 @@ async fn v3_entrance_shares_upstream_connections_per_address() {
   );
   // the share comes back with the connection
   drop(first);
-  tokio::time::timeout(crate::generation::WORK, async {
+  tokio::time::timeout(crate::view::WORK, async {
     loop {
       tokio::time::sleep(Duration::from_millis(50)).await;
       if gate_wire(&mut second, json!(["REQ", "q", {"kinds": [1]}])).await
@@ -6097,7 +5901,7 @@ async fn v3_entrance_keeps_the_slot_of_a_client_after_an_oversized_message() {
   assert_eq!(gate_recv(&mut first).await, json!(["EOSE", "p"]));
   // and gives it back when it closes
   drop(first);
-  tokio::time::timeout(crate::generation::WORK, async {
+  tokio::time::timeout(crate::view::WORK, async {
     loop {
       tokio::time::sleep(Duration::from_millis(50)).await;
       if gate_wire(&mut other, json!(["REQ", "q", {"kinds": [1]}])).await

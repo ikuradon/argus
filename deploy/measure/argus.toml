@@ -2,8 +2,6 @@ data_dir = "/var/lib/argus"
 spool_dir = "/var/lib/argus/spool"
 backup_dir = "/var/backups/argus"
 denylist = "/etc/argus-policy/denylist.json"
-signal_socket = "/run/argus/generation.sock"
-snapshot_retention_seconds = 600
 monthly_night_utc = [17, 20]                 # 02:00–05:00 JST
 backfill_threads = 1
 # At least the relay's maxWebsocketPayloadSize (this value is an example). The size policy applies to every kind except 5; a deletion

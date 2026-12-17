@@ -69,6 +69,14 @@ export function showCode(code: string | undefined, status: number): Shown {
 }
 
 /** Relay CLOSED reasons -> classes (relay.ts). Unknown reasons are not shown verbatim. */
+/** The search was answered but the server could not keep it open for new posts. */
+export const UNAVAILABLE_TEXT: Record<'limit' | 'behind', string> = {
+  limit:
+    'リアルタイムの枠がいっぱいのため、新着は受け取れません。結果は表示済みです。しばらくしてから再度検索してください。',
+  behind:
+    'サーバの索引が遅れているため、新着は受け取れません。結果は表示済みです。しばらくしてから再度検索してください。'
+};
+
 export const CLOSED_TEXT: Record<string, string> = {
   limit: 'リアルタイムの枠がいっぱいです。しばらくしてから再度お試しください。',
   invalid: 'リアルタイムの指定を受け付けられませんでした（画面の不具合の可能性があります）。',

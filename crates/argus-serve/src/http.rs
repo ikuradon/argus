@@ -28,10 +28,10 @@ use tokio_tungstenite::tungstenite::handshake::server::create_response;
 
 use crate::{
   Failure, Result, Server, api,
-  generation::WORK,
   input::{body_bytes, check_length, preflight},
   metrics::{Metrics, SearchTiming},
   resources::{Connection, Endpoint, HTTP_PAGE_CLASS_BYTES, SUBSCRIPTION_BYTES, WS_OUTPUT_BYTES},
+  view::WORK,
   web, ws,
 };
 
@@ -271,11 +271,7 @@ async fn serve_connection(
   if let Ok(Some(Ok(()))) = finished
     && let Some(timing) = timing.into_inner().unwrap()
   {
-    let batch = server
-      .generations
-      .selected(Instant::now())
-      .ok()
-      .map(|s| s.generation.batch);
+    let batch = server.views.selected().ok().map(|view| view.batch);
     server.metrics.record_search(timing, batch);
   }
 }
@@ -589,28 +585,11 @@ pub(crate) async fn metrics(listener: TcpListener, server: Arc<Server>) -> anyho
             .metrics
             .initial_worker_stuck
             .set(initial.stuck_count() as i64);
-          let active = server.generations.selected(Instant::now()).ok();
           server.live.observe_park_age();
           server
             .metrics
-            .reader_available
-            .set(i64::from(active.is_some()));
-          server
-            .metrics
-            .seq
-            .set(active.map_or(0, |snapshot| snapshot.max_seq.min(i64::MAX as u64) as i64));
-          server.metrics.reader_age.set(
-            server
-              .generations
-              .oldest_reader_age()
-              .map_or(0.0, |age| age.as_secs_f64()),
-          );
-          server.metrics.reload_failure.set(
-            server
-              .generations
-              .reload_failure_age()
-              .map_or(0.0, |age| age.as_secs_f64()),
-          );
+            .search_available
+            .set(i64::from(server.views.available()));
           let http_first =
             HTTP_PAGE_CLASS_BYTES - server.limits.http_first_output.available_permits();
           let http_cursor =
@@ -768,10 +747,10 @@ fn json_content(headers: &hyper::HeaderMap) -> bool {
     })
 }
 
-const NIP11_DESCRIPTION: &str = "Read-only Nostr relay. Search is required in every REQ filter. Only live:true keeps subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
+const NIP11_DESCRIPTION: &str = "Read-only Nostr relay. Search is required in every REQ filter. A search in newest order (the default sort) keeps its subscription open after EOSE until CLOSE; relevance order, offset: pages and filters that all end with an until in the past end with CLOSED after EOSE; any CLOSED reason starting with \"live updates \" follows EOSE and means the search is complete. live:true is accepted and ignored. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
 
 /// With an upstream relay (v3 §6) Argus is the entrance, not a read-only relay.
-const NIP11_ENTRANCE: &str = "Nostr relay entrance. REQ and COUNT whose filters all carry search are answered by Argus (NIP-50); every other message, including EVENT, AUTH and REQ without search, is passed to the relay behind it. Search and other filters cannot be mixed in one REQ. The limitation figures describe search; passed messages follow the relay behind it, with at most max_subscriptions of its subscriptions per connection. Only live:true keeps search subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
+const NIP11_ENTRANCE: &str = "Nostr relay entrance. REQ and COUNT whose filters all carry search are answered by Argus (NIP-50); every other message, including EVENT, AUTH and REQ without search, is passed to the relay behind it. Search and other filters cannot be mixed in one REQ. The limitation figures describe search; passed messages follow the relay behind it, with at most max_subscriptions of its subscriptions per connection. A search in newest order (the default sort) keeps its subscription open after EOSE until CLOSE; relevance order, offset: pages and filters that all end with an until in the past end with CLOSED after EOSE; any CLOSED reason starting with \"live updates \" follows EOSE and means the search is complete. live:true is accepted and ignored. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
 
 fn nip11(server: &Server) -> Reply {
   let config = &server.limits.config;
@@ -780,13 +759,9 @@ fn nip11(server: &Server) -> Reply {
   } else {
     NIP11_DESCRIPTION
   };
-  let description = if server.os.is_some() {
-    format!(
-      "{base} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
-    )
-  } else {
-    base.to_owned()
-  };
+  let description = format!(
+    "{base} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
+  );
   // one figure a client can rely on for either side
   let max_subscriptions = if server.upstream.is_some() {
     config
@@ -806,7 +781,7 @@ fn nip11(server: &Server) -> Reply {
           "max_subscriptions": max_subscriptions,
           "max_total_subscriptions": config.max_total_subscriptions,
           "max_subscriptions_per_ip": server.limits.subscriptions_per_ip,
-          "search_live_opt_in": true,
+          "search_live_opt_in": false,
           "search_live_access": config.live_access,
           "subscription_memory_per_ip": config.subscription_memory_per_ip,
           "max_filters": config.max_filters,

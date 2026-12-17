@@ -4,7 +4,7 @@
 //! (Schema 1 stored kind 5 originals and resolved them as known; schema 2 has no
 //! original to resolve, so the known IDs here are posts.)
 
-use std::{cell::Cell, time::Duration};
+use std::cell::Cell;
 
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_obs::Metrics;
@@ -51,8 +51,6 @@ fn writer_with_posts(root: &std::path::Path, source: &SourceId) -> (Box<Writer>,
     Options {
       root: root.join("data"),
       backup: root.join("backup"),
-      signal: root.join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,

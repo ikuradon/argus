@@ -1,13 +1,13 @@
-//! The OpenSearch backend (`search_backend = "opensearch"`, docs/api.md).
+//! Searches and live subscriptions on OpenSearch (docs/api.md).
 //!
-//! - Searches go to OpenSearch, bounded to `origin_seq <= P` where P is the smaller of the mirror's
-//!   published `max_seq` and serve's own snapshot. Each hit is rechecked in serve's pinned tantivy
-//!   generation (alive, visible, NIP-01 wire filter, raw); a dropped hit is consumed and the search
-//!   continues with `search_after`, at most [`MAX_EXTRA_PAGES`] more pages, then answers with what
-//!   it has. Drops are never an error.
+//! - Searches are bounded to `origin_seq <= P`, P the mirror state's `max_seq` ([`crate::view`]).
+//!   Each hit carries its event (`_source`); serve checks it is visible now (NIP-40) and matches
+//!   the NIP-01 wire filter. A dropped hit is consumed and the search continues with
+//!   `search_after`, at most [`MAX_EXTRA_PAGES`] more pages, then answers with what it has. Drops
+//!   are never an error.
 //! - Live subscriptions start at P. Their word/quote leaves are stored in the percolator index
 //!   ([`LeafRegistry`]); each live step percolates the step's documents once and feeds the leaf
-//!   truth into the subscription's tree.
+//!   truth into the subscription's tree ([`argus_os::eval::LiveQuery`]).
 
 use std::{
   collections::{HashMap, HashSet},
@@ -18,21 +18,19 @@ use std::{
   time::{Duration, Instant},
 };
 
-use argus_index::Fields;
-use argus_nostr::{Event, EventId, Filter};
-use argus_os::{Client, Error as OsError, LeafId, MirrorState, Pit, SearchHit, Sort, TextLeaf};
-use tantivy::{DocAddress, DocSet, TERMINATED, Term, schema::IndexRecordOption};
+use argus_nostr::{EventId, Filter};
+use argus_os::{Error as OsError, LeafId, Pit, SearchHit, Sort, TextLeaf};
 use tokio::sync::{Notify, RwLock};
 
+pub(crate) use crate::view::SEARCH_UNAVAILABLE;
 use crate::{
   Failure, Result,
-  generation::Snapshot,
+  index::Index,
   metrics::Metrics,
-  search::{Admission, Budget, read, visible},
+  search::{Admission, visible},
+  view::{CURSOR, WORK},
 };
 
-pub(crate) const SEARCH_UNAVAILABLE: Failure =
-  Failure::new(503, "search_unavailable", "error: search unavailable");
 pub(crate) const INDEX_BEHIND: Failure =
   Failure::new(503, "search_index_behind", "error: search index behind");
 const EMPTY_LEAF: Failure =
@@ -41,12 +39,11 @@ const EMPTY_LEAF: Failure =
 /// Pages fetched after the first one when rechecks drop hits.
 pub(crate) const MAX_EXTRA_PAGES: usize = 3;
 /// How long a relevance PIT is kept between pages (the cursor lifetime).
-pub(crate) const PIT_KEEP_ALIVE: Duration = crate::generation::CURSOR;
+pub(crate) const PIT_KEEP_ALIVE: Duration = CURSOR;
 /// PITs serve keeps open at once, in use by a request or kept for a cursor (OpenSearch allows
 /// 1000, deploy/opensearch/opensearch.yml). Past it the oldest kept one is closed (its cursor gets
 /// `cursor_expired`); when every one is in use, a new relevance search is unavailable.
 pub(crate) const MAX_OPEN_PITS: usize = 512;
-const STATE_POLL: Duration = Duration::from_secs(1);
 /// Documents per percolate request; a larger live step is split.
 pub(crate) const PERCOLATE_CHUNK: usize = 32;
 /// Content bytes per percolate request; a larger document goes alone.
@@ -59,37 +56,8 @@ pub(crate) fn page_size(limit: usize) -> usize {
   (2 * limit).max(20)
 }
 
-/// What a search may be bounded to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Bound {
-  /// P: `origin_seq <= P`. None when the mirror state is unknown or belongs to another store; a
-  /// one-shot search then runs unbounded (the recheck still holds) and a live REQ is refused.
-  pub p: Option<u64>,
-  /// The mirror is behind (see [`Lag`]), or its state is unknown or another store's.
-  pub behind: bool,
-}
-
-/// When the mirror counts as behind: serve's generation is past P, and the mirror's last state
-/// write is older than `seconds` (a state without `updated_at` counts as old) or P trails serve
-/// by more than `seq` sequence numbers. Both are read from the state, so a restarted serve sees
-/// a dead mirror at once.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Lag {
-  pub seconds: u64,
-  pub seq: u64,
-}
-
-impl Lag {
-  fn behind(&self, state: &MirrorState, p: u64, max_seq: u64, now: u64) -> bool {
-    let stale = state.updated_at == 0 || now.saturating_sub(state.updated_at) > self.seconds;
-    max_seq > p && (stale || max_seq - p > self.seq)
-  }
-}
-
 pub(crate) struct OsBackend {
-  pub client: Client,
-  state: Mutex<Option<MirrorState>>,
-  lag: Lag,
+  pub index: Index,
   pub leaves: LeafRegistry,
   pits: Mutex<Pits>,
   /// [`MAX_OPEN_PITS`]; tests lower it.
@@ -154,7 +122,7 @@ impl PitLease {
 
   /// Hand the PIT to the next cursor: it stays open as long as a cursor can live.
   pub fn keep(mut self) {
-    let until = Instant::now() + crate::generation::CURSOR + crate::generation::CURSOR;
+    let until = Instant::now() + CURSOR + CURSOR;
     if let Some(pit) = self.os.pits.lock().unwrap().open.get_mut(&self.reference) {
       pit.kept_until = Some(until);
     }
@@ -172,12 +140,10 @@ impl Drop for PitLease {
 }
 
 impl OsBackend {
-  pub fn new(client: Client, lag: Lag, metrics: Arc<Metrics>) -> Self {
+  pub fn new(index: Index, metrics: Arc<Metrics>) -> Self {
     Self {
-      leaves: LeafRegistry::new(client.clone(), metrics.os_rejected_documents.clone()),
-      client,
-      state: Mutex::new(None),
-      lag,
+      leaves: LeafRegistry::new(index.clone(), metrics.os_rejected_documents.clone()),
+      index,
       pits: Mutex::default(),
       pit_cap: MAX_OPEN_PITS.into(),
       metrics,
@@ -193,47 +159,9 @@ impl OsBackend {
     SEARCH_UNAVAILABLE
   }
 
-  /// P for `snapshot`, and whether the mirror is behind at `now` (Unix seconds).
-  pub fn bound(&self, snapshot: &Snapshot, now: u64) -> Bound {
-    let bound = match &*self.state.lock().unwrap() {
-      Some(state) if snapshot.generation.store_id.as_deref() == Some(state.store_id.as_str()) => {
-        let p = state.max_seq.min(snapshot.max_seq);
-        Bound {
-          p: Some(p),
-          behind: self.lag.behind(state, p, snapshot.max_seq, now),
-        }
-      }
-      _ => Bound {
-        p: None,
-        behind: true,
-      },
-    };
-    self.metrics.mirror_behind.set(i64::from(bound.behind));
-    bound
-  }
-
-  #[cfg(test)]
-  pub fn set_state_for_test(&self, state: Option<MirrorState>) {
-    *self.state.lock().unwrap() = state;
-  }
-
-  /// Poll the mirror state every second.
-  pub async fn run(&self) {
-    let mut poll = tokio::time::interval(STATE_POLL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-      poll.tick().await;
-      match self.client.get_state().await {
-        Ok(state) => *self.state.lock().unwrap() = state,
-        // Keep the last state: a search fails on its own when OpenSearch is down.
-        Err(error) => self.error(error_kind(&error)),
-      }
-    }
-  }
-
-  /// The empty-leaf check of a translated query (the tantivy path's `empty_analysis`).
+  /// The empty-leaf check of a translated query (`empty_analysis`).
   pub async fn check_leaves(&self, leaves: &[TextLeaf]) -> Result<()> {
-    match self.client.find_empty_leaf(leaves).await {
+    match self.index.find_empty_leaf(leaves).await {
       Ok(None) => Ok(()),
       Ok(Some(leaf)) => Err(EMPTY_LEAF.at(leaf.span)),
       Err(error) => Err(self.os_failure(&error)),
@@ -256,7 +184,7 @@ impl OsBackend {
       body["from"] = from.into();
     }
     let index = pit.is_none().then_some(argus_os::mapping::EVENTS_ALIAS);
-    let response = self.client.search(index, &body).await?;
+    let response = self.index.search(index, &body).await?;
     Ok(Page {
       exhausted: response.hits.len() < size,
       hits: response.hits,
@@ -265,8 +193,7 @@ impl OsBackend {
   }
 
   /// NIP-45 COUNT: documents of the event alias any of `translations` matches. OpenSearch counts
-  /// what the index holds; hits the selected generation would drop on recheck (expired, deleted,
-  /// not yet published) are included, so the answer is approximate.
+  /// what the index holds, so the answer is approximate.
   pub async fn count(
     &self,
     translations: &[argus_os::Translation],
@@ -276,7 +203,7 @@ impl OsBackend {
       "minimum_should_match": 1,
     }});
     self
-      .client
+      .index
       .count(argus_os::mapping::EVENTS_ALIAS, &query)
       .await
   }
@@ -298,7 +225,7 @@ impl OsBackend {
           id,
           keep_alive: PIT_KEEP_ALIVE,
         };
-        if let Err(error) = this.client.close_pit(&pit).await {
+        if let Err(error) = this.index.close_pit(&pit).await {
           this.error(error_kind(&error));
         }
       });
@@ -337,7 +264,7 @@ impl OsBackend {
     };
     let pit = within(end, async {
       self
-        .client
+        .index
         .open_pit(argus_os::mapping::EVENTS_ALIAS, PIT_KEEP_ALIVE)
         .await
         .map_err(|error| self.os_failure(&error))
@@ -405,10 +332,9 @@ pub(crate) fn error_kind(error: &OsError) -> &'static str {
   }
 }
 
-/// The request's budget (deadline, lease or raw bytes) ran out during the recheck, or the request
-/// ran out of time waiting for a worker to run it: on the OpenSearch path that is
-/// `search_unavailable`, not `query_too_expensive` (the recheck's cost does not depend on the
-/// query's matches).
+/// The request's budget ran out, or the request ran out of time waiting for a worker: on
+/// OpenSearch that is `search_unavailable`, not `query_too_expensive` (checking hits costs the
+/// same whatever the query).
 pub(crate) fn unavailable_when_spent(error: Failure) -> Failure {
   if error.code == Failure::EXPENSIVE.code {
     SEARCH_UNAVAILABLE
@@ -417,60 +343,19 @@ pub(crate) fn unavailable_when_spent(error: Failure) -> Failure {
   }
 }
 
-/// The tantivy address and `origin_seq` of each id's live document in `snapshot`.
-pub(crate) fn resolve(
-  fields: &Fields,
-  snapshot: &Snapshot,
-  ids: &[EventId],
-  budget: &Budget,
-) -> Result<Vec<Option<(DocAddress, u64)>>> {
-  let mut found = vec![None; ids.len()];
-  for (ord, segment) in snapshot.searcher.segment_readers().iter().enumerate() {
-    budget.check().map_err(unavailable_when_spent)?;
-    let index = read(segment.inverted_index(fields.id))?;
-    let origins = read(segment.fast_fields().u64("origin_seq"))?;
-    for (id, slot) in ids.iter().zip(&mut found) {
-      if slot.is_some() {
-        continue;
-      }
-      let term = Term::from_field_bytes(fields.id, id.as_bytes());
-      let Some(mut docs) = read(index.read_postings(&term, IndexRecordOption::Basic))? else {
-        continue;
-      };
-      while docs.doc() != TERMINATED {
-        let doc = docs.doc();
-        if !segment.is_deleted(doc) {
-          let origin = origins.first(doc).ok_or(Failure::UNAVAILABLE)?;
-          *slot = Some((DocAddress::new(ord as u32, doc), origin));
-          break;
-        }
-        docs.advance();
-      }
-    }
-  }
-  Ok(found)
-}
-
-/// The recheck of one hit: alive in `snapshot`, visible at `now` and matching the wire filter.
-pub(crate) fn recheck(
-  fields: &Fields,
-  snapshot: &Snapshot,
-  id: EventId,
-  found: Option<(DocAddress, u64)>,
-  wire: &Filter,
-  now: u64,
-  budget: &mut Budget,
-) -> Result<Option<(Admission, Event)>> {
-  let Some((address, origin)) = found else {
-    return Ok(None);
+/// The check of one hit: its event (from `_source`) is visible at `now` and matches the wire
+/// filter. A hit without an event (an index without `_source`) is unavailable.
+pub(crate) fn admit(hit: &SearchHit, wire: &Filter, now: u64) -> Result<Option<Admission>> {
+  let (Some(event), Some(origin)) = (&hit.event, hit.origin_seq) else {
+    return Err(SEARCH_UNAVAILABLE);
   };
-  let event = budget
-    .stored(fields, &snapshot.searcher, address)
-    .map_err(unavailable_when_spent)?;
-  if event.id != id {
-    return Err(Failure::UNAVAILABLE);
+  if event.id != hit.id {
+    return Err(SEARCH_UNAVAILABLE);
   }
-  Ok((visible(&event, now) && wire.matches(&event)).then_some((Admission { id, origin }, event)))
+  if !(visible(event, now) && wire.matches(event)) {
+    return Ok(None);
+  }
+  Admission::new(event, origin).map(Some)
 }
 
 /// The outcome of walking fetched hits in order.
@@ -515,7 +400,7 @@ pub(crate) fn select<T>(
 /// Stores and deletes hold `io` for writing; a percolate holds it for reading, so the number of
 /// stored leaves it asks for (`stored + 1` with the sentinel) is exact for the request.
 pub(crate) struct LeafRegistry {
-  client: Client,
+  index: Index,
   io: RwLock<()>,
   /// One registration flush at a time: it stores every pending leaf in one bulk, and the
   /// registrations queued behind it find their leaves stored (or its failure) without a bulk.
@@ -533,8 +418,8 @@ pub(crate) struct LeafRegistry {
 }
 
 /// The longest a live step waits for abandoned percolates (see [`LeafRegistry::drain`]): a step's
-/// work bound, as its generation lease.
-const DRAIN_MAX: Duration = crate::generation::WORK;
+/// work bound.
+const DRAIN_MAX: Duration = WORK;
 
 /// How often [`LeafRegistry::drain`] asks whether abandoned percolates still run.
 const DRAIN_POLL: Duration = Duration::from_millis(250);
@@ -593,9 +478,8 @@ struct Leaves {
 const PERCOLATE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Per event id, the leaves its document matched, least recently used first out. A live step
-/// discarded because the generation moved on (percolating took longer than the generation
-/// interval) is retried in the next generation; the retry percolates only documents not cached,
-/// so it is cheap and the step completes.
+/// that failed (a percolate timeout shrinks it) is retried; the retry percolates only documents
+/// not cached, so it is cheap and the step completes.
 #[derive(Default)]
 struct PercolateCache {
   rows: HashMap<EventId, (u64, Arc<[LeafId]>)>,
@@ -692,9 +576,9 @@ impl Drop for LeafGuard {
 }
 
 impl LeafRegistry {
-  fn new(client: Client, rejected: prometheus::IntCounter) -> Self {
+  fn new(index: Index, rejected: prometheus::IntCounter) -> Self {
     Self {
-      client,
+      index,
       io: RwLock::new(()),
       flush: tokio::sync::Mutex::new(()),
       state: Mutex::default(),
@@ -708,7 +592,8 @@ impl LeafRegistry {
 
   /// After a percolate request was given up, wait until OpenSearch runs no more percolates than
   /// this process has in flight. An abandoned percolate is not stopped by its cancellation (see
-  /// [`Client::percolates_running`]): sending more while it runs only lengthens the search queue,
+  /// [`argus_os::Client::percolates_running`]): sending more while it runs only lengthens the
+  /// search queue,
   /// so every later request times out too and live never catches up on a slow cluster. The wait
   /// ends at `deadline`: the step then sends nothing and fails with [`OsError::Timeout`], which
   /// live counts as a percolate timeout (the step shrinks, and at one document parks). When the
@@ -719,7 +604,7 @@ impl LeafRegistry {
       if self.drained.load(Ordering::Acquire) >= abandoned {
         return Ok(());
       }
-      match self.client.percolates_running().await {
+      match self.index.percolates_running().await {
         Ok(running) if running > self.in_flight.load(Ordering::Acquire) => {
           if Instant::now() + DRAIN_POLL >= deadline {
             return Err(OsError::Timeout);
@@ -767,7 +652,7 @@ impl LeafRegistry {
   async fn sync(&self) -> std::result::Result<(), OsError> {
     let ready = self.state.lock().unwrap().sentinel.is_some();
     if !ready {
-      let live = self.client.reset_live().await?;
+      let live = self.index.reset_live().await?;
       let mut state = self.state.lock().unwrap();
       state.entries.retain(|_, entry| entry.references > 0);
       for entry in state.entries.values_mut() {
@@ -798,7 +683,7 @@ impl LeafRegistry {
           state.bulks += 1;
         }
       }
-      if let Err(error) = self.client.put_leaves(&pending).await {
+      if let Err(error) = self.index.put_leaves(&pending).await {
         if error.is_live_index_lost() {
           self.invalidate();
         }
@@ -966,7 +851,7 @@ impl LeafRegistry {
   ) -> std::result::Result<Vec<(EventId, Arc<[LeafId]>)>, OsError> {
     let documents: Vec<_> = part.iter().map(|(_, document)| document.clone()).collect();
     let flight = Flight::start(self);
-    let percolation = self.client.percolate(&documents, stored, sentinel).await;
+    let percolation = self.index.percolate(&documents, stored, sentinel).await;
     flight.answered(&percolation);
     Ok(
       part
@@ -1003,7 +888,7 @@ impl LeafRegistry {
         .filter(|(_, written)| *written)
         .map(|(id, _)| id.clone())
         .collect();
-      if !written.is_empty() && self.client.delete_leaves(&written).await.is_err() {
+      if !written.is_empty() && self.index.delete_leaves(&written).await.is_err() {
         // The index may now hold more leaves than counted: reset it before the next percolate.
         self.invalidate();
       }
@@ -1135,14 +1020,9 @@ pub(crate) fn slot_rows(percolation: argus_os::Percolation, slots: usize) -> Vec
 /// Per leaf, the ids of the step documents it matches.
 pub(crate) type LeafTruth = HashMap<LeafId, HashSet<EventId>>;
 
-/// The background work of the backend: the mirror state poll and the leaf collector.
-pub(crate) async fn run(os: Option<&OsBackend>) {
-  match os {
-    Some(os) => {
-      tokio::join!(os.run(), os.leaves.collect());
-    }
-    None => std::future::pending().await,
-  }
+/// The background work of the backend: the leaf collector.
+pub(crate) async fn run(os: &OsBackend) {
+  os.leaves.collect().await;
 }
 
 /// `future` within the request deadline `end`; past it the search is unavailable.
@@ -1155,7 +1035,7 @@ pub(crate) async fn within<T>(end: Instant, future: impl Future<Output = T>) -> 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::test_fixture::{event, published};
+  use crate::test_fixture::event;
 
   fn hit(n: u8) -> SearchHit {
     SearchHit {
@@ -1165,7 +1045,50 @@ mod tests {
         created_at: 1000 - u64::from(n),
         id: EventId::from_bytes([n; 32]),
       },
+      event: None,
+      origin_seq: None,
     }
+  }
+
+  /// A hit is admitted when its event is visible now and matches the wire filter.
+  #[test]
+  fn admit_checks_expiry_and_the_wire_filter() {
+    let found = |event: &argus_nostr::Event, origin| SearchHit {
+      id: event.id,
+      key: argus_os::SortKey {
+        score: None,
+        created_at: event.created_at,
+        id: event.id,
+      },
+      event: Some(event.clone()),
+      origin_seq: Some(origin),
+    };
+    let live = event("live", 1, 50, &[&["t", "x"]]);
+    let other_kind = event("kind", 42, 50, &[]);
+    let expired = event("gone", 1, 50, &[&["expiration", "99"]]);
+    let all = Filter::default();
+    let admitted = |hit: &SearchHit, wire: &Filter| {
+      admit(hit, wire, 100)
+        .unwrap()
+        .map(|admission| (admission.origin, admission.id))
+    };
+    assert_eq!(admitted(&found(&live, 3), &all), Some((3, live.id)));
+    assert_eq!(
+      admitted(&found(&other_kind, 4), &all),
+      Some((4, other_kind.id))
+    );
+    assert_eq!(admitted(&found(&expired, 5), &all), None, "expired at 99");
+    let mut kinds = Filter::default();
+    kinds.kinds = Some(vec![1]);
+    assert_eq!(admitted(&found(&other_kind, 4), &kinds), None);
+    let mut tags = Filter::default();
+    assert!(tags.set_tag('t', vec!["y".into()]));
+    assert_eq!(admitted(&found(&live, 3), &tags), None);
+    // A hit without its event cannot be checked: the index has no `_source`.
+    assert_eq!(
+      admit(&hit(1), &all, 100).unwrap_err().code,
+      SEARCH_UNAVAILABLE.code
+    );
   }
 
   #[test]
@@ -1190,174 +1113,6 @@ mod tests {
     assert_eq!((none.accepted.len(), none.dropped), (0, 6));
     assert_eq!(page_size(1), 20);
     assert_eq!(page_size(100), 200);
-  }
-
-  fn backend(seconds: u64, seq: u64) -> OsBackend {
-    let client = Client::new(argus_os::Config::default()).unwrap();
-    OsBackend::new(
-      client,
-      Lag { seconds, seq },
-      Arc::new(Metrics::new().unwrap()),
-    )
-  }
-
-  fn state(store_id: &str, max_seq: u64, updated_at: u64) -> MirrorState {
-    MirrorState {
-      store_id: store_id.into(),
-      index_uuid: "uuid".into(),
-      generation: 1,
-      max_seq,
-      updated_at,
-    }
-  }
-
-  #[test]
-  fn bound_is_the_smaller_position_of_the_same_store() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let snapshot = published(
-      &fields,
-      root.path(),
-      1,
-      [(event("a", 1, 1, &[]), 5), (event("b", 1, 1, &[]), 9)],
-    );
-    assert_eq!(snapshot.max_seq, 9);
-    let now = 1_000_000;
-    let os = backend(60, 10_000);
-    assert_eq!(
-      os.bound(&snapshot, now),
-      Bound {
-        p: None,
-        behind: true
-      }
-    );
-    os.set_state_for_test(Some(state("other", 5, now)));
-    assert_eq!(os.bound(&snapshot, now).p, None);
-    os.set_state_for_test(Some(state("fixture", 5, now)));
-    assert_eq!(
-      os.bound(&snapshot, now),
-      Bound {
-        p: Some(5),
-        behind: false
-      }
-    );
-    os.set_state_for_test(Some(state("fixture", 12, now)));
-    assert_eq!(os.bound(&snapshot, now).p, Some(9));
-  }
-
-  #[test]
-  fn behind_is_read_from_the_state_age_and_the_seq_gap() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let snapshot = published(
-      &fields,
-      root.path(),
-      1,
-      [(event("a", 1, 1, &[]), 5), (event("b", 1, 1, &[]), 9)],
-    );
-    let now = 1_000_000;
-    // A fresh process (no history of its own) with a state written long ago is behind at once.
-    let os = backend(60, 10_000);
-    os.set_state_for_test(Some(state("fixture", 5, now - 61)));
-    assert!(os.bound(&snapshot, now).behind);
-    os.set_state_for_test(Some(state("fixture", 5, now - 60)));
-    assert!(!os.bound(&snapshot, now).behind);
-    // A state without updated_at (an older mirror) counts as old.
-    os.set_state_for_test(Some(state("fixture", 5, 0)));
-    assert!(os.bound(&snapshot, now).behind);
-    // An old state that has everything serve has is not behind.
-    os.set_state_for_test(Some(state("fixture", 9, now - 3600)));
-    assert!(!os.bound(&snapshot, now).behind);
-    os.set_state_for_test(Some(state("fixture", 9, 0)));
-    assert!(!os.bound(&snapshot, now).behind);
-    // A recent state that trails by more than the seq limit is behind.
-    let tight = backend(60, 3);
-    tight.set_state_for_test(Some(state("fixture", 5, now)));
-    assert!(tight.bound(&snapshot, now).behind, "9 - 5 > 3");
-    tight.set_state_for_test(Some(state("fixture", 6, now)));
-    assert!(!tight.bound(&snapshot, now).behind, "9 - 6 = 3");
-  }
-
-  #[test]
-  fn recheck_confirms_liveness_expiry_and_the_wire_filter() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let live = event("live", 1, 50, &[&["t", "x"]]);
-    let other_kind = event("kind", 42, 50, &[]);
-    let expired = event("gone", 1, 50, &[&["expiration", "99"]]);
-    let missing = event("missing", 1, 50, &[]);
-    let snapshot = published(
-      &fields,
-      root.path(),
-      1,
-      [
-        (live.clone(), 3),
-        (other_kind.clone(), 4),
-        (expired.clone(), 5),
-      ],
-    );
-    let ids = [live.id, other_kind.id, expired.id, missing.id];
-    let mut budget = Budget::new(Instant::now() + Duration::from_secs(5));
-    let found = resolve(&fields, &snapshot, &ids, &budget).unwrap();
-    assert_eq!(found[0].map(|f| f.1), Some(3));
-    assert!(found[3].is_none());
-    let mut check = |i: usize, wire: &Filter| {
-      recheck(&fields, &snapshot, ids[i], found[i], wire, 100, &mut budget)
-        .unwrap()
-        .map(|(admission, event)| (admission.origin, event.id))
-    };
-    let all = Filter::default();
-    assert_eq!(check(0, &all), Some((3, live.id)));
-    assert_eq!(check(1, &all), Some((4, other_kind.id)));
-    assert_eq!(check(2, &all), None, "expired at 99");
-    assert_eq!(check(3, &all), None, "not in the generation");
-    let mut kinds = Filter::default();
-    kinds.kinds = Some(vec![1]);
-    assert_eq!(check(1, &kinds), None);
-    let mut tags = Filter::default();
-    assert!(tags.set_tag('t', vec!["y".into()]));
-    assert_eq!(check(0, &tags), None);
-  }
-
-  /// A request whose deadline passes during the recheck is unavailable on the OpenSearch path,
-  /// not too expensive (422 is the tantivy backend's answer).
-  #[test]
-  fn a_recheck_out_of_time_is_search_unavailable() {
-    let root = tempfile::tempdir().unwrap();
-    let fields = Fields::default();
-    let live = event("live", 1, 50, &[]);
-    let snapshot = published(&fields, root.path(), 1, [(live.clone(), 3)]);
-    let mut budget = Budget::new(Instant::now() + Duration::from_secs(5));
-    let found = resolve(&fields, &snapshot, &[live.id], &budget).unwrap();
-    let mut spent = Budget::new(Instant::now());
-    assert_eq!(
-      resolve(&fields, &snapshot, &[live.id], &spent)
-        .unwrap_err()
-        .code,
-      SEARCH_UNAVAILABLE.code
-    );
-    let wire = Filter::default();
-    assert_eq!(
-      recheck(
-        &fields, &snapshot, live.id, found[0], &wire, 100, &mut spent
-      )
-      .unwrap_err()
-      .code,
-      SEARCH_UNAVAILABLE.code
-    );
-    assert!(
-      recheck(
-        &fields,
-        &snapshot,
-        live.id,
-        found[0],
-        &wire,
-        100,
-        &mut budget
-      )
-      .unwrap()
-      .is_some()
-    );
   }
 
   #[test]
@@ -1441,18 +1196,14 @@ mod tests {
 
   /// A backend whose OpenSearch refuses every connection.
   fn unreachable() -> Arc<OsBackend> {
-    let client = Client::new(argus_os::Config {
+    let client = argus_os::Client::new(argus_os::Config {
       url: "http://127.0.0.1:1".into(),
       timeout: Duration::from_millis(200),
       connect_timeout: Duration::from_millis(100),
     })
     .unwrap();
     Arc::new(OsBackend::new(
-      client,
-      Lag {
-        seconds: 60,
-        seq: 10_000,
-      },
+      Index::Os(client),
       Arc::new(Metrics::new().unwrap()),
     ))
   }

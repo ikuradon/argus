@@ -50,7 +50,7 @@ async function until(description, check, ms) {
 try {
   pool.subscribeMany(
     [url],
-    { search: 'lifetime', limit: 1 },
+    { search: 'lifetime sort:relevance', limit: 1 },
     {
       onevent: (event) => onceEvents.push(event.id),
       onclose: (reasons) => ended.push(reasons)
@@ -59,20 +59,20 @@ try {
   await until(
     'one-shot EVENT, EOSE and CLOSED',
     () => {
-      const once = requests.find((req) => req.filter.search === 'lifetime');
+      const once = requests.find((req) => req.filter.search === 'lifetime sort:relevance');
       return once && onceEvents.includes(first) && ended.length === 1 && eose.has(`1/${once.id}`);
     },
     2_500
   );
   pool.subscribeMany(
     [url],
-    { search: 'lifetime live:true', limit: mode === 'o1' ? 0 : 1 },
+    { search: 'lifetime', limit: mode === 'o1' ? 0 : 1 },
     {
       onevent: (event) => events.push(event.id),
       onclose: (reasons) => ended.push(reasons)
     }
   );
-  const liveId = () => requests.find((req) => req.filter.search.endsWith(' live:true'))?.id;
+  const liveId = () => requests.find((req) => req.filter.search === 'lifetime')?.id;
   await until('live EOSE', () => eose.has(`1/${liveId()}`) && (mode === 'o1' || events.includes(first)), 2_500);
   console.log('initial');
   await until('socket reconnect', () => connections >= 2, 20_000);
@@ -85,7 +85,7 @@ try {
         : 'connection lifetime reached';
   assert.deepEqual(closes, [{ code: 1001, reason }]);
   assert.deepEqual(wireClosed, [{ connection: 1, id: requests[0].id }]);
-  assert.deepEqual(ended, [[{ url: new URL(url).href, reason: 'live updates require live:true' }]]);
+  assert.deepEqual(ended, [[{ url: new URL(url).href, reason: 'live updates only in newest order without offset:' }]]);
   assert.equal(requests.length, 3);
   assert.equal(requests[2].connection, 2);
   assert.equal(requests[2].id, requests[1].id);

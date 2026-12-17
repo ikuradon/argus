@@ -84,7 +84,7 @@ async function open(session) {
       if (id === 'once' && onceLoad) {
         if (frame === 'EOSE' && !state.onceEose) {
           state.onceEose = true;
-        } else if (frame === 'CLOSED' && state.onceEose && event === 'live updates require live:true') {
+        } else if (frame === 'CLOSED' && state.onceEose && event === 'live updates only in newest order without offset:') {
           state.onceComplete = true;
           report.onceCompleted++;
         } else if (frame !== 'EVENT' || state.onceEose) {
@@ -114,7 +114,7 @@ async function open(session) {
   ]);
   for (let i = 0; i < count; i++) {
     const query = mode === 'same' ? marker : `${marker} -absent${session * count + i}`;
-    socket.send(JSON.stringify(['REQ', String(i), { search: `${query} live:true`, limit: 0 }]));
+    socket.send(JSON.stringify(['REQ', String(i), { search: query, limit: 0 }]));
     await until(() => subscriptions[i].ready, 'initial_eose_timeout', 5000);
   }
 }
@@ -124,7 +124,7 @@ try {
   if (!response.ok) throw new Error('limits_unavailable');
   const { limitation } = await response.json();
   if (
-    limitation.search_live_opt_in !== true ||
+    limitation.search_live_opt_in !== false ||
     limitation.max_total_subscriptions !== report.subscriptions ||
     limitation.max_subscriptions_per_ip !== report.subscriptions ||
     limitation.ws_connections_per_ip !== report.subscriptions / 2 ||
@@ -156,7 +156,7 @@ try {
     await once(control, 'listening');
     mixed = Promise.all(
       sessions.slice(0, 16).map(async (state, index) => {
-        const filters = Array.from({ length: 4 }, () => ({ search: 'nostter', limit: 20 }));
+        const filters = Array.from({ length: 4 }, () => ({ search: 'nostter sort:relevance', limit: 20 }));
         // All the clients share one IP. Stagger and pace the receipt of
         // REQs so the worker trial does not exhaust WS command or byte tokens.
         await delay(index * 7);

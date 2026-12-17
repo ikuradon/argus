@@ -227,62 +227,69 @@ fn node(
       }
     }
     ExprKind::Predicate { predicate } => {
-      if predicate.ignored() {
-        return Ok(None);
+      if let Predicate::Word(text) | Predicate::Quote(text) = predicate {
+        leaves.push(TextLeaf {
+          text: text.clone(),
+          quote: matches!(predicate, Predicate::Quote(_)),
+          span: expr.span,
+        });
       }
-      let invalid = || TranslateError::Invalid {
-        span: Some(expr.span),
-      };
-      let term = |field: &str, value: Value| json!({"term": {field: value}});
-      let query = match predicate {
-        Predicate::Word(text) | Predicate::Quote(text) => {
-          leaves.push(TextLeaf {
-            text: text.clone(),
-            quote: matches!(predicate, Predicate::Quote(_)),
-            span: expr.span,
-          });
-          return Ok(Some(Node {
-            query: leaf_query(text, true),
-            scored: true,
-          }));
-        }
-        Predicate::From(author) => {
-          let key = match author {
-            Author::Pubkey(key) => key,
-            Author::Nip05(id) => context.keys.get(id).ok_or_else(invalid)?,
-          };
-          term("pubkey", key.to_hex().into())
-        }
-        Predicate::Mention(reference) => term("mention", os_keyword(&reference.index_key()).into()),
-        Predicate::Reply(reference) => term("reply_to", os_keyword(&reference.index_key()).into()),
-        Predicate::Kind(kind) => term("kind", (*kind).into()),
-        Predicate::Tag(value) => term("tag", tag_key('t', value).ok_or_else(invalid)?.into()),
-        Predicate::Since(date) | Predicate::Until(date) => {
-          let (start, end) = date.bounds().ok_or_else(invalid)?;
-          if matches!(predicate, Predicate::Since(_)) {
-            json!({"range": {"created_at": {"gte": start.max(0)}}})
-          } else if end < 0 {
-            json!({"match_none": {}})
-          } else {
-            json!({"range": {"created_at": {"lte": end}}})
-          }
-        }
-        Predicate::Has(media) => term("has", media.as_str().into()),
-        Predicate::Site(host) => term("site", host.as_str().into()),
-        // `ignored()` covers the rest.
-        _ => return Ok(None),
+      let Some(query) = predicate_query(predicate, expr.span, context)? else {
+        return Ok(None);
       };
       Node {
+        scored: matches!(predicate, Predicate::Word(_) | Predicate::Quote(_)),
         query,
-        scored: false,
       }
     }
   }))
 }
 
+/// The query of one predicate: [`leaf_query`] (scored) for a word or quote, a term or range filter
+/// for an attribute. None for a predicate the search ignores.
+pub fn predicate_query(
+  predicate: &Predicate,
+  span: Span,
+  context: &Context<'_>,
+) -> Result<Option<Value>, TranslateError> {
+  if predicate.ignored() {
+    return Ok(None);
+  }
+  let invalid = || TranslateError::Invalid { span: Some(span) };
+  let term = |field: &str, value: Value| json!({"term": {field: value}});
+  Ok(Some(match predicate {
+    Predicate::Word(text) | Predicate::Quote(text) => leaf_query(text, true),
+    Predicate::From(author) => {
+      let key = match author {
+        Author::Pubkey(key) => key,
+        Author::Nip05(id) => context.keys.get(id).ok_or_else(invalid)?,
+      };
+      term("pubkey", key.to_hex().into())
+    }
+    Predicate::Mention(reference) => term("mention", os_keyword(&reference.index_key()).into()),
+    Predicate::Reply(reference) => term("reply_to", os_keyword(&reference.index_key()).into()),
+    Predicate::Kind(kind) => term("kind", (*kind).into()),
+    Predicate::Tag(value) => term("tag", tag_key('t', value).ok_or_else(invalid)?.into()),
+    Predicate::Since(date) | Predicate::Until(date) => {
+      let (start, end) = date.bounds().ok_or_else(invalid)?;
+      if matches!(predicate, Predicate::Since(_)) {
+        json!({"range": {"created_at": {"gte": start.max(0)}}})
+      } else if end < 0 {
+        json!({"match_none": {}})
+      } else {
+        json!({"range": {"created_at": {"lte": end}}})
+      }
+    }
+    Predicate::Has(media) => term("has", media.as_str().into()),
+    Predicate::Site(host) => term("site", host.as_str().into()),
+    // `ignored()` covers the rest.
+    _ => return Ok(None),
+  }))
+}
+
 /// The NIP-01 filter as OpenSearch filters, pushed down whole. A present but empty list, or a tag
 /// filter none of whose values can be a tag term, matches nothing (as in NIP-01).
-fn wire_filter(filter: &Filter) -> Vec<Value> {
+pub fn wire_filter(filter: &Filter) -> Vec<Value> {
   let terms = |field: &str, values: Vec<Value>| {
     if values.is_empty() {
       json!({"match_none": {}})
@@ -388,7 +395,8 @@ impl SortKey {
   }
 }
 
-/// A `_search` body: `size` hits after `after`, `track_total_hits: false`, no `_source`. With
+/// A `_search` body: `size` hits after `after`, `track_total_hits: false`, with the event and its
+/// `origin_seq` from `_source`. With
 /// `pit` the body carries `pit {id, keep_alive}` and must be sent to `/_search` without an index.
 pub fn search_body(
   translation: &Translation,
@@ -412,7 +420,7 @@ pub fn search_body(
     "size": size,
     "sort": order,
     "track_total_hits": false,
-    "_source": false,
+    "_source": ["event", "origin_seq"],
   });
   if let Some(after) = after {
     body["search_after"] = after.search_after();
@@ -734,7 +742,7 @@ mod tests {
         "size": 40,
         "sort": [{"created_at": {"order": "desc"}}, {"id": {"order": "asc"}}],
         "track_total_hits": false,
-        "_source": false,
+        "_source": ["event", "origin_seq"],
         "search_after": [123, hex(9)]
       })
     );

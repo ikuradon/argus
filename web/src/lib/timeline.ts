@@ -28,8 +28,17 @@ export type State = 'idle' | 'connecting' | 'syncing' | 'live' | 'backoff' | 'pa
 export type StopReason = 'limit' | 'invalid' | 'unsupported' | 'mismatch' | 'unknown' | 'attempts' | 'timeout';
 export type Phase = 'initial' | 'live' | 'recovery';
 
-/** Reason the server gives after EOSE when a REQ did not ask for live:true (a one-shot search). */
-export const ONCE_REASON = 'live updates require live:true';
+/**
+ * Reason the server gives after EOSE when a REQ does not stay open: relevance order or an `offset:`
+ * page (a one-shot search). A newest-order REQ stays open until this client sends CLOSE.
+ */
+export const ONCE_REASON = 'live updates only in newest order without offset:';
+/**
+ * A newest-order search answered in full that the server could not keep open: no live slot was
+ * left (`... subscription limit`) or its index is behind (`... search index behind`).
+ */
+export const UNAVAILABLE_PREFIX = 'live updates unavailable: ';
+const LIVE_UPDATES = 'live updates ';
 /** On a reconnect the REQ asks again from this long before the newest post held; `uniq` drops the overlap. */
 export const RESUME_OVERLAP_S = 600;
 /** Automatic reconnects in a row before the page offers a manual one. */
@@ -64,15 +73,22 @@ const LIMITS = new Set([
 ]);
 
 export type ClosedAction =
-  | { type: 'complete' }
+  | { type: 'complete'; unavailable?: 'limit' | 'behind' }
   | { type: 'retry' }
   | { type: 'pause' }
   | { type: 'stop'; reason: StopReason };
 
-/** What a CLOSED reason means for a subscription. `live` = the REQ asked for live:true. */
-export function classifyClosed(reason: string, ctx: { live: boolean; eose: boolean }): ClosedAction {
-  if (reason === ONCE_REASON)
-    return !ctx.live && ctx.eose ? { type: 'complete' } : { type: 'stop', reason: 'mismatch' };
+/**
+ * What a CLOSED reason means for a subscription. `eose` = its EOSE has arrived. Every reason that
+ * starts with `live updates ` ends a search that was answered in full (relevance order, an `offset:`
+ * page, an `until` in the past, or no live slot): a completion after EOSE, never before it.
+ */
+export function classifyClosed(reason: string, ctx: { eose: boolean }): ClosedAction {
+  if (reason.startsWith(LIVE_UPDATES)) {
+    if (!ctx.eose) return { type: 'stop', reason: 'mismatch' };
+    if (!reason.startsWith(UNAVAILABLE_PREFIX)) return { type: 'complete' };
+    return { type: 'complete', unavailable: reason.endsWith('index behind') ? 'behind' : 'limit' };
+  }
   if (LIMITS.has(reason)) return { type: 'stop', reason: 'limit' };
   // every initial search slot of the server is taken (many clients came back at once): try again soon
   if (reason === CAPACITY) return { type: 'retry' };
@@ -104,21 +120,19 @@ export interface TimelineOptions {
 export interface StateInfo {
   stop?: StopReason;
   retryInMs?: number;
-  /** No live slot was left: the search was sent again as a one-shot and goes on without new posts. */
-  fellBack?: boolean;
+  /** The search was answered but the server could not keep it open: no new posts will come. */
+  unavailable?: 'limit' | 'behind';
 }
 
 export interface Query {
-  /** The executed expression without `live:` (the page decides). */
+  /** The executed expression (newest order; never with `live:`, which the server ignores). */
   search: string;
   limit: number;
-  /** Keep the subscription after EOSE (adds live:true). */
+  /**
+   * Keep the subscription after EOSE. The server keeps every newest-order REQ open until CLOSE: a
+   * search without it is closed by this client at its EOSE.
+   */
   live: boolean;
-}
-
-/** The expression the server is sent: `live:true` appended as a whole-query modifier. */
-export function liveSearch(search: string, live: boolean): string {
-  return live ? `${search} live:true` : search;
 }
 
 export class TimelineClient {
@@ -138,7 +152,7 @@ export class TimelineClient {
    * re-sent REQ must ask for the whole first page again, not only what came after the posts held.
    */
   private anchored = false;
-  /** Close the subscription at its EOSE (the switch went off, or the tab was hidden, while loading). */
+  /** Close the subscription at its EOSE (not live, the switch went off, or the tab was hidden, while loading). */
   private closeAtEose = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private deadline: ReturnType<typeof setTimeout> | null = null;
@@ -212,7 +226,7 @@ export class TimelineClient {
       else if (m[0] === 'EOSE') page.settle(null);
       else if (m[0] === 'CLOSED') {
         const reason = String(m[2] ?? '');
-        page.settle(new PageError(reason, classifyClosed(reason, { live: false, eose: false })));
+        page.settle(new PageError(reason, classifyClosed(reason, { eose: false })));
       }
       return;
     }
@@ -290,7 +304,7 @@ export class TimelineClient {
     this.count = 0;
     this.newest = resume?.since ?? 0;
     this.anchored = resume !== undefined;
-    this.closeAtEose = false;
+    this.closeAtEose = !query.live;
     this.retries = 0;
     this.eoseAt = 0;
     // resuming the same list: what the page already holds is neither new nor counted toward `limit`
@@ -319,7 +333,7 @@ export class TimelineClient {
     const req = createRxForwardReq(`argus-${generation}`);
     this.subId = `argus-${generation}:0`;
     const filter: LazyFilter = {
-      search: liveSearch(q.search, q.live),
+      search: q.search,
       limit: q.limit,
       // evaluated again for every REQ rx-nostr re-sends after a reconnect; until a post is held the
       // REQ has no `since` at all (undefined is dropped from the JSON; 0 would be sent as since:0)
@@ -353,7 +367,7 @@ export class TimelineClient {
       this.stop();
       return;
     }
-    this.set(this.query.live ? 'live' : 'idle');
+    this.set('live');
   }
 
   /** The current REQ keeps receiving new posts after its EOSE. */
@@ -368,8 +382,10 @@ export class TimelineClient {
     else this.closeAtEose = true;
   }
 
-  /** Undoes `finishAtEose` before the EOSE. */
+  /** Undoes `finishAtEose` before the EOSE (also of a search that started without live). */
   keepAfterEose(): void {
+    if (!this.query) return;
+    this.query = { ...this.query, live: true };
     this.closeAtEose = false;
   }
 
@@ -382,7 +398,7 @@ export class TimelineClient {
     const q = this.query;
     if (!q) return;
     const generation = this.generation;
-    const action = classifyClosed(reason, { live: q.live, eose: this.eose });
+    const action = classifyClosed(reason, { eose: this.eose });
     // rx-nostr has already forgotten the subscription: a retry sends a new REQ
     this.sub?.unsubscribe();
     this.sub = null;
@@ -390,7 +406,7 @@ export class TimelineClient {
       case 'complete':
         this.subId = null;
         this.clearDeadline();
-        this.set('idle');
+        this.set('idle', action.unavailable ? { unavailable: action.unavailable } : {});
         break;
       case 'retry': {
         if (this.eose && Date.now() - this.eoseAt >= STABLE_MS) this.retries = 0;
@@ -417,24 +433,11 @@ export class TimelineClient {
           this.resumeAfter(wait, generation);
         }
         break;
-      case 'stop': {
+      case 'stop':
         this.subId = null;
         this.clearDeadline();
-        // no live slot left on the server: the search itself still runs, once (a one-shot REQ
-        // takes no slot), and the page says why no new posts come
-        const fallBack = action.reason === 'limit' && q.live && !this.eose;
-        this.set(action.reason === 'limit' ? 'stopped' : 'failed', {
-          stop: action.reason,
-          ...(fallBack ? { fellBack: true } : {})
-        });
-        if (fallBack) {
-          this.query = { ...q, live: false };
-          this.closeAtEose = false;
-          this.generation += 1;
-          this.send(this.generation);
-        }
+        this.set(action.reason === 'limit' ? 'stopped' : 'failed', { stop: action.reason });
         break;
-      }
     }
   }
 

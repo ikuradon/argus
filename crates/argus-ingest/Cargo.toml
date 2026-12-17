@@ -14,6 +14,7 @@ argus-minos.workspace = true
 argus-nostr.workspace = true
 argus-obs.workspace = true
 argus-panoptes.workspace = true
+argus-mirror.workspace = true
 argus-proto.workspace = true
 argus-rules.workspace = true
 secp256k1.workspace = true

@@ -10,12 +10,12 @@ import { applyForm, toForm, type FormModel } from './form';
 import { PageError, TimelineClient, type Phase, type State, type StateInfo, type StopReason } from './timeline';
 import type { IWebSocketConstructor } from 'rx-nostr';
 import { RateGate } from './ratelimit';
-import { forHttp, hasLive, hasOffset, liveFits, offsetOf, pageSearch, sortOf, utf8ToUtf16, withLive } from './queryops';
+import { forHttp, offsetOf, pageSearch, sortOf, utf8ToUtf16, withLive } from './queryops';
 import { serialize } from './serialize';
 import { resolveDates, resolveDatesMapped } from './dates';
 import { GRAMMAR } from './storage';
 import { CountClient, type Total } from './count';
-import { CLOSED_TEXT, showCode, type Shown } from './messages';
+import { CLOSED_TEXT, UNAVAILABLE_TEXT, showCode, type Shown } from './messages';
 import type { Expr, Hit, Limitation, Nostr } from './types';
 
 /** The server's depth (`offset:` + limit stay below it): the most a relevance search can list. */
@@ -407,9 +407,8 @@ export class Controller {
         this.status = 'error';
         return;
       }
-      // `live:` written in the box sets the switch; the executed expression never carries it
-      const typed = findLive(view.ast);
-      if (typed !== null) this.keepLive = typed;
+      // `live:` is abolished (old links and saved searches still carry it): accepted and dropped.
+      // Only the switch decides whether a newest-order search stays open.
       const ast = withLive(view.ast, false);
       this.executedAst = ast;
       if (!ast || !forHttp(ast)) {
@@ -664,7 +663,7 @@ export class Controller {
 
   get liveAllowed(): boolean {
     const l = this.limitation;
-    return !!l && l.search_live_opt_in && l.search_live_access === 'anyone';
+    return !!l && l.search_live_access === 'anyone';
   }
 
   /** The subscription keeps running after EOSE (newest order, the switch on, the server allows it). */
@@ -672,9 +671,10 @@ export class Controller {
     return this.timeline && this.liveWanted;
   }
 
-  /** Newest order can stay open: the switch, the server and the grammar limits all allow it. */
+  /** Newest order stays open: the switch is on, the server allows it and it is not an `offset:` page. */
   private get liveWanted(): boolean {
-    return this.keepLive && this.liveAllowed && liveFits(this.executedAst);
+    // `offset:0` is the first page: the server keeps it open like no offset at all
+    return this.keepLive && this.liveAllowed && offsetOf(this.executedAst) === 0;
   }
 
   private startTimeline(version: number, resume = false): void {
@@ -687,11 +687,7 @@ export class Controller {
       this.live.newestSeen || this.hits.reduce((m, h) => Math.max(m, Math.min(h.event.created_at, now)), 0);
     const live = this.liveWanted;
     this.liveBlocked =
-      this.keepLive && this.liveAllowed && !live
-        ? hasOffset(this.executedAst)
-          ? 'ページの指定（offset:）があるため、新着は受け取れません。'
-          : '条件が多いため、新着は受け取れません（演算子は5個まで・式の長さにも上限があります）。'
-        : null;
+      this.keepLive && this.liveAllowed && !live ? 'ページの指定（offset:）があるため、新着は受け取れません。' : null;
     this.live.start(
       { search: this.executedQuery, limit: this.limit, live },
       resume && newest > 0 ? { since: newest } : undefined
@@ -755,10 +751,11 @@ export class Controller {
             ? 'サーバから応答がありません。'
             : null))
       : this.liveBlocked;
-    // the server has no live slot left: the client already asked again without live:true, so the
-    // search goes on; the note stays while that one-shot search is shown
-    if (info.fellBack && this.timeline) {
-      this.liveBlocked = CLOSED_TEXT.limit ?? null;
+    // the search was answered but the server could not keep it open (no live slot, index behind):
+    // the results stay, and the note stays while they are shown
+    if (info.unavailable && this.timeline) {
+      this.liveBlocked = UNAVAILABLE_TEXT[info.unavailable];
+      this.liveNote = this.liveBlocked;
       return;
     }
     // a subscription that ends before its first EOSE is the search failing
@@ -828,14 +825,24 @@ export class Controller {
     if (this.status === 'loading') {
       // the first results are still coming: that REQ is never cut, the switch applies at its EOSE
       this.liveAfterLoad = on;
-      if (on) this.live.keepAfterEose();
-      else this.live.finishAtEose();
+      if (on && this.liveWanted) this.live.keepAfterEose();
+      else if (!on) this.live.finishAtEose();
+      if (!on) this.clearLiveNote();
       return;
     }
     if (on && this.liveWanted) this.startTimeline(this.version, true);
     // posts waiting behind "新着 N 件" stay there: the subscription has already counted them as
     // seen, so a later resume would not bring them again
-    else this.live.stop();
+    else {
+      this.live.stop();
+      if (!on) this.clearLiveNote();
+    }
+  }
+
+  /** The switch went off: a note about why new posts could not come no longer applies. */
+  private clearLiveNote(): void {
+    this.liveBlocked = null;
+    this.liveNote = null;
   }
 
   pauseLive(): void {
@@ -906,10 +913,4 @@ export class Controller {
 /** Newest first; the same second by id (the server's order). */
 function byNewest(a: Hit, b: Hit): number {
   return b.event.created_at - a.event.created_at || (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0);
-}
-
-/** The value of a `live:` written anywhere in the expression (outside a negation), or null. */
-function findLive(ast: Expr): boolean | null {
-  if (hasLive(ast)) return true;
-  return withLive(ast, false) !== null && serialize(withLive(ast, false) as Expr) !== serialize(ast) ? false : null;
 }

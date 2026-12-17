@@ -1,11 +1,4 @@
-use std::{
-  collections::BTreeMap,
-  sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-  },
-  time::Instant,
-};
+use std::time::Instant;
 
 use argus_nostr::{EventId, Pubkey};
 use argus_query::Nip05;
@@ -17,15 +10,11 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{
-  Failure, Result,
-  generation::{CURSOR, Generation},
-  search::{Hit, RANK_VERSION},
-};
+use crate::{Failure, Result, view::CURSOR};
 
-const VERSION: u8 = 1;
-/// The OpenSearch cursor ([`OsCursor`]).
-const OS_VERSION: u8 = 2;
+/// The cursor format ([`Cursor`]). 1 was the tantivy cursor and 2 the OpenSearch cursor without a
+/// mandatory bound; neither is accepted.
+const VERSION: u8 = 3;
 const START_BYTES: usize = 16;
 const NONCE_BYTES: usize = 12;
 const HEADER: usize = 1 + START_BYTES + NONCE_BYTES;
@@ -34,27 +23,6 @@ const MAX_TOKEN: usize = 2_048;
 pub(crate) const INVALID_CURSOR: Failure = Failure::new(400, "invalid_cursor", "invalid: cursor");
 pub(crate) const CURSOR_EXPIRED: Failure =
   Failure::new(409, "cursor_expired", "error: cursor expired");
-pub(crate) const GENERATION_UNAVAILABLE: Failure = Failure::new(
-  409,
-  "cursor_generation_unavailable",
-  "error: cursor generation unavailable",
-);
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct PageCursor {
-  pub generation: Generation,
-  pub evaluated: u64,
-  pub keys: Vec<(Nip05, Pubkey)>,
-  pub last_score: i64,
-  pub last_id: EventId,
-  pub depth: usize,
-  #[serde(with = "fixed_time")]
-  pub expires_ms: u64,
-  pub rank_id: u64,
-  pub rank: u8,
-  pub query: [u8; 32],
-}
-
 // Reserve the same number of bytes before and after the publication point.
 mod fixed_time {
   use serde::{Deserialize, Deserializer, Serializer};
@@ -72,19 +40,19 @@ mod fixed_time {
   }
 }
 
-/// The continuation of an OpenSearch search (cursor v2). The page after `after` in `sort`
-/// order, with the first page's evaluation time, resolved keys, expiry and bound P.
+/// The continuation of a search (cursor v3): the page after the last consumed hit in the
+/// query's order, with the first page's evaluation time, resolved keys, expiry and bound P.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct OsCursor {
-  /// [`OsCursor::query_hash`] of the canonical query and the sort.
+pub(crate) struct Cursor {
+  /// [`Cursor::query_hash`] of the canonical query and the sort.
   pub query: [u8; 32],
   pub relevance: bool,
   pub evaluated: u64,
   pub keys: Vec<(Nip05, Pubkey)>,
   #[serde(with = "fixed_time")]
   pub expires_ms: u64,
-  /// `origin_seq <= bound`; None for an unbounded search.
-  pub bound: Option<u64>,
+  /// `origin_seq <= bound`: P of the first page.
+  pub bound: u64,
   /// The sort key of the last consumed hit (emitted or dropped).
   pub score: Option<f64>,
   pub created_at: u64,
@@ -94,7 +62,7 @@ pub(crate) struct OsCursor {
   pub pit: Option<u64>,
 }
 
-impl OsCursor {
+impl Cursor {
   pub fn query_hash(canonical: &str, relevance: bool) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(canonical.as_bytes());
@@ -103,26 +71,11 @@ impl OsCursor {
   }
 }
 
-pub(crate) struct Ranked {
-  pub opened: Instant,
-  pub hits: Vec<Hit>,
-}
-
-const MAX_RANK_CACHE: usize = 1024;
-
-impl PageCursor {
-  pub fn query_hash(canonical: &str) -> [u8; 32] {
-    Sha256::digest(canonical.as_bytes()).into()
-  }
-}
-
 pub(crate) struct CursorCodec {
   start: Instant,
   id: [u8; START_BYTES],
   key: aead::LessSafeKey,
   random: SystemRandom,
-  next_rank: AtomicU64,
-  ranks: Mutex<BTreeMap<u64, (u64, Arc<Ranked>)>>,
 }
 
 impl CursorCodec {
@@ -141,8 +94,6 @@ impl CursorCodec {
       id,
       key,
       random,
-      next_rank: AtomicU64::new(1),
-      ranks: Mutex::default(),
     })
   }
 
@@ -161,34 +112,9 @@ impl CursorCodec {
     self.millis(now) < expires_ms
   }
 
-  pub fn rank_id(&self) -> u64 {
-    self.next_rank.fetch_add(1, Ordering::Relaxed)
-  }
-
-  pub fn remember(&self, id: u64, expires_ms: u64, ranked: Arc<Ranked>) {
-    let mut entries = self.ranks.lock().unwrap();
-    if entries.len() >= MAX_RANK_CACHE {
-      entries.pop_first();
-    }
-    entries.insert(id, (expires_ms, ranked));
-  }
-
-  pub fn ranked(&self, page: &PageCursor) -> Option<Arc<Ranked>> {
-    let mut entries = self.ranks.lock().unwrap();
-    let now = self.millis(Instant::now());
-    while entries
-      .first_key_value()
-      .is_some_and(|(_, (expires, _))| *expires <= now)
-    {
-      entries.pop_first();
-    }
-    let (expires, ranked) = entries.get(&page.rank_id)?;
-    (*expires == page.expires_ms && *expires > now).then(|| Arc::clone(ranked))
-  }
-
   /// Open a sealed token of `version`: format and authentication only. The boot id is checked
-  /// before the version, so a cursor of the other backend's version from before a restart (a
-  /// switch or a rollback) is expired, not invalid.
+  /// before the version, so a cursor of another version from before a restart (an upgrade or a
+  /// rollback) is expired, not invalid.
   fn open(&self, value: &str, version: u8) -> Result<Vec<u8>> {
     if value.len() > MAX_TOKEN {
       return Err(INVALID_CURSOR);
@@ -214,32 +140,17 @@ impl CursorCodec {
     Ok(payload.to_vec())
   }
 
-  pub fn decode(&self, value: &str, canonical: &str, now: Instant) -> Result<PageCursor> {
-    let payload = self.open(value, VERSION)?;
-    let page: PageCursor = serde_json::from_slice(&payload).map_err(|_| INVALID_CURSOR)?;
-    if page.query != PageCursor::query_hash(canonical) || !(1..200).contains(&page.depth) {
-      return Err(INVALID_CURSOR);
-    }
-    if !self.valid(page.expires_ms, now) {
-      return Err(CURSOR_EXPIRED);
-    }
-    if page.rank != RANK_VERSION {
-      return Err(GENERATION_UNAVAILABLE);
-    }
-    Ok(page)
-  }
-
-  /// A cursor v2 for `canonical` in the order `relevance`.
-  pub fn decode_os(
+  /// A cursor for `canonical` in the order `relevance`.
+  pub fn decode(
     &self,
     value: &str,
     canonical: &str,
     relevance: bool,
     now: Instant,
-  ) -> Result<OsCursor> {
-    let payload = self.open(value, OS_VERSION)?;
-    let page: OsCursor = serde_json::from_slice(&payload).map_err(|_| INVALID_CURSOR)?;
-    if page.query != OsCursor::query_hash(canonical, relevance) || page.relevance != relevance {
+  ) -> Result<Cursor> {
+    let payload = self.open(value, VERSION)?;
+    let page: Cursor = serde_json::from_slice(&payload).map_err(|_| INVALID_CURSOR)?;
+    if page.query != Cursor::query_hash(canonical, relevance) || page.relevance != relevance {
       return Err(INVALID_CURSOR);
     }
     if !self.valid(page.expires_ms, now) {
@@ -273,16 +184,9 @@ impl CursorCodec {
     Ok(encoded)
   }
 
-  pub fn encode(&self, page: &PageCursor) -> Result<String> {
+  pub fn encode(&self, page: &Cursor) -> Result<String> {
     self.seal(
       VERSION,
-      serde_json::to_vec(page).map_err(|_| Failure::UNAVAILABLE)?,
-    )
-  }
-
-  pub fn encode_os(&self, page: &OsCursor) -> Result<String> {
-    self.seal(
-      OS_VERSION,
       serde_json::to_vec(page).map_err(|_| Failure::UNAVAILABLE)?,
     )
   }
@@ -292,79 +196,14 @@ impl CursorCodec {
 mod tests {
   use super::*;
 
-  #[test]
-  fn cursor_authentication_query_and_restart_and_exact_expiry() {
-    let codec = CursorCodec::new().unwrap();
-    let start = codec.start + std::time::Duration::from_millis(25);
-    let expires = start + CURSOR;
-    let page = PageCursor {
-      generation: Generation {
-        store_id: Some("test".into()),
-        batch: 4,
-      },
-      evaluated: 3,
-      keys: Vec::new(),
-      last_score: 5,
-      last_id: EventId::from_bytes([42; 32]),
-      depth: 199,
-      expires_ms: codec.expires(start),
-      rank_id: 1,
-      rank: RANK_VERSION,
-      query: PageCursor::query_hash("猫"),
-    };
-    let token = codec.encode(&page).unwrap();
-    assert_eq!(
-      codec
-        .decode(&token, "猫", expires - std::time::Duration::from_millis(1))
-        .unwrap()
-        .depth,
-      199
-    );
-    assert_eq!(
-      codec.decode(&token, "猫", expires).err().unwrap().code,
-      CURSOR_EXPIRED.code
-    );
-    assert_eq!(
-      codec.decode(&token, "犬", start).err().unwrap().code,
-      INVALID_CURSOR.code
-    );
-    assert_eq!(
-      CursorCodec::new()
-        .unwrap()
-        .decode(&token, "猫", start)
-        .err()
-        .unwrap()
-        .code,
-      CURSOR_EXPIRED.code
-    );
-    let mut changed = URL_SAFE_NO_PAD.decode(token).unwrap();
-    changed[HEADER] ^= 1;
-    assert_eq!(
-      codec
-        .decode(&URL_SAFE_NO_PAD.encode(changed), "猫", start)
-        .err()
-        .unwrap()
-        .code,
-      INVALID_CURSOR.code
-    );
-    assert_eq!(
-      codec
-        .decode(&"a".repeat(MAX_TOKEN + 1), "猫", start)
-        .err()
-        .unwrap()
-        .code,
-      INVALID_CURSOR.code
-    );
-  }
-
-  fn os_cursor(codec: &CursorCodec, pit: Option<u64>, keys: Vec<(Nip05, Pubkey)>) -> OsCursor {
-    OsCursor {
-      query: OsCursor::query_hash("猫", pit.is_some()),
+  fn cursor(codec: &CursorCodec, pit: Option<u64>, keys: Vec<(Nip05, Pubkey)>) -> Cursor {
+    Cursor {
+      query: Cursor::query_hash("猫", pit.is_some()),
       relevance: pit.is_some(),
       evaluated: 1_765_000_000,
       keys,
       expires_ms: codec.expires(codec.start),
-      bound: Some(u64::MAX),
+      bound: u64::MAX,
       score: pit.as_ref().map(|_| 1.234_567_890_123_456_7),
       created_at: u64::MAX,
       id: EventId::from_bytes([42; 32]),
@@ -373,20 +212,20 @@ mod tests {
   }
 
   #[test]
-  fn os_cursor_round_trip_binds_query_and_sort_and_rejects_v1() {
+  fn cursor_round_trip_binds_query_and_sort_and_rejects_older_versions() {
     let codec = CursorCodec::new().unwrap();
     let now = codec.start;
     let pit = 7;
-    let page = os_cursor(&codec, Some(pit), Vec::new());
-    let token = codec.encode_os(&page).unwrap();
-    let back = codec.decode_os(&token, "猫", true, now).unwrap();
+    let page = cursor(&codec, Some(pit), Vec::new());
+    let token = codec.encode(&page).unwrap();
+    let back = codec.decode(&token, "猫", true, now).unwrap();
     assert_eq!(back.score, page.score, "the score survives JSON exactly");
     assert_eq!((back.created_at, back.id), (page.created_at, page.id));
     assert_eq!((back.bound, back.pit), (page.bound, page.pit));
     for (query, relevance) in [("猫", false), ("犬", true)] {
       assert_eq!(
         codec
-          .decode_os(&token, query, relevance, now)
+          .decode(&token, query, relevance, now)
           .err()
           .unwrap()
           .code,
@@ -395,7 +234,7 @@ mod tests {
     }
     assert_eq!(
       codec
-        .decode_os(&token, "猫", true, now + CURSOR)
+        .decode(&token, "猫", true, now + CURSOR)
         .err()
         .unwrap()
         .code,
@@ -404,49 +243,46 @@ mod tests {
     assert_eq!(
       CursorCodec::new()
         .unwrap()
-        .decode_os(&token, "猫", true, now)
+        .decode(&token, "猫", true, now)
         .err()
         .unwrap()
         .code,
       CURSOR_EXPIRED.code
     );
-    // A v1 cursor is not a v2 cursor and the other way around.
-    assert_eq!(
-      codec.decode(&token, "猫", now).err().unwrap().code,
-      INVALID_CURSOR.code
-    );
+    // Cursors of the earlier versions (1: tantivy, 2: OpenSearch) are not accepted.
+    for version in [1, 2] {
+      let old = codec
+        .seal(version, serde_json::to_vec(&page).unwrap())
+        .unwrap();
+      assert_eq!(
+        codec.decode(&old, "猫", true, now).err().unwrap().code,
+        INVALID_CURSOR.code
+      );
+    }
   }
 
-  /// After a restart that switches the backend (or rolls it back), a cursor of the other
-  /// version is expired: the boot id is checked first.
+  /// After a restart (an upgrade or a rollback), a cursor of an earlier version is expired: the
+  /// boot id is checked first.
   #[test]
-  fn a_cursor_of_the_other_version_from_before_a_restart_is_expired() {
+  fn a_cursor_of_another_version_from_before_a_restart_is_expired() {
     let before = CursorCodec::new().unwrap();
     let after = CursorCodec::new().unwrap();
     let now = after.start;
-    let v2 = before
-      .encode_os(&os_cursor(&before, None, Vec::new()))
-      .unwrap();
-    let v1 = before.seal(VERSION, b"{}".to_vec()).unwrap();
+    let v2 = before.seal(2, b"{}".to_vec()).unwrap();
     assert_eq!(
-      after.decode(&v2, "猫", now).err().unwrap().code,
+      after.decode(&v2, "猫", true, now).err().unwrap().code,
       CURSOR_EXPIRED.code
     );
     assert_eq!(
-      after.decode_os(&v1, "猫", true, now).err().unwrap().code,
-      CURSOR_EXPIRED.code
-    );
-    // The same process never issued the other version: invalid.
-    assert_eq!(
-      before.decode(&v2, "猫", now).err().unwrap().code,
+      before.decode(&v2, "猫", true, now).err().unwrap().code,
       INVALID_CURSOR.code
     );
   }
 
-  /// The largest v2 cursor: two NIP-05 keys of the longest names and domains, a relevance key
+  /// The largest cursor: two NIP-05 keys of the longest names and domains, a relevance key
   /// and a PIT reference (the PIT id itself stays in the process).
   #[test]
-  fn os_cursor_with_a_pit_and_two_nip05_keys_fits_the_token_limit() {
+  fn cursor_with_a_pit_and_two_nip05_keys_fits_the_token_limit() {
     let codec = CursorCodec::new().unwrap();
     let label = "a".repeat(63);
     let domain = format!("{label}.{label}.{label}.{}.example", "b".repeat(53));
@@ -464,9 +300,7 @@ mod tests {
       .collect();
     let mut largest = 0;
     for pit in [None, Some(u64::MAX)] {
-      let token = codec
-        .encode_os(&os_cursor(&codec, pit, keys.clone()))
-        .unwrap();
+      let token = codec.encode(&cursor(&codec, pit, keys.clone())).unwrap();
       largest = largest.max(token.len());
     }
     assert!(largest <= MAX_TOKEN, "{largest}");

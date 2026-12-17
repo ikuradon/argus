@@ -17,6 +17,9 @@ pub const LIVE_INDEX: &str = "argus-live";
 pub const STATE_INDEX: &str = "argus-mirror-state";
 /// The id of the mirror state document in [`STATE_INDEX`].
 pub const STATE_DOC: &str = "state";
+/// The id of the source document in [`STATE_INDEX`]: how far the store the mirror reads from is
+/// ([`crate::SourceState`]). It has its own writer, so it is a document of its own.
+pub const SOURCE_DOC: &str = "source";
 /// The id of the `match_all` sentinel query in [`LIVE_INDEX`]. A percolate response without it
 /// means the stored queries were lost (index deleted or recreated).
 pub const SENTINEL: &str = "sentinel";
@@ -29,7 +32,9 @@ pub const SENTINEL: &str = "sentinel";
 /// - 2: `content.uni` is indexed with positions (phrase queries on one-character CJK runs).
 /// - 3: `content` is indexed as NFKC ([`crate::nfkc`]), so characters NFKC expands into several
 ///   CJK characters (`㋀`, `㍻`) no longer give backwards offsets that fail the document.
-pub const MAPPING_VERSION: u32 = 3;
+/// - 4: `_source` keeps the original event and what the store knows of it (`event`, `seq`,
+///   `origin_seq`, `sources`, `judge`), and the judgement scores `spam`, `nsfw`, `ml` are mapped.
+pub const MAPPING_VERSION: u32 = 4;
 /// The `_meta` key of [`MAPPING_VERSION`].
 pub const MAPPING_VERSION_KEY: &str = "argus_mapping_version";
 
@@ -76,6 +81,19 @@ fn event_properties() -> Map<String, Value> {
   properties.insert("seq".into(), json!({"type": "long"}));
   properties.insert("origin_seq".into(), json!({"type": "long"}));
   properties.insert("expiration".into(), json!({"type": "long"}));
+  // Kept in `_source` only: the signed event as received, the names of the sources that have it
+  // and the judges' annotations (`{"version", "annotations"}`).
+  properties.insert("event".into(), json!({"type": "object", "enabled": false}));
+  properties.insert(
+    "sources".into(),
+    json!({"type": "keyword", "index": false, "doc_values": false}),
+  );
+  properties.insert("judge".into(), json!({"type": "object", "enabled": false}));
+  // Scores of the asynchronous judge, 0-100; absent until the post is judged. `ml` names the
+  // model version that gave them.
+  properties.insert("spam".into(), json!({"type": "byte"}));
+  properties.insert("nsfw".into(), json!({"type": "byte"}));
+  properties.insert("ml".into(), json!({"type": "keyword"}));
   for field in ["tag", "reply_to", "root", "mention", "has", "site"] {
     properties.insert(field.into(), keyword());
   }
@@ -94,8 +112,22 @@ fn event_properties() -> Map<String, Value> {
   properties
 }
 
-/// Settings and mappings of an event index (`PUT /argus-events-vN`). `_source` is off: serve reads
-/// raw events from its pinned tantivy generation and the mirror rebuilds from tantivy.
+/// The fields `_source` keeps: what is not analysed, so `content` and the keyword arrays are not
+/// stored twice. A partial `_update` would therefore lose the analysed fields: every change is a
+/// whole document.
+pub const SOURCE_FIELDS: [&str; 8] = [
+  "event",
+  "seq",
+  "origin_seq",
+  "sources",
+  "judge",
+  "spam",
+  "nsfw",
+  "ml",
+];
+
+/// Settings and mappings of an event index (`PUT /argus-events-vN`). `_source` keeps the original
+/// event and what the store knows of it ([`SOURCE_FIELDS`]).
 pub fn events_index_body() -> Value {
   json!({
     "settings": {
@@ -109,7 +141,7 @@ pub fn events_index_body() -> Value {
     },
     "mappings": {
       "dynamic": "strict",
-      "_source": {"enabled": false},
+      "_source": {"includes": SOURCE_FIELDS},
       "_meta": {MAPPING_VERSION_KEY: MAPPING_VERSION},
       "properties": event_properties()
     }
@@ -125,6 +157,7 @@ pub fn events_index_body() -> Value {
 pub fn live_index_body() -> Value {
   let mut properties = Map::new();
   let mut content = event_properties()["content"].clone();
+  // `event_properties` has more than `content`; only `content` is taken.
   content["analyzer"] = json!("whitespace");
   properties.insert("content".into(), content);
   properties.insert("query".into(), json!({"type": "percolator"}));
@@ -153,6 +186,7 @@ pub fn state_index_body() -> Value {
         "index_uuid": {"type": "keyword"},
         "generation": {"type": "long"},
         "max_seq": {"type": "long"},
+        "source_max_seq": {"type": "long"},
         "updated_at": {"type": "long"}
       }
     }
@@ -176,11 +210,32 @@ mod tests {
     assert_eq!(settings["refresh_interval"], "1s");
     assert_eq!(settings["index.codec"], "best_compression");
     let properties = events["mappings"]["properties"].as_object().unwrap();
-    for absent in ["t", "lang", "spam", "host"] {
+    for absent in ["t", "lang", "host"] {
       assert!(!properties.contains_key(absent), "{absent}");
     }
     assert_eq!(properties["id"], json!({"type": "keyword"}));
-    assert_eq!(events["mappings"]["_source"]["enabled"], false);
+    assert_eq!(
+      events["mappings"]["_source"],
+      json!({"includes": ["event", "seq", "origin_seq", "sources", "judge", "spam", "nsfw", "ml"]})
+    );
+    for field in SOURCE_FIELDS {
+      assert!(properties.contains_key(field), "{field}");
+    }
+    // Neither analysed nor kept twice.
+    assert!(!SOURCE_FIELDS.contains(&"content"));
+    assert_eq!(properties["event"]["enabled"], false);
+    assert_eq!(properties["judge"]["enabled"], false);
+    assert_eq!(properties["sources"]["index"], false);
+    for score in ["spam", "nsfw"] {
+      assert_eq!(properties[score]["type"], "byte");
+    }
+    assert_eq!(properties["ml"]["type"], "keyword");
+    let state = state_index_body();
+    assert_eq!(state["mappings"]["dynamic"], "strict");
+    assert_eq!(
+      state["mappings"]["properties"]["source_max_seq"]["type"],
+      "long"
+    );
     let analysis = &settings["analysis"];
     for analyzer in ["ja", "uni", GRAM_QUERY_ANALYZER, SYMBOL_ANALYZER] {
       assert!(analysis["analyzer"][analyzer].is_object(), "{analyzer}");

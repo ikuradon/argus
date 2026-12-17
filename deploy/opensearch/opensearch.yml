@@ -10,7 +10,7 @@ http.port: 9200
 # The container's memory limit is the bound. memlock would need host privileges.
 bootstrap.memory_lock: false
 
-# Indices are created explicitly (by `argus mirror` and `serve`), never by a stray write.
+# Indices are created explicitly (by the mirror inside `argus ingest`, and by `serve`), never by a stray write.
 action.auto_create_index: false
 
 # One node has nowhere to move shards, so only the flood stage matters: it makes the indices

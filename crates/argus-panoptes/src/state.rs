@@ -1,47 +1,13 @@
-use anyhow::{Result, ensure};
-use argus_index::Fields;
+use anyhow::Result;
 use argus_meta::Snapshot;
 use argus_nostr::{Address, EventId, Pubkey};
 use argus_proto::{Judged, Verdict};
 use argus_rules::{Denylist, Input, State};
-use tantivy::{
-  DocAddress, Searcher, Term, collector::DocSetCollector, query::TermQuery,
-  schema::IndexRecordOption,
-};
 
-use crate::writer::POLL_ROWS;
-
-pub(crate) fn id_term(fields: &Fields, id: EventId) -> Term {
-  Term::from_field_bytes(fields.id, id.as_bytes())
-}
-
-pub(crate) fn locate(
-  searcher: &Searcher,
-  fields: &Fields,
-  id: EventId,
-) -> Result<Option<DocAddress>> {
-  let hits = addresses(searcher, id_term(fields, id))?;
-  ensure!(hits.len() <= 1, "duplicate index document");
-  Ok(hits.into_iter().next())
-}
-
-fn addresses(
-  searcher: &Searcher,
-  term: Term,
-) -> tantivy::Result<impl ExactSizeIterator<Item = DocAddress>> {
-  Ok(
-    searcher
-      .search(
-        &TermQuery::new(term, IndexRecordOption::Basic),
-        &DocSetCollector,
-      )?
-      .into_iter(),
-  )
-}
+use crate::{store::Reader, writer::POLL_ROWS};
 
 pub(crate) struct View<'a> {
-  pub fields: &'a Fields,
-  pub searcher: &'a Searcher,
+  pub store: &'a Reader,
   pub db: Snapshot,
 }
 
@@ -98,9 +64,9 @@ impl View<'_> {
 
   fn load_doc(&self, state: &mut State, id: EventId) -> Result<()> {
     if let std::collections::btree_map::Entry::Vacant(entry) = state.documents.entry(id)
-      && let Some(doc) = locate(self.searcher, self.fields, id)?
+      && let Some(doc) = self.store.indexed(id)?
     {
-      entry.insert(self.fields.stored_indexed_event(self.searcher, doc)?);
+      entry.insert(doc);
     }
     Ok(())
   }
@@ -111,12 +77,10 @@ impl View<'_> {
   /// author's.
   fn load_summary(&self, state: &mut State, id: EventId, by: Option<Pubkey>) -> Result<()> {
     if let std::collections::btree_map::Entry::Vacant(entry) = state.summaries.entry(id)
-      && let Some(doc) = locate(self.searcher, self.fields, id)?
+      && let Some(summary) = self.store.summary(id)?
+      && by.is_none_or(|author| summary.author == author)
     {
-      let summary = self.fields.summary(self.searcher, doc)?;
-      if by.is_none_or(|author| summary.author == author) {
-        entry.insert(summary);
-      }
+      entry.insert(summary);
     }
     Ok(())
   }
@@ -148,47 +112,60 @@ impl View<'_> {
       rows += 1;
       (rows - 1).is_multiple_of(POLL_ROWS) && stop()
     };
-    for (ord, segment) in self.searcher.segment_readers().iter().enumerate() {
-      let expiration = segment.fast_fields().u64("expiration")?;
-      if expiration.min_value() > now {
-        continue;
+    let mut full = false;
+    let mut interrupted = false;
+    let mut expired = Vec::new();
+    self.store.expired(now, |id| {
+      if stopped() {
+        interrupted = true;
+        return Ok(false);
       }
-      for doc in segment.doc_ids_alive() {
-        if stopped() {
-          return Ok(None);
-        }
-        if expiration.first(doc).is_some_and(|time| time <= now) {
-          let address = DocAddress::new(ord as u32, doc);
-          let document = self.fields.stored_indexed_event(self.searcher, address)?;
-          let id = document.event.id;
-          state.documents.insert(id, document);
-          actions.push(Input::Expire(id));
-          if actions.len() == limit {
-            return Ok(Some((state, actions)));
-          }
-        }
-      }
+      expired.push(id);
+      Ok(expired.len() < limit)
+    })?;
+    if interrupted {
+      return Ok(None);
+    }
+    for id in expired {
+      let document = self
+        .store
+        .indexed(id)?
+        .ok_or_else(|| anyhow::anyhow!("by_expiry row without its document"))?;
+      state.documents.insert(id, document);
+      actions.push(Input::Expire(id));
+    }
+    if actions.len() == limit {
+      return Ok(Some((state, actions)));
     }
     for author in denylist.keys() {
-      for doc in addresses(
-        self.searcher,
-        Term::from_field_bytes(self.fields.pubkey, author.as_bytes()),
-      )? {
+      let mut denied = Vec::new();
+      self.store.by_author(&author, |id| {
         if stopped() {
-          return Ok(None);
+          interrupted = true;
+          return Ok(false);
         }
-        let document = self.fields.stored_indexed_event(self.searcher, doc)?;
-        let id = document.event.id;
-        if let std::collections::btree_map::Entry::Vacant(entry) = state.documents.entry(id) {
-          entry.insert(document);
-          actions.push(Input::Deny {
-            id,
-            judge_version: version,
-          });
-          if actions.len() == limit {
-            return Ok(Some((state, actions)));
-          }
+        if !state.documents.contains_key(&id) && !denied.contains(&id) {
+          denied.push(id);
+          full = actions.len() + denied.len() == limit;
         }
+        Ok(!full)
+      })?;
+      if interrupted {
+        return Ok(None);
+      }
+      for id in denied {
+        let document = self
+          .store
+          .indexed(id)?
+          .ok_or_else(|| anyhow::anyhow!("by_author row without its document"))?;
+        state.documents.insert(id, document);
+        actions.push(Input::Deny {
+          id,
+          judge_version: version,
+        });
+      }
+      if full {
+        return Ok(Some((state, actions)));
       }
     }
     for entry in self.db.denied_authors()? {

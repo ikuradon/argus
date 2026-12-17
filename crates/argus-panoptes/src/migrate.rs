@@ -19,8 +19,8 @@ use anyhow::{Context, Result, bail, ensure};
 use argus_meta::MetaDb;
 
 use crate::{
+  files::sync_dir,
   meta_check::{self, Verdict, free_bytes, now_unix},
-  publication::sync_dir,
 };
 
 /// What a run did.

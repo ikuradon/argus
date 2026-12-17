@@ -53,8 +53,8 @@ use std::{
   time::{Duration, Instant},
 };
 
+use crate::store::CommitPayload;
 use anyhow::{Result, ensure};
-use argus_index::CommitPayload;
 use argus_meta::{BatchRecord, MetaDb, Named, PinnedFile};
 use argus_obs::{
   Metrics,

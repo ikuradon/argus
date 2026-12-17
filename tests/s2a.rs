@@ -2,7 +2,6 @@ use std::{
   collections::{BTreeSet, HashMap, HashSet},
   fs::{self, File},
   io::{BufRead, BufReader, BufWriter, Write},
-  os::unix::net::UnixDatagram,
   path::{Path, PathBuf},
   process::{Child, Command, Stdio},
   thread,
@@ -10,21 +9,17 @@ use std::{
 };
 
 use argus_artemis::SourceMessage;
-use argus_index::{CommitPayload, Fields};
 use argus_meta::MetaDb;
 use argus_nostr::{DEFAULT_INPUT_BYTES, Event, EventId, IdForm, Pubkey, Sensitive, Signature};
 use argus_obs::Config;
-use argus_panoptes::{Recovery, current};
+use argus_panoptes::{CommitPayload, Recovery, Store};
 use argus_proto::{
   ExclusionReason, SourceAction, SourceControl, SourceId, SourcePosition, SourcedEvent,
   SpoolPosition, Version, Via,
 };
+use argus_rules::IndexedEvent;
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde_json::json;
-use tantivy::{
-  DocAddress, Searcher, Term, collector::DocSetCollector, query::TermQuery,
-  schema::IndexRecordOption,
-};
 use tempfile::TempDir;
 
 struct Env {
@@ -147,13 +142,23 @@ impl Env {
       .count()
   }
 
+  /// The batch events.redb holds (ingest stopped).
   fn current(&self) -> u64 {
-    current(&self.data.join("snapshots")).unwrap().unwrap()
+    self.snapshot().0.batch
   }
 
-  fn snapshot(&self) -> (CommitPayload, Searcher) {
-    let dir = self.data.join("snapshots").join(self.current().to_string());
-    snapshot(&dir)
+  /// The batch a running ingest last committed, from its metrics file.
+  fn committed_batch(&self) -> Option<u64> {
+    let text = fs::read_to_string(self.data.join("ingest.prom")).ok()?;
+    text
+      .lines()
+      .find_map(|line| line.strip_prefix("argus_ingest_batch "))
+      .and_then(|value| value.trim().parse().ok())
+  }
+
+  /// What events.redb holds (ingest stopped: the file is opened, read whole and closed).
+  fn snapshot(&self) -> (CommitPayload, Snap) {
+    snapshot(&self.data)
   }
 
   /// The compressed file of the one export generation (its manifest is beside it).
@@ -161,6 +166,7 @@ impl Env {
     let paths: Vec<_> = fs::read_dir(&self.backup)
       .unwrap()
       .map(|entry| entry.unwrap().path())
+      .filter(|path| !path.ends_with("events"))
       .collect();
     assert_eq!(paths.len(), 2, "{paths:?}");
     paths
@@ -178,16 +184,32 @@ impl Env {
   }
 }
 
-fn snapshot(dir: &Path) -> (CommitPayload, Searcher) {
-  let index = Fields::default().open_snapshot(dir).unwrap();
-  let payload = CommitPayload::read(&index).unwrap();
-  let reader = index
-    .reader_builder()
-    .reload_policy(tantivy::ReloadPolicy::Manual)
-    .try_into()
-    .map(|reader: tantivy::IndexReader| reader.searcher())
-    .unwrap();
-  (payload, reader)
+/// The documents of events.redb with their sequences.
+struct Snap(HashMap<EventId, (u64, u64, IndexedEvent)>);
+
+impl Snap {
+  fn num_docs(&self) -> u64 {
+    self.0.len() as u64
+  }
+
+  fn indexed(&self, id: EventId) -> &IndexedEvent {
+    &self.0[&id].2
+  }
+}
+
+fn snapshot(data: &Path) -> (CommitPayload, Snap) {
+  let store = Store::open(&data.join("events.redb"), |_| true).unwrap();
+  let payload = store.payload().unwrap();
+  let reader = store.read().unwrap();
+  let mut docs = HashMap::new();
+  for id in reader.sorted_ids().unwrap() {
+    let id = EventId::from_bytes(id);
+    let stored = reader.stored(id).unwrap().unwrap();
+    docs.insert(id, (stored.seq, stored.origin_seq, stored.indexed));
+  }
+  drop(reader);
+  store.close().unwrap();
+  (payload, Snap(docs))
 }
 
 /// Whether `source` holds the kind 5 event `event` (schema 2 keeps its ID per source, `k5_seen`).
@@ -240,24 +262,62 @@ fn sourced(event: Event, source: &str) -> SourcedEvent {
   }
 }
 
-fn locate(searcher: &Searcher, event: &Event) -> Option<DocAddress> {
-  let query = TermQuery::new(
-    Term::from_field_bytes(Fields::default().id, event.id.as_bytes()),
-    IndexRecordOption::Basic,
-  );
-  let docs = searcher.search(&query, &DocSetCollector).unwrap();
-  assert!(docs.len() <= 1);
-  docs.into_iter().next()
+/// The store after batch `batch`, rebuilt from the journal archive (what ingest told the mirror
+/// when it committed that batch). Readable while ingest runs.
+fn archived(data: &Path, batch: u64) -> Option<(CommitPayload, Snap)> {
+  let records = argus_panoptes::archived_records(data, None, 0).ok()?;
+  if records.last().is_none_or(|record| record.number < batch) {
+    return None;
+  }
+  let mut payload = CommitPayload::default();
+  let mut docs = HashMap::new();
+  for record in records
+    .into_iter()
+    .take_while(|record| record.number <= batch)
+  {
+    payload.batch = record.number;
+    let mut seq = record.base_seq;
+    for operation in record.operations {
+      match operation {
+        argus_rules::Operation::Index(op) => {
+          seq += 1;
+          match op {
+            argus_rules::IndexOp::Put(doc) => {
+              let origin = docs
+                .get(&doc.event.id)
+                .map_or(seq, |(_, origin, _)| *origin);
+              docs.insert(doc.event.id, (seq, origin, *doc));
+            }
+            argus_rules::IndexOp::Remove(id) => {
+              docs.remove(&id);
+            }
+          }
+        }
+        argus_rules::Operation::Meta(argus_rules::MetaOp::Position { source, position }) => {
+          payload.positions.insert(source, position);
+        }
+        argus_rules::Operation::Meta(argus_rules::MetaOp::Spool { source, position }) => {
+          payload.spool.insert(source, position);
+        }
+        argus_rules::Operation::Meta(_) => (),
+      }
+    }
+    payload.max_seq = seq;
+  }
+  Some((payload, Snap(docs)))
 }
 
-fn seq(searcher: &Searcher, address: DocAddress, field: &str) -> u64 {
-  searcher
-    .segment_reader(address.segment_ord)
-    .fast_fields()
-    .u64(field)
-    .unwrap()
-    .first(address.doc_id)
-    .unwrap()
+fn locate(snap: &Snap, event: &Event) -> Option<EventId> {
+  snap.0.contains_key(&event.id).then_some(event.id)
+}
+
+fn seq(snap: &Snap, id: EventId, field: &str) -> u64 {
+  let (seq, origin_seq, _) = &snap.0[&id];
+  match field {
+    "seq" => *seq,
+    "origin_seq" => *origin_seq,
+    _ => panic!("no field {field}"),
+  }
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -320,14 +380,15 @@ fn kill_at(env: &Env, phase: &str, args: &[&str]) {
 
 #[test]
 #[cfg(debug_assertions)]
-fn kill9_journal_commit_and_publication() {
+fn kill9_journal_commit_and_archive() {
   for phase in [
     "before_redb",
     "after_redb",
     "before_commit",
     "after_commit",
-    "before_current",
-    "after_current",
+    "before_archive",
+    "after_archive",
+    "before_prune",
   ] {
     let env = Env::new("");
     let deleted = fixture(1, 1, 1, vec![]);
@@ -338,7 +399,7 @@ fn kill9_journal_commit_and_publication() {
       &[deleted.clone(), old_profile.clone()],
     );
     env.ingest();
-    let (before, old_snapshot) = env.snapshot();
+    let (before, _) = env.snapshot();
     let kind5 = fixture(1, 5, 2, vec![vec!["e".into(), deleted.id.to_hex()]]);
     let newest = fixture(1, 0, 2, vec![]);
     let added = fixture(2, 1, 2, vec![]);
@@ -349,17 +410,9 @@ fn kill9_journal_commit_and_publication() {
     );
     kill_at(&env, phase, &["ingest", "--once"]);
 
-    let working = tantivy::Index::open_in_dir(env.data.join("index")).unwrap();
-    let committed = CommitPayload::read(&working).unwrap();
-    let index_was_committed = matches!(phase, "after_commit" | "before_current" | "after_current");
-    assert_eq!(
-      committed.batch,
-      before.batch + u64::from(index_was_committed)
-    );
-    assert_eq!(
-      env.current(),
-      before.batch + u64::from(phase == "after_current")
-    );
+    let (committed, _) = env.snapshot();
+    let events_committed = !matches!(phase, "before_redb" | "after_redb" | "before_commit");
+    assert_eq!(committed.batch, before.batch + u64::from(events_committed));
     let journal = env
       .meta()
       .read()
@@ -369,8 +422,8 @@ fn kill9_journal_commit_and_publication() {
     assert_eq!(journal.len(), usize::from(phase != "before_redb"));
     assert!(file.exists());
     if phase != "before_redb" {
-      // Replay the durable record or publish the committed index with
-      // no source input available.
+      // Replay the durable record, or archive and prune the applied one, with no source input
+      // available.
       fs::remove_file(&file).unwrap();
     }
     env.ingest();
@@ -383,7 +436,6 @@ fn kill9_journal_commit_and_publication() {
     assert!(locate(&current, &added).is_some());
     assert!(locate(&current, &deleted).is_none());
     assert!(locate(&current, &old_profile).is_none());
-    assert_eq!(old_snapshot.num_docs(), 2);
     let meta = env.meta();
     assert!(meta.read().unwrap().pending_after(0).unwrap().is_empty());
     // Schema 2 (P11): the kind 5 ID of its source and its tombstone, with the cutoff.
@@ -420,7 +472,7 @@ fn kill9_spool_resumes_at_committed_byte_offset() {
   env.ingest();
   let events: Vec<_> = (1..=5).map(|n| fixture(1, 1, n, vec![])).collect();
   let file = env.enter("backfill", "partial.jsonl", &events);
-  kill_at(&env, "after_current", &["ingest", "--once"]);
+  kill_at(&env, "before_prune", &["ingest", "--once"]);
   let (before, searcher) = env.snapshot();
   let position = before.spool.values().next().unwrap();
   assert!(!position.complete);
@@ -465,7 +517,7 @@ fn kill9_backfill_does_not_publish_partial_file() {
   assert!(kinds.iter().all(|kind| matches!(kind, 1 | 5)));
   assert!(spool_paths(&env, "jsonl").is_empty());
   assert!(!env.data.join("meta.redb").exists());
-  assert!(!env.data.join("index").exists());
+  assert!(!env.data.join("events.redb").exists());
 
   env.ingest();
   assert_eq!(env.snapshot().1.num_docs(), 0);
@@ -542,12 +594,11 @@ fn explicit_restore_replays_valid_journal_even_after_safety_latch() {
         "--restore-meta",
         export.to_str().unwrap(),
       ];
-      let paused = pause_at(&env, "before_current", &args);
+      let paused = pause_at(&env, "before_commit", &args);
       assert!(
         env.data.join("SAFE_MODE").exists(),
-        "publish has yet to succeed"
+        "the replay has yet to succeed"
       );
-      assert_eq!(env.current(), generation);
       kill_paused(paused);
       env.expect_safe();
       env.run(&args);
@@ -733,10 +784,14 @@ fn running_ingest_reloads_denylist_and_keeps_writer_exclusive() {
     String::from_utf8_lossy(&output.stdout).contains("another ingest owns the data directory")
   );
   env.deny(&[first.pubkey]);
-  wait_until(|| env.current() == batch + 2);
-  assert_eq!(env.snapshot().1.num_docs(), 0);
+  wait_until(|| env.committed_batch() == Some(batch + 2));
+  assert!(
+    env
+      .metrics()
+      .contains("argus_index_docs{kind_group=\"note\"} 0\n")
+  );
   env.deny(&[]);
-  wait_until(|| env.current() == batch + 4);
+  wait_until(|| env.committed_batch() == Some(batch + 4));
   drop(child);
   let db = env.meta();
   for event in [first, second] {
@@ -758,7 +813,14 @@ fn absolute_rejection_does_not_authenticate_or_journal() {
     .try_send(SourceMessage::Event(sourced(event.clone(), "backfill")))
     .unwrap();
   drop(send);
-  argus_ingest::run(&config, Recovery::Normal, true, Some(receive)).unwrap();
+  argus_ingest::run(
+    &config,
+    Recovery::Normal,
+    true,
+    Some(receive),
+    std::sync::Arc::new(argus_mirror::Metrics::new().unwrap()),
+  )
+  .unwrap();
   assert!(
     env
       .metrics()
@@ -810,8 +872,6 @@ fn minos_annotations_and_rule_versions_survive_document_rewrites() {
     Options {
       root: env.data.clone(),
       backup: env.backup.clone(),
-      signal: env.data.join("generation.sock"),
-      retention: Duration::from_secs(600),
     },
     Recovery::Normal,
     &metrics,
@@ -835,11 +895,10 @@ fn minos_annotations_and_rule_versions_survive_document_rewrites() {
       )
       .unwrap();
   }
+  writer.close().unwrap();
   let (_, searcher) = env.snapshot();
   let doc = locate(&searcher, &note).unwrap();
-  let stored = Fields::default()
-    .stored_indexed_event(&searcher, doc)
-    .unwrap();
+  let stored = searcher.indexed(doc).clone();
   assert_eq!(stored.judge_version, pipeline.version());
   assert_eq!(
     stored.annotations["length"],
@@ -852,7 +911,7 @@ fn minos_annotations_and_rule_versions_survive_document_rewrites() {
 #[test]
 #[cfg(debug_assertions)]
 fn rules_maintenance_spool_and_notifications() {
-  let env = Env::new("spool_batch_events = 2\nsnapshot_retention_seconds = 0");
+  let env = Env::new("spool_batch_events = 2");
   let ingest_at = |now| {
     let output = env
       .command()
@@ -870,10 +929,6 @@ fn rules_maintenance_spool_and_notifications() {
       String::from_utf8_lossy(&output.stdout)
     );
   };
-  let socket = UnixDatagram::bind(env.data.join("generation.sock")).unwrap();
-  socket
-    .set_read_timeout(Some(Duration::from_secs(2)))
-    .unwrap();
   let winner = fixture(1, 0, 2, vec![]);
   let loser = fixture(1, 0, 1, vec![]);
   let now = seconds();
@@ -909,7 +964,7 @@ fn rules_maintenance_spool_and_notifications() {
   fs::write(env.spool.join("bad.jsonl"), b"broken\n").unwrap();
   fs::write(env.spool.join(".partial.tmp"), b"broken\n").unwrap();
   ingest_at(now);
-  let (payload, searcher) = env.snapshot();
+  let (_, searcher) = env.snapshot();
   assert!(locate(&searcher, &winner).is_none());
   assert!(locate(&searcher, &expiring).is_some());
   assert!(locate(&searcher, &target).is_some());
@@ -921,18 +976,6 @@ fn rules_maintenance_spool_and_notifications() {
       .metrics()
       .contains("argus_ingest_spool_rejected_total 1\n")
   );
-  let mut data = [0; 64];
-  let mut latest = None;
-  socket.set_nonblocking(true).unwrap();
-  while let Ok(bytes) = socket.recv(&mut data) {
-    latest = Some(
-      std::str::from_utf8(&data[..bytes])
-        .unwrap()
-        .parse::<u64>()
-        .unwrap(),
-    );
-  }
-  assert_eq!(latest, Some(payload.batch));
 
   env.enter("second", "second.jsonl", std::slice::from_ref(&note));
   ingest_at(expires - 1);
@@ -940,20 +983,16 @@ fn rules_maintenance_spool_and_notifications() {
   let patched = locate(&searcher, &note).unwrap();
   assert_eq!(seq(&searcher, patched, "origin_seq"), origin);
   assert_eq!(seq(&searcher, patched, "seq"), updated.max_seq);
-  let stored = Fields::default()
-    .stored_indexed_event(&searcher, patched)
-    .unwrap();
+  let stored = searcher.indexed(patched).clone();
   assert_eq!(stored.sources.len(), 2);
   assert_ne!(stored.judge_version, 0);
   assert!(locate(&searcher, &expiring).is_some());
-  let old = env.data.join("snapshots").join(payload.batch.to_string());
 
   env.deny(&[note.pubkey]);
   ingest_at(expires);
   let (_, searcher) = env.snapshot();
   assert!(locate(&searcher, &note).is_none());
   assert!(locate(&searcher, &expiring).is_none());
-  assert!(!old.exists());
   let db = env.meta();
   assert!(
     matches!(db.read().unwrap().exclusion(expiring.id).unwrap(), Some(e) if e.reason == ExclusionReason::Expired)
@@ -995,10 +1034,6 @@ fn live_precedes_spool_while_bounded_channel_waits() {
   let spool: Vec<_> = (1..=120).map(|n| fixture(1, 1, n, vec![])).collect();
   let live: Vec<_> = (1..=32).map(|n| fixture(2, 1, n, vec![])).collect();
   let spool_path = env.enter("backfill", "spool.jsonl", &spool);
-  let socket = UnixDatagram::bind(env.data.join("generation.sock")).unwrap();
-  socket
-    .set_read_timeout(Some(Duration::from_millis(200)))
-    .unwrap();
   let config = Config::parse(Some(&fs::read_to_string(&env.config).unwrap()), |_| {
     Ok(None)
   })
@@ -1045,43 +1080,37 @@ fn live_precedes_spool_while_bounded_channel_waits() {
       sent
     });
     attempt.recv_timeout(Duration::from_secs(90)).unwrap();
-    let ingest =
-      scope.spawn(|| argus_ingest::run(&config, Recovery::Normal, true, Some(receive)).unwrap());
-    let snapshots = env.data.join("snapshots");
+    let ingest = scope.spawn(|| {
+      argus_ingest::run(
+        &config,
+        Recovery::Normal,
+        true,
+        Some(receive),
+        std::sync::Arc::new(argus_mirror::Metrics::new().unwrap()),
+      )
+      .unwrap()
+    });
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut received = HashMap::new();
-    let mut observed_generation = None;
-    let mut buf = [0; 64];
+    let mut observed = 0;
     while received.len() < live.len() {
-      let generation = current(&snapshots).unwrap();
-      if let Some(generation) = generation
-        && observed_generation != Some(generation)
+      // A batch is in the journal archive when ingest has committed it and told the mirror.
+      if let Some((payload, snap)) = archived(&env.data, observed + 1)
+        && payload.batch > observed
       {
-        let (_, searcher) = snapshot(&snapshots.join(generation.to_string()));
         for event in live {
-          if locate(&searcher, event).is_some() {
+          if locate(&snap, event).is_some() {
             received.entry(event.id).or_insert_with(Instant::now);
           }
         }
-        observed_generation = Some(generation);
-      }
-      if received.len() == live.len() {
-        break;
+        observed = payload.batch;
+        continue;
       }
       assert!(
         Instant::now() < deadline,
-        "timed out waiting for all live events to be published"
+        "timed out waiting for all live events to be committed"
       );
-      // A notification wakes the observer. CURRENT also covers lost datagrams.
-      if let Err(error) = socket.recv(&mut buf) {
-        assert!(
-          matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-          ),
-          "{error}"
-        );
-      }
+      thread::sleep(Duration::from_millis(5));
     }
     let sent = producer.join().unwrap();
     ingest.join().unwrap();
@@ -1118,7 +1147,7 @@ fn live_precedes_spool_while_bounded_channel_waits() {
 
 #[test]
 fn staged_live_replaces_older_spool_profile_before_publication() {
-  let env = Env::new("batch_millis = 25\nsnapshot_retention_seconds = 3600");
+  let env = Env::new("batch_millis = 25");
   let older = fixture(7, 0, 1, vec![]);
   let newer = fixture(7, 0, 2, vec![]);
   let staged_note = fixture(7, 1, 2, vec![]);
@@ -1153,18 +1182,24 @@ fn staged_live_replaces_older_spool_profile_before_publication() {
     .unwrap();
   drop(send);
 
-  argus_ingest::run(&config, Recovery::Normal, true, Some(receive)).unwrap();
+  argus_ingest::run(
+    &config,
+    Recovery::Normal,
+    true,
+    Some(receive),
+    std::sync::Arc::new(argus_mirror::Metrics::new().unwrap()),
+  )
+  .unwrap();
 
-  let snapshots = env.data.join("snapshots");
-  for generation in 0..=env.current() {
-    let (_, searcher) = snapshot(&snapshots.join(generation.to_string()));
+  for batch in 1..=env.current() {
+    let (_, searcher) = archived(&env.data, batch).unwrap();
     assert!(
       locate(&searcher, &older).is_none(),
-      "older spool profile published in generation {generation}"
+      "older spool profile committed in batch {batch}"
     );
   }
-  let ack_generation = acknowledged.blocking_recv().unwrap();
-  let (payload, searcher) = snapshot(&snapshots.join(ack_generation.to_string()));
+  let ack_batch = acknowledged.blocking_recv().unwrap();
+  let (payload, searcher) = archived(&env.data, ack_batch).unwrap();
   assert_eq!(payload.spool[&key], position);
   assert!(locate(&searcher, &newer).is_some());
   assert!(locate(&searcher, &staged_note).is_some());
@@ -1203,16 +1238,22 @@ fn spool_advances_when_live_stays_saturated_at_batch_size_one() {
   assert_eq!(send.capacity(), 0);
   drop(send);
 
-  argus_ingest::run(&config, Recovery::Normal, true, Some(receive)).unwrap();
-  let snapshots = env.data.join("snapshots");
-  let (eighth, searcher) = snapshot(&snapshots.join("8"));
+  argus_ingest::run(
+    &config,
+    Recovery::Normal,
+    true,
+    Some(receive),
+    std::sync::Arc::new(argus_mirror::Metrics::new().unwrap()),
+  )
+  .unwrap();
+  let (eighth, searcher) = archived(&env.data, 8).unwrap();
   assert!(eighth.spool.is_empty());
   assert_eq!(searcher.num_docs(), 8);
   for (index, event) in live[..8].iter().enumerate() {
     let doc = locate(&searcher, event).unwrap();
     assert_eq!(seq(&searcher, doc, "seq"), index as u64 + 1);
   }
-  let (ninth, searcher) = snapshot(&snapshots.join("9"));
+  let (ninth, searcher) = archived(&env.data, 9).unwrap();
   let position = ninth.spool.values().next().unwrap();
   assert_eq!(position.file, "queued.jsonl");
   assert_eq!(position.offset, first_offset);
@@ -1224,7 +1265,7 @@ fn spool_advances_when_live_stays_saturated_at_batch_size_one() {
   );
   assert!(locate(&searcher, &live[8]).is_none());
 
-  let (eighteenth, searcher) = snapshot(&snapshots.join("18"));
+  let (eighteenth, searcher) = archived(&env.data, 18).unwrap();
   let position = eighteenth.spool.values().next().unwrap();
   assert_eq!(position.offset, file_length);
   assert!(position.complete);
@@ -1458,7 +1499,7 @@ fn backfill_syncs_ancestor_created_by_another_process() {
 }
 
 #[test]
-fn fsync_precedes_publication_pruning_and_spool_acknowledgement() {
+fn fsync_precedes_archive_pruning_and_spool_acknowledgement() {
   if !strace_available() {
     eprintln!("SKIP: strace is unavailable");
     return;
@@ -1498,264 +1539,10 @@ fn fsync_precedes_publication_pruning_and_spool_acknowledgement() {
   let synced_spool = call(&calls, &format!("<{ready}>)"));
   let synced_spool_directory = call(synced_spool, &format!("<{incoming_dir}>)"));
   let journal = call(synced_spool_directory, &format!("<{data}/meta.redb>)"));
-  let index_rename = call(journal, &format!("\"{data}/index/meta.json\")"));
-  let index_sync = call(index_rename, &format!("<{data}/index>)"));
-  let published = call(index_sync, &format!("\"{data}/snapshots/CURRENT\")"));
-  let published_sync = call(published, &format!("<{data}/snapshots>)"));
-  let journal_prune = call(published_sync, &format!("<{data}/meta.redb>)"));
+  let applied = call(journal, &format!("<{data}/events.redb>)"));
+  let archived = call(applied, &format!("<{data}/journal-archive/"));
+  let journal_prune = call(archived, &format!("<{data}/meta.redb>)"));
   call(journal_prune, &format!("\"{ready}\")"));
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn startup_syncs_adopted_working_commit_before_republishing() {
-  if !strace_available() {
-    eprintln!("SKIP: strace is unavailable");
-    return;
-  }
-  let env = Env::new("");
-  env.ingest();
-  let event = fixture(1, 1, 1, vec![]);
-  let spool = env.enter("backfill", "pending.jsonl", &[event]);
-  kill_at(&env, "after_commit", &["ingest", "--once"]);
-  fs::remove_file(spool).unwrap();
-  assert_eq!(env.current(), 0);
-
-  let trace = env._dir.path().join("adopted-calls");
-  let output = trace_command(
-    &env,
-    &trace,
-    &["-e", "trace=rename,renameat,renameat2,fsync,fdatasync"],
-    &["ingest", "--once"],
-  );
-  assert!(output.status.success());
-  let calls = fs::read_to_string(&trace).unwrap();
-  let root = env.data.display();
-  assert!(!calls.contains(&format!("\"{root}/index/meta.json\")")));
-  let index_synced = call(&calls, &format!("<{root}/index>)"));
-  call(index_synced, &format!("\"{root}/snapshots/CURRENT\")"));
-  assert_eq!(env.current(), 1);
-}
-
-#[test]
-fn snapshot_link_retries_with_fresh_stage_and_keeps_errno_context() {
-  if !strace_available() {
-    eprintln!("SKIP: strace is unavailable");
-    return;
-  }
-  let env = Env::new("");
-  env.ingest();
-  let root = env.data.join("snapshots");
-  let legacy = root.join(".staging");
-  let stale = root.join(".staging-abandoned");
-  for dir in [&legacy, &stale] {
-    fs::create_dir(dir).unwrap();
-    fs::write(dir.join("meta.json"), b"partial").unwrap();
-  }
-  for (n, errno) in [(1, "EEXIST"), (2, "ENOENT")] {
-    env.enter(
-      "backfill",
-      &format!("queued-{n}.jsonl"),
-      &[fixture(1, 1, n, vec![])],
-    );
-    let trace = env._dir.path().join("link-calls");
-    let inject = format!("inject=link,linkat:error={errno}:when=1");
-    let output = trace_command(
-      &env,
-      &trace,
-      &["-e", "trace=link,linkat", "-e", &inject],
-      &["ingest", "--once"],
-    );
-    assert!(
-      output.status.success(),
-      "{}",
-      String::from_utf8_lossy(&output.stdout)
-    );
-    let calls = fs::read_to_string(&trace).unwrap();
-    assert!(
-      calls.contains(errno) && calls.contains("(INJECTED)"),
-      "no injected link error: {calls}"
-    );
-    assert_eq!(env.snapshot().1.num_docs(), n);
-  }
-  assert!(!legacy.exists() && !stale.exists());
-
-  env.enter("backfill", "queued-3.jsonl", &[fixture(1, 1, 3, vec![])]);
-  let failed = trace_command(
-    &env,
-    &env._dir.path().join("failed-link"),
-    &[
-      "-e",
-      "trace=link,linkat",
-      "-e",
-      "inject=link,linkat:error=EDQUOT:when=1",
-    ],
-    &["ingest", "--once"],
-  );
-  assert!(!failed.status.success());
-  let log = String::from_utf8(failed.stdout).unwrap();
-  assert!(log.contains("link working meta.json into snapshot staging directory"));
-  assert!(log.contains("os error 122"));
-  assert_eq!(env.snapshot().1.num_docs(), 2);
-  env.ingest();
-  assert_eq!(env.snapshot().1.num_docs(), 3);
-}
-
-#[test]
-fn kill9_at_working_meta_rename_preserves_deletion_and_replacement() {
-  if !strace_available() {
-    eprintln!("SKIP: strace is unavailable");
-    return;
-  }
-  use std::os::unix::process::ExitStatusExt;
-  let env = Env::new("");
-  let note = fixture(1, 1, 1, vec![]);
-  let older = fixture(2, 0, 1, vec![]);
-  let newer = fixture(2, 0, 2, vec![]);
-  let deletion = fixture(1, 5, 2, vec![vec!["e".into(), note.id.to_hex()]]);
-  env.enter("backfill", "initial.jsonl", &[note.clone(), older.clone()]);
-  env.ingest();
-  let initial = env.snapshot().0;
-  let file = env.enter(
-    "backfill",
-    "delta.jsonl",
-    &[newer.clone(), deletion.clone()],
-  );
-  let meta = env.data.join("index/meta.json");
-  let trace = env._dir.path().join("kill-calls");
-  let killed = trace_command(
-    &env,
-    &trace,
-    &[
-      "-e",
-      "trace=renameat",
-      "-e",
-      "inject=renameat:signal=SIGKILL:when=1",
-      "-P",
-      meta.to_str().unwrap(),
-    ],
-    &["ingest", "--once"],
-  );
-  assert!(killed.status.signal() == Some(9) || killed.status.code() == Some(137));
-  assert_eq!(env.current(), initial.batch);
-  let pending = env
-    .meta()
-    .read()
-    .unwrap()
-    .pending_after(initial.batch)
-    .unwrap();
-  assert_eq!(pending.len(), 1);
-  assert_eq!(pending[0].base_seq, initial.max_seq);
-  fs::remove_file(file).unwrap();
-  env.ingest();
-  let (payload, searcher) = env.snapshot();
-  assert_eq!(payload.max_seq, initial.max_seq + 3);
-  assert!(locate(&searcher, &note).is_none());
-  assert!(locate(&searcher, &older).is_none());
-  assert!(locate(&searcher, &newer).is_some());
-  let db = env.meta();
-  assert!(holds_kind5(&db, "backfill", &deletion));
-  assert_eq!(
-    db.read()
-      .unwrap()
-      .id_tombstone(note.id, deletion.pubkey)
-      .unwrap(),
-    Some(deletion.created_at)
-  );
-  drop(db);
-  env.enter("backfill", "late.jsonl", &[note, older]);
-  env.ingest();
-  assert_eq!(env.snapshot().0.max_seq, payload.max_seq);
-}
-
-#[test]
-fn snapshot_reader_child() {
-  let Some(root) = std::env::var_os("ARGUS_READ_ONLY_FIXTURE") else {
-    return;
-  };
-  let directory = PathBuf::from(root);
-  let (payload, searcher) = snapshot(&directory);
-  assert_eq!(payload.max_seq, 1);
-  assert_eq!(searcher.num_docs(), 1);
-  let fields = Fields::default();
-  assert!(
-    fields
-      .stored_event(&searcher, DocAddress::new(0, 0))
-      .is_ok()
-  );
-  if std::env::var_os("ARGUS_DOCKER_FIXTURE").is_some() {
-    assert!(fs::write(directory.join("write-test"), b"").is_err());
-  }
-}
-
-#[test]
-fn published_snapshot_opens_read_only_in_separate_process() {
-  let env = Env::new("");
-  env.enter("backfill", "single.jsonl", &[fixture(1, 1, 1, vec![])]);
-  env.ingest();
-  let snapshot = env.data.join("snapshots").join(env.current().to_string());
-  use std::os::unix::fs::PermissionsExt;
-  let meta_mode = snapshot
-    .join("meta.json")
-    .metadata()
-    .unwrap()
-    .permissions()
-    .mode()
-    & 0o777;
-  assert!(meta_mode & 0o004 != 0);
-  for entry in fs::read_dir(&snapshot).unwrap() {
-    let entry = entry.unwrap();
-    assert_eq!(
-      entry.metadata().unwrap().permissions().mode() & 0o777,
-      meta_mode
-    );
-  }
-  let binary = std::env::current_exe().unwrap();
-  let status = if Command::new("docker")
-    .args(["image", "inspect", "debian:bookworm-slim"])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status()
-    .is_ok_and(|status| status.success())
-  {
-    Command::new("docker")
-      .args([
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--ipc",
-        "private",
-        "--read-only",
-        "--user",
-        "1000:1000",
-        "--env",
-        "ARGUS_READ_ONLY_FIXTURE=/snapshot",
-        "--env",
-        "ARGUS_DOCKER_FIXTURE=1",
-        "--mount",
-        &format!(
-          "type=bind,src={},dst=/snapshot,readonly",
-          snapshot.display()
-        ),
-        "--mount",
-        &format!("type=bind,src={},dst=/probe,readonly", binary.display()),
-        "debian:bookworm-slim",
-        "/probe",
-        "--exact",
-        "snapshot_reader_child",
-      ])
-      .status()
-      .unwrap()
-  } else {
-    eprintln!("Docker image unavailable; running the reader as a separate process");
-    Command::new(binary)
-      .env("ARGUS_READ_ONLY_FIXTURE", snapshot)
-      .args(["--exact", "snapshot_reader_child"])
-      .status()
-      .unwrap()
-  };
-  assert!(status.success());
 }
 
 #[test]
@@ -1763,9 +1550,7 @@ fn published_snapshot_opens_read_only_in_separate_process() {
 fn corpus_backfill_spool_ingest() {
   let root = PathBuf::from(std::env::var_os("ARGUS_EVAL_DATA").expect("set ARGUS_EVAL_DATA"));
   let file = File::open(root.join("events.jsonl.zst")).unwrap();
-  let env = Env::new(
-    "spool_batch_events = 1000\nbackfill_threads = 2\nsnapshot_retention_seconds = 0\nmaintenance_seconds = 1",
-  );
+  let env = Env::new("spool_batch_events = 1000\nbackfill_threads = 2\nmaintenance_seconds = 1");
   let raw = env._dir.path().join("events.jsonl");
   let mut output = BufWriter::new(File::create(&raw).unwrap());
   let mut events = Vec::new();
@@ -1826,17 +1611,12 @@ fn corpus_backfill_spool_ingest() {
   }
   let (payload, searcher) = env.snapshot();
   assert_eq!(searcher.num_docs() as usize, expected_docs.len());
-  let fields = Fields::default();
-  for (ord, segment) in searcher.segment_readers().iter().enumerate() {
-    for doc in segment.doc_ids_alive() {
-      let event = fields
-        .stored_event(&searcher, DocAddress::new(ord as u32, doc))
-        .unwrap();
-      assert!(
-        expected_docs.remove(&event.id),
-        "unexpected or duplicate indexed document"
-      );
-    }
+  for (id, (_, _, doc)) in &searcher.0 {
+    assert_eq!(doc.event.id, *id);
+    assert!(
+      expected_docs.remove(id),
+      "unexpected or duplicate indexed document"
+    );
   }
   assert!(expected_docs.is_empty());
   let db = env.meta();
@@ -1944,8 +1724,12 @@ impl Env {
     }
   }
 
+  /// The last batch in the journal archive: committed, and told the mirror.
   fn current_if_published(&self) -> Option<u64> {
-    current(&self.data.join("snapshots")).ok().flatten()
+    argus_panoptes::archived_records(&self.data, None, 0)
+      .ok()?
+      .last()
+      .map(|record| record.number)
   }
 
   /// Run `ingest --once` and return its JSON log lines.
@@ -2002,7 +1786,7 @@ fn sigterm_and_sigint_stop_ingest_cleanly_and_the_next_open_needs_no_repair() {
   for signal in [libc::SIGTERM, libc::SIGINT] {
     let env = Env::new("");
     let mut ingest = env.live_ingest_with_committed_events("live", 5);
-    let generation = env.current();
+    let generation = env.current_if_published().unwrap();
     let signalled = Instant::now();
     ingest.signal(signal);
     let status = ingest.wait_exit(Duration::from_secs(30));

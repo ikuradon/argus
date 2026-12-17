@@ -5,15 +5,14 @@ pub enum LiveAccess {
   Anyone,
 }
 
-/// Where `/api/search`, the WebUI and the initial NIP-50 REQ search (docs/api.md).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+/// The former choice of search backend. Serve searches OpenSearch only: `opensearch` is
+/// accepted (and logged as deprecated), `tantivy` is refused at start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchBackend {
-  /// The published tantivy generation (relevance order only).
-  #[default]
+  /// The published tantivy generation: no longer served.
   Tantivy,
-  /// OpenSearch (`[opensearch]`), fed by `argus mirror`; hits are rechecked in the tantivy
-  /// generation. Live text leaves are matched by the OpenSearch percolator.
+  /// OpenSearch (`[opensearch]`), fed by the mirror inside `argus ingest`.
   Opensearch,
 }
 
@@ -29,7 +28,31 @@ impl std::str::FromStr for SearchBackend {
   }
 }
 
-/// The `[opensearch]` table: the cluster serve searches and `argus mirror` writes.
+/// Whether ingest runs the OpenSearch mirror.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MirrorMode {
+  /// When the OpenSearch URL is set explicitly (in the file or `ARGUS_OPENSEARCH_URL`).
+  #[default]
+  Auto,
+  On,
+  Off,
+}
+
+impl std::str::FromStr for MirrorMode {
+  type Err = ();
+
+  fn from_str(value: &str) -> Result<Self, ()> {
+    match value {
+      "auto" => Ok(Self::Auto),
+      "on" => Ok(Self::On),
+      "off" => Ok(Self::Off),
+      _ => Err(()),
+    }
+  }
+}
+
+/// The `[opensearch]` table: the cluster serve searches and ingest's mirror writes.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpenSearchConfig {
@@ -37,6 +60,11 @@ pub struct OpenSearchConfig {
   pub url: String,
   /// Whole-request timeout in milliseconds.
   pub timeout_ms: u64,
+  /// Whether ingest mirrors events.redb into OpenSearch. Env: `ARGUS_MIRROR`.
+  pub mirror: MirrorMode,
+  /// Whether `url` was set (in the file or the environment) rather than left at its default.
+  #[serde(skip)]
+  pub url_set: bool,
 }
 
 impl Default for OpenSearchConfig {
@@ -44,6 +72,19 @@ impl Default for OpenSearchConfig {
     Self {
       url: "http://127.0.0.1:9200".into(),
       timeout_ms: 2000,
+      mirror: MirrorMode::Auto,
+      url_set: false,
+    }
+  }
+}
+
+impl OpenSearchConfig {
+  /// Whether ingest runs the mirror.
+  pub fn mirror_enabled(&self) -> bool {
+    match self.mirror {
+      MirrorMode::Auto => self.url_set,
+      MirrorMode::On => true,
+      MirrorMode::Off => false,
     }
   }
 }
@@ -83,14 +124,14 @@ pub struct ServeConfig {
   /// Seconds `serve` may take to stop after SIGTERM or SIGINT: stop accepting, finish in-flight
   /// requests, close every WebSocket. A shutdown that takes longer exits 1.
   pub shutdown_seconds: u64,
-  /// The search backend (`tantivy` or `opensearch`).
-  pub search_backend: SearchBackend,
-  /// With `opensearch`: while serve has events the mirror has not published, live REQs are
-  /// refused (`error: search index behind`) when the mirror's last state write is older than
-  /// this many seconds. One-shot searches still answer.
+  /// Deprecated: serve searches OpenSearch only. Unset or `opensearch`; `tantivy` is refused.
+  pub search_backend: Option<SearchBackend>,
+  /// While the store has events the index has not (`_doc/source` ahead of `_doc/state`), live
+  /// REQs are refused (`live updates unavailable: search index behind`) when the mirror's last
+  /// state write is older than this many seconds. One-shot searches still answer.
   pub mirror_lag_limit_seconds: u64,
-  /// With `opensearch`: live REQs are also refused while the mirror trails serve by more than
-  /// this many sequence numbers.
+  /// Live REQs are also refused while the index trails the store by more than this many
+  /// sequence numbers.
   pub mirror_lag_limit_seq: u64,
   /// The relay that receives everything except search (v3 §6): a `ws://` URL. A REQ or COUNT
   /// whose filters all carry `search` stays with Argus; every other message goes there over one
@@ -140,7 +181,7 @@ impl Default for ServeConfig {
       live_access: LiveAccess::Anyone,
       public_origin: None,
       shutdown_seconds: 20,
-      search_backend: SearchBackend::Tantivy,
+      search_backend: None,
       mirror_lag_limit_seconds: 60,
       mirror_lag_limit_seq: 10_000,
       upstream_url: None,
@@ -169,16 +210,16 @@ mod tests {
   }
 
   #[test]
-  fn search_backend_defaults_to_tantivy() {
+  fn search_backend_is_unset_by_default() {
     let config = serde_json::from_value::<ServeConfig>(json!({})).unwrap();
-    assert_eq!(config.search_backend, SearchBackend::Tantivy);
+    assert_eq!(config.search_backend, None);
     assert_eq!(config.mirror_lag_limit_seconds, 60);
     assert_eq!(config.mirror_lag_limit_seq, 10_000);
     let config = serde_json::from_value::<ServeConfig>(json!({"mirror_lag_limit_seq": 5})).unwrap();
     assert_eq!(config.mirror_lag_limit_seq, 5);
     let config =
       serde_json::from_value::<ServeConfig>(json!({"search_backend": "opensearch"})).unwrap();
-    assert_eq!(config.search_backend, SearchBackend::Opensearch);
+    assert_eq!(config.search_backend, Some(SearchBackend::Opensearch));
     assert!(
       serde_json::from_value::<ServeConfig>(json!({"search_backend": "OpenSearch"})).is_err()
     );

@@ -13,17 +13,18 @@
 
 pub mod client;
 pub mod document;
+pub mod eval;
 pub mod mapping;
 mod scan;
 pub mod translate;
 
 pub use client::{
-  BulkItem, BulkOp, BulkOutcome, Client, Config, Error, LiveIndex, MirrorState, Percolation, Pit,
-  SearchHit, SearchResponse,
+  BulkItem, BulkOp, BulkOutcome, Client, Config, Error, FeedDoc, LiveIndex, MirrorState,
+  Percolation, Pit, SearchHit, SearchResponse, SourceState,
 };
-pub use document::{DocumentError, document, nfkc, percolate_document};
+pub use document::{DocumentError, document, match_document, nfkc, percolate_document};
 pub use scan::{IdPage, IdScan};
 pub use translate::{
   Context, LeafId, Sort, SortKey, TextLeaf, TranslateError, Translation, leaf_id, leaf_query,
-  search_body, translate,
+  predicate_query, search_body, translate, wire_filter,
 };
