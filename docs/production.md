@@ -1,7 +1,7 @@
 # 本番の構成と運用（Docker だけで動かす）
 
 Argus の本番は `deploy/compose.yaml` だけで成り立つ。ホストに Argus 用の systemd unit、timer、
-socket、cron、常駐スクリプト、ファイアウォールの規則を置かない。配備ディレクトリで
+socket、cron、常駐スクリプトを置かない。配備ディレクトリで
 
 ```sh
 docker compose --profile search up -d
@@ -67,8 +67,7 @@ Alloy だけである。
   アドレスだけで待ち受ける。
 - 逆向きに、メンバーはこのネットワークからホストのゲートウェイのアドレスへ届く。ホストで
   全アドレス（`0.0.0.0`）やこのアドレスで待ち受けるサービスには、ホスト側で制限していなければ
-  接続できる（argus-mirror は以前は search ネットワークだけで、ホストに届かなかった）。ingest は
-  relay、serve は backend と edge のゲートウェイを通じて、以前から同じ立場にある。
+  接続できる。ホストのサービスは必要なアドレスだけで待ち受ける。
 - 外部ネットワークの名前は `.env` の `ARGUS_RELAY_NETWORK`、`ARGUS_EDGE_NETWORK`、
   `ARGUS_BACKEND_NETWORK`。Compose が作る 2 つのアドレスは `ARGUS_SEARCH_SUBNET` など
   （search）と `ARGUS_METRICS_SUBNET`、`ARGUS_METRICS_IP_RANGE`、`ARGUS_METRICS_GATEWAY_IP`、
@@ -79,7 +78,7 @@ Alloy だけである。
 
 ## 3. serve の通信
 
-serve にファイアウォールは置かない。通常の入口はネットワークと bind するアドレスが決め、serve が
+serve の通常の入口はネットワークと bind するアドレスが決め、serve が
 外へ出るのは NIP-05 の取得だけで、その宛先はアプリが確かめる。
 
 **入口。** 公開の HTTP（8080）と WebSocket（8081）は `argus.toml` の `listen`、`ws_listen` で
@@ -89,20 +88,8 @@ bind する。edge、search、upstream では何も待ち受けない。serve �
 公開の待ち受けが全アドレス（`0.0.0.0`）であることを拒んで起動しない。ホストは各ブリッジの
 ゲートウェイのアドレスを持つので、ホスト自身からは届く。
 
-ファイアウォールがないことで残る限界:
-
-- bind は届く相手を限らない。Linux はどのインターフェースに来た包みでも自分のアドレス宛てなら
-  受けるので、edge を serve と共有するコンテナと upstream の背後の relay は、Docker の既定の
-  capability（NET_RAW）だけで serve の backend や metrics のアドレスへ包みを送れる（search と
-  metrics の他の参加者は capability をすべて捨てている）。届くのは公開の検索 API（TLS や Traefik の middleware を
-  通らない）と serve の指標。送り元のアドレスを自由に選べるので、IP ごとの上限ではなく全体の
-  接続数の上限だけが効く。その送り元の XFF は信頼しない。
-- 乗っ取られた serve（23102、capability なし）は、自分のネットワークが通す所へはどこへでも
-  接続できる: edge 経由の公開アドレスの任意のポート、edge の他のコンテナ（共有 Traefik の後ろの
-  サービス）、各ブリッジのゲートウェイにあるホストのサービス（`0.0.0.0` で待ち受けるもの）、backend
-  の Traefik、search の OpenSearch、metrics の ingest と argus-mirror の指標、upstream の背後の
-  relay（入口を使わないときも届く）。以前のホストの
-  ファイアウォールはこれを絞っていた。
+serve と edge・upstream を共有するコンテナは信頼できるものに限る。XFF は `trusted_proxies` に挙げた
+backend の Traefik からのものだけを信じる。
 
 **出口。** NIP-05 の取得（`/.well-known/nostr.json`）は次をすべて満たすときだけ接続する。
 
@@ -203,12 +190,12 @@ Compose の設定とその設定で動くプロセスの権限を確かめる。
 数え（`reason: interrupted`）、やり直さない。そのときは失敗の印で写しの全検査の経路を通る。
 所要時間と影響は runbook の "The weekly maintenance step"。
 
-### R2 への複製（D49、未導入）
+### R2 への複製（D49）
 
-`deploy/maintenance/r2-meta-export.sh` は日次の書き出しを R2 に写すジョブの例で、まだ本番に
-入っていない。入れるときもホストの timer にはせず、資格情報を Argus のコンテナに渡さない形の
+`deploy/maintenance/r2-meta-export.sh` は日次の書き出しを R2 に写すジョブの例。入れるときも
+ホストの timer にはせず、資格情報を Argus のコンテナに渡さない形の
 コンテナ（rclone と資格情報だけを持つ一回限りか常駐のもの）として Compose に加える。指標の
-受け渡しもそのときに決める。それまで `ArgusR2MetaExportStale` は取り込まない。
+受け渡しもそのときに決める。ジョブを入れるまで `ArgusR2MetaExportStale` は取り込まない。
 
 ## 7. ホストの再起動で起きること
 
@@ -241,20 +228,3 @@ docker compose logs --since 15m ingest | grep -E '"phase":"(meta_validate_[a-z]+
 止めるときは `docker kill` や `-t 0` を使わない（ingest のメタデータが閉じられず、次の起動が
 全検査の経路になる）。`docker compose down` はコンテナとネットワークを消すが、`state/` と
 `opensearch-data` は残る。
-
-## 9. 以前のホスト側の仕組みからの移行
-
-以前はホストに次があった。どれもこの構成で要らなくなる。
-
-| 以前 | 代わり |
-| --- | --- |
-| serve の metrics をホストのループバックへ中継する systemd socket と、接続ごとの nsenter と socat | serve の metrics を metrics ネットワークで待ち受け、Alloy が直接 scrape |
-| argus-mirror の同じ中継 | 同上 |
-| serve の iptables の規則（`DOCKER-USER`、`INPUT`、`OUTPUT`）を入れる oneshot の unit | なし。入口はネットワーク、出口は NIP-05 の宛先の検査と `nip05_deny_cidrs`（§3） |
-| 週次の停止・検査・起動を行う timer とスクリプト | ingest の中の週次検査（§6） |
-| `/run` に置いた週次検査の指標を起動時に戻す unit | `state/weekly-check.json`（再起動しても消えない） |
-| `ingest.prom` を textfile collector の場所へ写す 30 秒ごとの timer | ingest の `/metrics` |
-
-移す順序は、新しい構成を古い仕組みと並べて動かし、確かめ、監視の向き先を替え、最後に古い
-ものを外す。古い iptables の規則は serve の backend と edge のアドレスにだけ掛かり、metrics
-ネットワークのアドレスには掛からないので、残っていても新しい構成の確認を妨げない。

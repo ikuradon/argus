@@ -155,12 +155,11 @@ services:
     expose: ['8080', '8081']
     # Create resolver.conf with this same address before starting serve (runbook §1).
     dns: ['${ARGUS_RESOLVER_IP:?Set ARGUS_RESOLVER_IP to the managed IPv4 resolver}']
-    # No firewall: the public listeners (8080, 8081) bind only the backend address, which only
+    # The public listeners (8080, 8081) bind only the backend address, which only
     # Traefik shares (an internal network); the metrics listener binds only the metrics address;
     # serve refuses a wildcard public listener beside a metrics address of its own. edge is the way
     # out (NIP-05), search the way to OpenSearch and upstream the way to the relay behind the
-    # entrance; nothing listens on these three. A bind does not stop a neighbour on edge, or the
-    # relay on upstream, that sends raw packets (docs/production.md §3).
+    # entrance; nothing listens on these three (docs/production.md §3).
     networks:
       backend:
         ipv4_address: *serve-backend-ip

@@ -131,13 +131,10 @@ HTTP 16 MiB と WS 4 MiB の送出封筒、NIP-11 の広告と wire を照合す
   mount するので、変更時には原本を置き換え、serve を再作成する。管理済み resolver は
   本番ホストのホスト上の IP でなく、Docker の転送経路上で到達する専用のアドレスを使う。
   resolver の再帰先、ログ保持と転送先を監視担当と確認する。
-- serve にファイアウォールは置かない（[production.md](production.md) §3）。通常の入口は
-  ネットワークで決まる: 8080・8081 は backend の serve のアドレス（`listen`、`ws_listen`）、9090 は
+- serve の通常の入口はネットワークで決まる（[production.md](production.md) §3）: 8080・8081 は backend の serve のアドレス（`listen`、`ws_listen`）、9090 は
   metrics ネットワークの serve のアドレス（`metrics_listen`）だけに bind し、edge と search では
-  待ち受けない。backend は internal で、参加するのは共有 Traefik と serve だけ。ただし bind は
-  届く相手を限らない: edge を serve と共有するコンテナは Docker の既定の capability（NET_RAW）だけで
-  serve のそのアドレスへ届く。届くのは公開の検索 API と serve の指標で、送り元を選べるので IP ごとの
-  上限は効かず、全体の接続数の上限だけが効く。その送り元の XFF は信頼しない。
+  待ち受けない。backend は internal で、参加するのは共有 Traefik と serve だけ。edge を serve と共有する
+  コンテナは信頼できるものに限る。
 - 出口は NIP-05 の取得だけで、アプリが宛先を確かめる: 解決結果が全部公開のアドレスであること
   （RFC1918、loopback、link-local、メタデータ、CGNAT、予約域は拒否）、`ARGUS_NIP05_DENY_CIDRS` に
   ないこと、TCP 443 だけ、確かめたアドレスにだけ接続、TLS の名前の照合、リダイレクトなし、大きさと
@@ -146,12 +143,9 @@ HTTP 16 MiB と WS 4 MiB の送出封筒、NIP-11 の広告と wire を照合す
 - serve は最初から 23102 で、capability なし、`no-new-privileges`、読み取り専用のルートで動く
   （`just check-serve-identity` が Compose の設定と実際の権限を確かめる）。IPv6 は serve の
   名前空間で無効にしている。
-- 以前の版はホストの `DOCKER-USER`・`INPUT`・`OUTPUT` に所有印 `argus-s3r-managed` 付きの jump と
-  `ARGUS-SERVE-FWD`・`ARGUS-SERVE-IN`・`ARGUS-SERVE-OUT` を入れていた。残っている環境では、
-  新しい serve が動いて確認が済んだ後に jump を外してから 3 つのチェーンを消す。
 
 入口と egress の確認は非公開環境で行う。8080・8081・9090 を外部と edge 上の無関係な
-コンテナから試し、経路を足さない通常の状態で到達しないことを確かめる（上の限界は残る）。
+コンテナから試し、経路を足さない通常の状態で到達しないことを確かめる。
 backend ネットワークが internal で、参加するのが共有 Traefik と serve だけであることも
 `docker network inspect` で確かめる。コンテナでは末端 Traefik だけが backend の HTTP 8080 と
 WS 8081 へ到達する。9090 は監視用ネットワークの serve のアドレスで待ち受け、そのゲートウェイ
@@ -1134,7 +1128,7 @@ R2 と通信しない**。資格情報はジョブの rclone 設定だけに置�
 書かない。`deploy/maintenance/r2-meta-export.sh` はジョブの本体の例で、環境に合わせて調整してよい
 （`tests/r2-meta-export.sh` が `just check` の中で動きを確かめる）。`rclone`、`jq`、`flock` が必要。
 
-**本番には未導入。** 本番はホストの timer を使わない（[production.md](production.md) §6）ので、入れる
+ジョブはホストの timer にしない（[production.md](production.md) §6）。入れる
 ときは rclone と資格情報だけを持つコンテナとして Compose に加え、書き出しのディレクトリを読み取り専用で
 渡す。起動の周期と指標の受け渡し（`argus_r2_meta_export_newest_timestamp_seconds` を Alloy に届ける
 方法）はそのときに決める。それまで `ArgusR2MetaExportStale` は取り込まない。
