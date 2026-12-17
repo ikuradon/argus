@@ -1,4 +1,4 @@
-import type { Expr, Predicate, RelativeDate } from './types';
+import type { Day, Expr, Predicate } from './types';
 
 /** Mirrors `word_char` of crates/argus-query: no controls, whitespace, `"`, `(`, `)`. */
 export function isWordChar(c: string): boolean {
@@ -10,19 +10,9 @@ export function renderValue(value: string, quoted: boolean): string {
   return '"' + value.replace(/["\\]/g, (c) => '\\' + c) + '"';
 }
 
-export function dateText(date: RelativeDate): string {
-  switch (date.type) {
-    case 'iso': {
-      const { year, month, day } = date.value;
-      return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-    case 'days_ago':
-      return date.value === 0 ? '今日' : date.value === 1 ? '昨日' : `${date.value}日前`;
-    case 'this_week':
-      return '今週';
-    case 'last_week':
-      return '先週';
-  }
+export function dateText(date: Day): string {
+  const { year, month, day } = date.value;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
 function reference(p: Extract<Predicate, { type: 'mention' | 'reply' }>): string {
@@ -104,7 +94,7 @@ export function serialize(e: Expr): string {
   return render(e, 0);
 }
 
-/** Operators as counted by the grammar: keyed terms, OR, unary NOT, one pair of parentheses, live. */
+/** Operators as counted by the grammar: keyed terms, OR, unary NOT, one pair of parentheses, live (not `offset:`). */
 export function countOperators(e: Expr): number {
   const walk = (node: Expr, parent: number): number => {
     const p = precedence(node);
@@ -118,9 +108,13 @@ export function countOperators(e: Expr): number {
       case 'not':
         return n + 1 + walk(node.child, p + 1);
       case 'raw':
-        return n + (node.text.startsWith('-') ? 1 : 0) + (/^-?[a-z]+:/.test(node.text) ? 1 : 0);
+        return (
+          n +
+          (node.text.startsWith('-') ? 1 : 0) +
+          (/^-?[a-z]+:/.test(node.text) && !/^-?offset:/.test(node.text) ? 1 : 0)
+        );
       case 'predicate':
-        return n + (node.predicate.type === 'word' || node.predicate.type === 'quote' ? 0 : 1);
+        return n + (['word', 'quote', 'offset'].includes(node.predicate.type) ? 0 : 1);
     }
   };
   return walk(e, 0);

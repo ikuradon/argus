@@ -106,7 +106,7 @@ tests:
   # While the step has ingest stopped, the ingest-stopped alert is held back, for 30 minutes at most.
   - interval: 1m
     input_series:
-      - series: 'node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom",instance="h"}'
+      - series: 'argus_ingest_metrics_file_mtime_seconds{job="argus-ingest",instance="h"}'
         values: '0+0x60'
       - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
         values: '0+0x9 1+0x20 0+0x30'
@@ -117,9 +117,9 @@ tests:
       - eval_time: 8m
         alertname: ArgusIngestStopped
         exp_alerts:
-          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+          - exp_labels: { job: argus-ingest, instance: h }
             exp_annotations:
-              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+              summary: Argus ingest has stopped updating metrics or its metrics endpoint is unreachable
       # The step has been running for 10 to 25 minutes: held back.
       - eval_time: 20m
         alertname: ArgusIngestStopped
@@ -128,13 +128,13 @@ tests:
       - eval_time: 45m
         alertname: ArgusIngestStopped
         exp_alerts:
-          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+          - exp_labels: { job: argus-ingest, instance: h }
             exp_annotations:
-              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+              summary: Argus ingest has stopped updating metrics or its metrics endpoint is unreachable
   # An in-progress marker that was left behind does not silence anything for long.
   - interval: 1m
     input_series:
-      - series: 'node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom",instance="h"}'
+      - series: 'argus_ingest_metrics_file_mtime_seconds{job="argus-ingest",instance="h"}'
         values: '0+0x60'
       - series: 'argus_maintenance_meta_check_in_progress{job="argus-ingest",instance="h"}'
         values: '1+0x60'
@@ -147,9 +147,9 @@ tests:
       - eval_time: 40m
         alertname: ArgusIngestStopped
         exp_alerts:
-          - exp_labels: { job: argus-ingest, file: /run/argus-metrics/ingest.prom, instance: h }
+          - exp_labels: { job: argus-ingest, instance: h }
             exp_annotations:
-              summary: Argus ingest has stopped updating metrics or the collector is unavailable
+              summary: Argus ingest has stopped updating metrics or its metrics endpoint is unreachable
   # The last-event and reader-age alerts are held back the same way.
   - interval: 1m
     input_series:

@@ -770,24 +770,40 @@ fn json_content(headers: &hyper::HeaderMap) -> bool {
 
 const NIP11_DESCRIPTION: &str = "Read-only Nostr relay. Search is required in every REQ filter. Only live:true keeps subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
 
+/// With an upstream relay (v3 §6) Argus is the entrance, not a read-only relay.
+const NIP11_ENTRANCE: &str = "Nostr relay entrance. REQ and COUNT whose filters all carry search are answered by Argus (NIP-50); every other message, including EVENT, AUTH and REQ without search, is passed to the relay behind it. Search and other filters cannot be mixed in one REQ. The limitation figures describe search; passed messages follow the relay behind it, with at most max_subscriptions of its subscriptions per connection. Only live:true keeps search subscriptions open after EOSE. WebSocket lifetimes range from 90% to 100% of ws_max_lifetime. At expiry Argus sends close code 1001 without CLOSED subscription messages. Reconnect and resend REQ to resume.";
+
 fn nip11(server: &Server) -> Reply {
   let config = &server.limits.config;
+  let base = if server.upstream.is_some() {
+    NIP11_ENTRANCE
+  } else {
+    NIP11_DESCRIPTION
+  };
   let description = if server.os.is_some() {
     format!(
-      "{NIP11_DESCRIPTION} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
+      "{base} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
     )
   } else {
-    NIP11_DESCRIPTION.to_owned()
+    base.to_owned()
   };
-  let info = serde_json::json!({
+  // one figure a client can rely on for either side
+  let max_subscriptions = if server.upstream.is_some() {
+    config
+      .max_subscriptions
+      .min(config.upstream_max_subscriptions)
+  } else {
+    config.max_subscriptions
+  };
+  let mut info = serde_json::json!({
       "name": "Argus",
       "description": description,
-      "supported_nips": [1, 11, 50],
+      "supported_nips": [1, 11, 45, 50],
       "version": env!("CARGO_PKG_VERSION"),
       "limitation": {
           "max_limit": config.max_limit,
           "default_limit": config.default_limit,
-          "max_subscriptions": config.max_subscriptions,
+          "max_subscriptions": max_subscriptions,
           "max_total_subscriptions": config.max_total_subscriptions,
           "max_subscriptions_per_ip": server.limits.subscriptions_per_ip,
           "search_live_opt_in": true,
@@ -805,6 +821,13 @@ fn nip11(server: &Server) -> Reply {
           "restricted_writes": true
       }
   });
+  if server.upstream.is_some() {
+    // writes go to the relay behind: its policy, not Argus's, decides them
+    info["limitation"]
+      .as_object_mut()
+      .expect("limitation is an object")
+      .remove("restricted_writes");
+  }
   cors(response(
     StatusCode::OK,
     Some("application/nostr+json"),

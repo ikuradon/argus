@@ -1,9 +1,12 @@
-# 本番ホストの Alloy に渡す案
+# 配備先の Alloy に渡す案
 
-`scrape.alloy` の送出先を既存の中央の remote-write receiver に合わせる。
+`scrape.alloy` の送出先を既存の remote-write receiver に合わせる。Alloy はホストのネットワークで
+動かす（`network_mode: host`）。Argus の metrics は Compose の内部の監視用ネットワーク
+（`metrics`）にだけあり、ホストはその bridge のゲートウェイのアドレスを持つので、Alloy から
+直接届く。中継のプロセス、ホストの systemd、textfile のコピーは要らない（`docs/production.md`）。
 共有 Traefik の既存 scrape で router 指標が届く場合は、その経路を使う。
-新規 scrape が必要な場合は、共有 Traefik の実コンテナと内部 metrics ポートを確認し、
-serve と同じ方式でホストループバック `19191` に中継する。
+新規 scrape が必要な場合は、共有 Traefik の metrics の entry point をホストから届くネットワークで
+scrape する（公開ポートにはしない）。
 5xx は HTTP の親 router と WS router で集計し、親と子で同じ失敗を二重に数えない。
 検索 p95 は HTTP の search 子 router の成功応答から取る。
 `alerts.yaml` は 中央の Mimir テナントの ruler に取り込む。
@@ -15,7 +18,9 @@ metadata の整合性チェック（D45）には `ArgusMetaIntegrityCheckFailed`
 
 日次の書き出し（D49、`docs/runbook.md` の「日次の書き出し」）には `ArgusMetaExportFailed`、
 `ArgusMetaExportStale`（36 時間）、`ArgusR2MetaExportStale`（48 時間、または指標が 1 日ない）がある。最後のものは
-ホスト側の `r2-meta-export.sh` が `/run/argus-metrics/argus-r2-meta-export.prom` に書く指標を使う。
+R2 への複製ジョブ（`deploy/maintenance/r2-meta-export.sh`、D49）が書く指標を使う。このジョブの指標を
+scrape に載せる経路は、ジョブをコンテナとして入れるときに決める（`docs/production.md`）。それまで
+この規則は取り込まない。
 試験は `meta-export-alerts.test.yaml`。
 
 ## 公開経路の合成監視
@@ -29,55 +34,29 @@ metadata の整合性チェック（D45）には `ArgusMetaIntegrityCheckFailed`
 probe 系列の消失も発報する。意図した非公開期間はこの規則を無効化する。
 外向きプローブには固定の検索語を使い、利用者の値を渡さない。
 
-## serve の metrics
+## Argus の metrics の届き方
 
-Argus は `127.0.0.1:9090` に bind する。ホスト上の root 管理の systemd socket で
-`ListenStream=127.0.0.1:19190`、`Accept=yes` を設定する。
-対応するテンプレートサービスを `StandardInput=socket`、`StandardOutput=socket`、
-`RuntimeMaxSec=5s` とし、root 管理のスクリプトを `ExecStart` に指定する。
-以下の中継はホスト側の `nsenter` と `socat` を使う。
+| job | 待受（既定値） | 中身 |
+| --- | --- | --- |
+| `argus-serve` | `10.88.3.3:9090` | serve の指標。serve はこのアドレスだけで待ち受ける（公開の待ち受けは backend のアドレス） |
+| `argus-ingest` | `10.88.3.4:9091` | ingest が最後に書いた `ingest.prom`、その書き込み時刻 `argus_ingest_metrics_file_mtime_seconds`、週次検査の `argus_maintenance_*` |
+| `argus-mirror` | `10.88.3.5:19191` | mirror の指標（OpenSearch を使うときだけ） |
 
-```sh
-#!/bin/sh
-set -eu
-pid=$(docker inspect --format '{{.State.Pid}}' <project>-serve-1)
-test "$pid" -gt 1
-exec nsenter --target "$pid" --net socat STDIO TCP4:127.0.0.1:9090
-```
+アドレスは `.env` の `ARGUS_METRICS_SUBNET`・`ARGUS_METRICS_GATEWAY_IP`・`ARGUS_SERVE_METRICS_IP`・
+`ARGUS_INGEST_METRICS_IP`・`ARGUS_MIRROR_METRICS_IP` で変えられる（serve は `argus.toml` の
+`metrics_listen` も合わせる）。Alloy に Docker socket の権限は要らない。ホストから
+`curl -fsS http://10.88.3.3:9090/metrics` のように確かめる。serve を止めると scrape が失敗する
+（`up == 0`）ことも確かめる。
 
-ホストローカルの Alloy で `curl -fsS http://127.0.0.1:19190/metrics` を確認する。
-Alloy に Docker socket の権限を渡さず、socket とスクリプトの設置先を root 管理にする。
-serve 停止後に scrape が失敗することも確認する。
+ingest の停止は `argus_ingest_metrics_file_mtime_seconds` が進まないこと（ingest が書けなくなった）と
+`up{job="argus-ingest"} == 0`（ingest のプロセスがない）の両方で `ArgusIngestStopped` が拾う。
 
-## ingest の metrics
-
-root 管理の 30 秒周期の timer で、`state/ingest.prom` を
-`/run/argus-metrics/ingest.prom` に元の mtime を保って原子的に写す。
-出力先は root 所有で Alloy が読める専用ディレクトリとする。例は以下のとおり。
-
-```sh
-#!/bin/sh
-set -eu
-source=<deploy-dir>/state/ingest.prom
-install -d -m 0755 /run/argus-metrics
-test -f "$source" || exit 0
-tmp=$(mktemp /run/argus-metrics/.ingest.XXXXXX)
-trap 'rm -f -- "$tmp"' EXIT
-mtime=$(setpriv --reuid=23101 --regid=23101 --clear-groups stat -c %Y -- "$source")
-setpriv --reuid=23101 --regid=23101 --clear-groups cat -- "$source" > "$tmp"
-touch -m -d "@$mtime" "$tmp"
-chmod 0644 "$tmp"
-mv -f -- "$tmp" /run/argus-metrics/ingest.prom
-```
-
-週次の停止済みストア検査（`deploy/maintenance/weekly-meta-check.sh`、docs/runbook.md の
-"The weekly maintenance step"）は、同じ `/run/argus-metrics` に `argus-maintenance.prom` を原子的に書く
-（`argus_maintenance_meta_check_*`）。ingest が止まっている間は `argus_maintenance_meta_check_in_progress`
-が 1 になり、最長 30 分だけ `ArgusIngestStopped`・`ArgusLastEventOld`・`ArgusReaderOld` を抑える。
-失敗は `ArgusMaintenanceMetaCheckFailed`、8 日以上の未実施は `ArgusMaintenanceMetaCheckMissed` が出す。
-停止時も時刻を更新しないため、scrape 自体が成功していても mtime で検出できる。
-導入時に実際の `node_textfile_mtime_seconds{file=...}` の値を確かめ、
-名前が異なる場合はルールと揃える。backfill は spool の `backfill.prom` を
+週次の停止済みストア検査は ingest 自身が行う（`docs/runbook.md` の "The weekly maintenance step"）。
+ingest が止まっている間は `argus_maintenance_meta_check_in_progress` が 1 になり、最長 30 分だけ
+`ArgusIngestStopped`・`ArgusLastEventOld`・`ArgusReaderOld` を抑える。検査の間も新しい ingest の
+プロセスが `/metrics` に答えるので、この値は検査中も見える。失敗は `ArgusMaintenanceMetaCheckFailed`、
+8 日以上の未実施は `ArgusMaintenanceMetaCheckMissed` が出す。状態はデータディレクトリの
+`weekly-check.json` にあり、再起動しても消えない。backfill は spool の `backfill.prom` を
 実行中に見る。規則の同期期限は毎時照合を対象とする。
 `window="daily"` と `window="monthly"` の最終成功もダッシュボードに載せる。
 reader age は保持中の最古の reader の年齢で、更新のない期間にも増える。
@@ -85,19 +64,8 @@ reader age は保持中の最古の reader の年齢で、更新のない期間�
 
 ## argus-mirror の metrics と OpenSearch の規則
 
-検索を OpenSearch で動かすときだけ使う（`docs/runbook-opensearch.md`）。`argus-mirror` は
-内部ネットワークだけで `19191` を待つので、serve と同じ形の systemd socket で
-`ListenStream=127.0.0.1:19192` を受け、コンテナの netns の `127.0.0.1:19191` へ中継する。
-コンテナの指定には名前ではなく Compose の問い合わせを使う。
-
-```sh
-#!/bin/sh
-set -eu
-cd <配備ディレクトリ>
-pid=$(docker inspect --format '{{.State.Pid}}' "$(docker compose --profile search ps -q argus-mirror)")
-test "$pid" -gt 1
-exec nsenter --target "$pid" --net socat STDIO TCP4:127.0.0.1:19191
-```
+検索を OpenSearch で動かすときだけ使う（`docs/runbook-opensearch.md`）。`argus-mirror` の
+`/metrics` は監視用ネットワークの `ARGUS_MIRROR_METRICS_IP:19191` にある（上の表）。
 
 `opensearch-alerts.yaml` は backfill の完了後に ruler へ取り込み、戻すときは先に外す。
 試験は `opensearch-alerts.test.yaml`（`promtool test rules`）。ヒープと GC には指標がないので、

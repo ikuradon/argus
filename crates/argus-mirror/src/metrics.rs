@@ -1,12 +1,6 @@
 //! The mirror's Prometheus metrics (`argus_mirror_*`) and their `/metrics` listener.
 
-use std::{
-  io::{self, Read, Write},
-  net::{SocketAddr, TcpListener, TcpStream},
-  sync::Arc,
-  thread,
-  time::Duration,
-};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use prometheus::{Gauge, IntCounter, IntGauge, Registry, TextEncoder};
 
@@ -93,51 +87,7 @@ fn unquoted(reason: &str) -> String {
 /// Serve `GET /metrics` on `address` from a thread of its own, so a scrape is answered while the
 /// mirror reads the index. Returns the bound address.
 pub(crate) fn listen(address: SocketAddr, metrics: Arc<Metrics>) -> io::Result<SocketAddr> {
-  let listener = TcpListener::bind(address)?;
-  let bound = listener.local_addr()?;
-  thread::Builder::new()
-    .name("mirror-metrics".into())
-    .spawn(move || {
-      for stream in listener.incoming() {
-        match stream {
-          Ok(stream) => {
-            // A scraper that went away is not the mirror's problem.
-            let _ = answer(stream, &metrics);
-          }
-          Err(_) => thread::sleep(Duration::from_millis(100)),
-        }
-      }
-    })?;
-  Ok(bound)
-}
-
-fn answer(mut stream: TcpStream, metrics: &Metrics) -> io::Result<()> {
-  const LIMIT: Duration = Duration::from_secs(2);
-  stream.set_read_timeout(Some(LIMIT))?;
-  stream.set_write_timeout(Some(LIMIT))?;
-  let mut request = [0; 4096];
-  let mut read = 0;
-  // Read the whole header block: closing with unread input would reset the connection.
-  while read < request.len() && !request[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-    let count = stream.read(&mut request[read..])?;
-    if count == 0 {
-      break;
-    }
-    read += count;
-  }
-  let (status, body) = if request[..read].starts_with(b"GET /metrics ") {
-    match metrics.encode() {
-      Ok(body) => ("200 OK", body),
-      Err(_) => ("500 Internal Server Error", String::new()),
-    }
-  } else {
-    ("404 Not Found", String::new())
-  };
-  write!(
-    stream,
-    "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-    body.len()
-  )
+  argus_obs::metrics_http::listen(address, "mirror-metrics", move || metrics.encode().ok())
 }
 
 #[cfg(test)]
@@ -165,13 +115,7 @@ mod tests {
     let metrics = Arc::new(Metrics::new().unwrap());
     metrics.indexed.inc_by(3);
     let address = listen("127.0.0.1:0".parse().unwrap(), Arc::clone(&metrics)).unwrap();
-    let get = |path: &str| {
-      let mut stream = TcpStream::connect(address).unwrap();
-      write!(stream, "GET {path} HTTP/1.0\r\nHost: mirror\r\n\r\n").unwrap();
-      let mut response = String::new();
-      stream.read_to_string(&mut response).unwrap();
-      response
-    };
+    let get = |path: &str| argus_obs::metrics_http::get(address, path).unwrap();
     let response = get("/metrics");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("\nargus_mirror_indexed_total 3\n"));

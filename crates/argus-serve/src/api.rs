@@ -34,6 +34,65 @@ pub(crate) struct SearchRequest {
   /// The result order; the same values as the `sort:` key, which it must not contradict.
   #[serde(default, deserialize_with = "deserialize_sort")]
   sort: Option<SortParam>,
+  /// The NIP-01 conditions besides `search` and `limit` (`{filter}` requests; empty for `{q}`).
+  #[serde(skip)]
+  wire: Filter,
+}
+
+/// `{filter, cursor?}`: a NIP-01 filter with `search` (v3 §5). `search` is the query, `limit` the
+/// page size; the other conditions narrow the results like in a REQ. Pages follow `next_cursor`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilterRequest {
+  filter: Filter,
+  #[serde(default, deserialize_with = "deserialize_cursor")]
+  cursor: Option<String>,
+}
+
+const SEARCH_REQUIRED: Failure =
+  Failure::new(400, "search_required", "invalid: the filter needs search");
+
+impl SearchRequest {
+  /// Either body shape: `{q, limit?, cursor?, sort?}` or `{filter, cursor?}`.
+  fn decode(bytes: &[u8]) -> Result<Self> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Failure::INVALID)?;
+    if value.get("filter").is_none() {
+      return serde_json::from_value(value).map_err(|_| Failure::INVALID);
+    }
+    let FilterRequest { mut filter, cursor } =
+      serde_json::from_value(value).map_err(|_| Failure::INVALID)?;
+    let q = filter
+      .search
+      .take()
+      .ok_or(SEARCH_REQUIRED)?
+      .expose()
+      .clone();
+    let limit = filter.limit.take().unwrap_or_else(default_limit);
+    if !crate::ws::wire_tags_valid(&filter)
+      || crate::ws::wire_list_size(std::slice::from_ref(&filter)).is_none()
+    {
+      return Err(Failure::new(400, "filter_limit", "invalid: filter limit"));
+    }
+    Ok(Self {
+      q,
+      limit,
+      cursor,
+      sort: None,
+      wire: filter,
+    })
+  }
+
+  /// What a cursor is bound to: the canonical query, and the NIP-01 conditions when there are
+  /// any (a `{q}` cursor stays bound to the query alone). Lists count as sets: their order and
+  /// repeats do not matter.
+  fn binding(&self, query: &ParsedQuery) -> String {
+    let canonical = query.canonical().to_owned();
+    if self.wire == Filter::default() {
+      return canonical;
+    }
+    let wire = serde_json::to_string(&self.wire.normalized()).unwrap_or_default();
+    format!("{canonical}\0{wire}")
+  }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -253,7 +312,7 @@ struct Prepared {
 }
 
 pub(crate) async fn search(server: &Arc<Server>, bytes: &[u8]) -> Result<SearchResponse> {
-  let request: SearchRequest = serde_json::from_slice(bytes).map_err(|_| Failure::INVALID)?;
+  let request = SearchRequest::decode(bytes)?;
   if !(1..=100).contains(&request.limit) {
     return Err(Failure::INVALID);
   }
@@ -267,14 +326,23 @@ pub(crate) async fn search(server: &Arc<Server>, bytes: &[u8]) -> Result<SearchR
       "invalid: live requires WebSocket",
     ));
   }
+  if query.offset.is_some() {
+    // pages of the HTTP search follow `next_cursor`; `offset:` is for REQ (NIP-01 limit) pages
+    return Err(Failure::new(
+      422,
+      "offset_requires_websocket",
+      "unsupported: offset: over HTTP; page with next_cursor",
+    ));
+  }
   let relevance = relevance(&query, request.sort)?;
+  let binding = request.binding(&query);
   if let Some(os) = &server.os {
     return os_search(server, os, request, query, relevance, started, end).await;
   }
   let page = request
     .cursor
     .as_deref()
-    .map(|token| server.cursor.decode(token, query.canonical(), started))
+    .map(|token| server.cursor.decode(token, &binding, started))
     .transpose()?;
   let cursor_slot = page
     .as_ref()
@@ -324,11 +392,19 @@ pub(crate) async fn search(server: &Arc<Server>, bytes: &[u8]) -> Result<SearchR
         now: evaluated,
         keys: &keys,
       };
-      let query_hash = PageCursor::query_hash(query.canonical());
+      let query_hash = PageCursor::query_hash(&binding);
       let ranked = if let Some(cached) = page.as_ref().and_then(|page| this.cursor.ranked(page)) {
         cached
       } else {
-        let hits = rank(&this, &query, &first, &context, page.is_some(), budget);
+        let hits = rank(
+          &this,
+          &query,
+          &request.wire,
+          &first,
+          &context,
+          page.is_some(),
+          budget,
+        );
         this.metrics.candidate.observe(budget.candidates as f64);
         this.metrics.raw_bytes.observe(budget.raw_bytes as f64);
         Arc::new(Ranked {
@@ -406,17 +482,13 @@ fn query_class(expr: &argus_query::Expr) -> &'static str {
 fn rank(
   server: &Server,
   query: &ParsedQuery,
+  wire: &Filter,
   snapshot: &Snapshot,
   context: &QueryContext<'_>,
   past: bool,
   budget: &mut Budget,
 ) -> Result<Vec<Hit>> {
-  let compiled = CompiledQuery::new(
-    &server.generations.fields,
-    query,
-    Filter::default(),
-    context,
-  )?;
+  let compiled = CompiledQuery::new(&server.generations.fields, query, wire.clone(), context)?;
   compiled
     .search(
       &server.generations.fields,
@@ -719,6 +791,8 @@ struct OsPage {
   /// The key the request continued after (the cursor's), if any.
   after: Option<argus_os::SortKey>,
   query_hash: [u8; 32],
+  /// The NIP-01 conditions every hit is rechecked against (empty for `{q}`).
+  wire: Arc<Filter>,
   evaluated: u64,
   keys: Vec<(argus_query::Nip05, argus_nostr::Pubkey)>,
   bound: Option<u64>,
@@ -742,7 +816,7 @@ impl OsPage {
       let current = server.generations.selected(budget.deadline)?;
       let now = server.generations.now();
       let found = crate::os::resolve(fields, &current, &ids, budget)?;
-      let wire = Filter::default();
+      let wire: &Filter = &self.wire;
       let mut bytes = Vec::from(b"{\"hits\":[".as_slice());
       // (prefix length, consumed before, least expiry before) of each accepted hit.
       let mut accepted: Vec<(usize, Option<usize>, Option<u64>)> = Vec::with_capacity(self.limit);
@@ -754,7 +828,7 @@ impl OsPage {
       let bare_footer = self.footer(false, None, generation)?.encode(server)?;
       for (i, hit) in self.hits.iter().enumerate() {
         let Some((_, event)) =
-          crate::os::recheck(fields, &current, hit.id, found[i], &wire, now, budget)?
+          crate::os::recheck(fields, &current, hit.id, found[i], wire, now, budget)?
         else {
           dropped += 1;
           consumed = Some(i);
@@ -903,7 +977,7 @@ async fn os_search(
     .map(|token| {
       server
         .cursor
-        .decode_os(token, query.canonical(), relevance, started)
+        .decode_os(token, &request.binding(&query), relevance, started)
     })
     .transpose()?;
   let cursor_slot = cursor
@@ -944,10 +1018,9 @@ async fn os_search(
   drop(chosen);
   let translation = argus_os::translate(
     &query,
-    &Filter::default(),
+    &request.wire,
     &argus_os::Context {
       now: server.generations.now(),
-      evaluated,
       keys: &keys,
     },
     bound,
@@ -993,7 +1066,8 @@ async fn os_search(
     limit: request.limit,
     relevance,
     after,
-    query_hash: OsCursor::query_hash(query.canonical(), relevance),
+    query_hash: OsCursor::query_hash(&request.binding(&query), relevance),
+    wire: Arc::new(request.wire.clone()),
     evaluated,
     keys: keys.into_iter().collect(),
     bound,
@@ -1016,6 +1090,7 @@ async fn os_search(
           size,
           key.as_ref(),
           pit.as_ref().map(|(_, pit)| pit),
+          0,
         )
         .await
         .map_err(|error| {
@@ -1211,6 +1286,7 @@ mod tests {
       relevance: true,
       after: None,
       query_hash: [0; 32],
+      wire: Arc::default(),
       evaluated: now,
       keys: Vec::new(),
       bound: Some(4),

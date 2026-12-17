@@ -9,8 +9,11 @@ const frames = (page: Page) => {
   return sent;
 };
 
-test.describe('live:true against the real server (T30 T31 T32 T38)', () => {
-  test('the switch sends (root OR in parentheses) live:true over WS; HTTP never carries live', async ({
+type Req = [string, string, { search: string; limit: number; since?: number }];
+const reqsOf = (sent: unknown[]) => sent.filter((m) => (m as unknown[])[0] === 'REQ') as Req[];
+
+test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)', () => {
+  test('initial results, EOSE and new posts arrive over one REQ; the box and HTTP never carry live', async ({
     page,
     app,
     stack
@@ -21,40 +24,46 @@ test.describe('live:true against the real server (T30 T31 T32 T38)', () => {
       if (r.url().includes('/api/search')) httpBodies.push(r.postData() ?? '');
     });
     await app.goto(page);
+    await expect(page.getByTestId('live-switch')).toBeChecked();
     await searchBox(page).fill('猫 OR 犬');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
-    await expect(searchBox(page)).toHaveValue('(猫 OR 犬) live:true');
-    const req = sent.find((m) => (m as unknown[])[0] === 'REQ') as [string, string, { search: string; limit: number }];
-    expect(req[2]).toEqual({ search: '(猫 OR 犬) live:true', limit: 0 });
-    // new post arrives through the live subscription
+    await expect(searchBox(page)).toHaveValue('猫 OR 犬');
+    // the OR needs no parentheses: live:true applies to the whole expression
+    expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: '猫 OR 犬 live:true', limit: 20 }]);
+    // at the top of the page a new post goes straight into the list
     stack.publish([liveEvent(stack.now + 100, 1, '猫')]);
-    await expect(page.getByTestId('fresh-button')).toContainText('新着', { timeout: 15_000 });
-    await page.getByTestId('fresh-button').click();
-    await expect(page.getByTestId('fresh-list')).toContainText('live-1');
-    expect(httpBodies.filter((b) => b.includes('live'))).toEqual([]);
-    expect(httpBodies.some((b) => b.includes('"q":"猫 OR 犬"'))).toBe(true);
-  });
-
-  test('turning live off closes the subscription and stops delivery', async ({ page, app, stack }) => {
-    const sent = frames(page);
-    await app.goto(page);
-    await searchBox(page).fill('猫');
-    await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
-    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
-    await page.getByTestId('live-switch').uncheck();
-    await expect(searchBox(page)).toHaveValue('猫');
-    await expect.poll(() => sent.some((m) => (m as unknown[])[0] === 'CLOSE')).toBe(true);
-    // the server no longer holds a subscription, so nothing can be delivered
-    await expect.poll(async () => /argus_serve_open_subscriptions 0\b/.test(await stack.metrics())).toBe(true);
-    stack.publish([liveEvent(stack.now + 200, 2, '猫')]);
+    await expect(page.getByTestId('result-item').first()).toContainText('live-1', { timeout: 15_000 });
     await expect(page.getByTestId('fresh-button')).toHaveCount(0);
+    expect(httpBodies).toEqual([]);
+    expect(new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫 OR 犬')}`);
   });
 
-  test('editing the expression replaces the subscription (old closed first, one at a time)', async ({
+  test('scrolled down, new posts wait behind "新着 N 件"; the button puts them on top', async ({
+    page,
+    app,
+    stack
+  }) => {
+    await page.setViewportSize({ width: 800, height: 500 });
+    await app.goto(page);
+    // the new posts carry a word of their own: other tests count the posts of 写真
+    await searchBox(page).fill('写真 OR 夕焼け定点');
+    await searchBox(page).press('Enter');
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
+    await page.getByTestId('result-item').nth(10).scrollIntoViewIfNeeded();
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(64);
+    stack.publish([liveEvent(stack.now + 300, 3, '夕焼け定点'), liveEvent(stack.now + 300, 4, '夕焼け定点')]);
+    await expect(page.getByTestId('fresh-button')).toContainText('新着 2 件', { timeout: 15_000 });
+    await expect(page.getByTestId('result-item').first()).not.toContainText('live-');
+    await page.getByTestId('fresh-button').click();
+    await expect(page.getByTestId('fresh-button')).toHaveCount(0);
+    await expect(page.getByTestId('result-item').first()).toContainText('live-4');
+    await expect(page.getByTestId('result-item').nth(1)).toContainText('live-3');
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(64);
+  });
+
+  test('turning the switch off closes the subscription and stops delivery; the preference stays off', async ({
     page,
     app,
     stack
@@ -63,21 +72,41 @@ test.describe('live:true against the real server (T30 T31 T32 T38)', () => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
-    await searchBox(page).fill('犬 live:true');
+    await page.getByTestId('live-switch').uncheck();
+    await expect.poll(() => sent.some((m) => (m as unknown[])[0] === 'CLOSE')).toBe(true);
+    // the server no longer holds a subscription, so nothing can be delivered
+    await expect.poll(async () => /argus_serve_open_subscriptions 0\b/.test(await stack.metrics())).toBe(true);
+    stack.publish([liveEvent(stack.now + 200, 2, '猫')]);
+    await stack.mirrored();
+    await expect(page.getByTestId('result-item').first()).not.toContainText('live-2');
+    await expect(page.getByTestId('fresh-button')).toHaveCount(0);
+    // a later search stops at EOSE: the REQ has no live:true and the server closes it
+    await searchBox(page).fill('犬');
     await searchBox(page).press('Enter');
-    await expect.poll(() => sent.filter((m) => (m as unknown[])[0] === 'REQ').length).toBe(2);
+    await expect(page.getByTestId('results')).toBeVisible();
+    await expect.poll(() => reqsOf(sent).at(-1)?.[2]).toEqual({ search: '犬', limit: 20 });
+    await expect(page.getByTestId('live-switch')).not.toBeChecked();
+  });
+
+  test('a new search replaces the subscription (old closed first, one at a time)', async ({ page, app, stack }) => {
+    const sent = frames(page);
+    await app.goto(page);
+    await searchBox(page).fill('猫');
+    await searchBox(page).press('Enter');
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
+    await searchBox(page).fill('犬');
+    await searchBox(page).press('Enter');
+    await expect.poll(() => reqsOf(sent).length).toBe(2);
     const order = sent.map((m) => (m as unknown[])[0]);
     expect(order.indexOf('CLOSE')).toBeLessThan(order.lastIndexOf('REQ'));
-    expect(await stack.metrics()).toMatch(/argus_serve_open_subscriptions 1\b/);
+    await expect.poll(async () => /argus_serve_open_subscriptions 1\b/.test(await stack.metrics())).toBe(true);
   });
 
   test('closing the tab releases the subscription on the server', async ({ page, app, stack, context }) => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     await expect.poll(async () => /argus_serve_open_subscriptions [1-9]/.test(await stack.metrics())).toBe(true);
     await page.close();
@@ -87,18 +116,19 @@ test.describe('live:true against the real server (T30 T31 T32 T38)', () => {
     void context;
   });
 
-  test('too many operators: the switch is refused with the reason and the expression is untouched', async ({
+  test('too many operators for live:true: the results come once, the reason is shown, the box is untouched', async ({
     page,
     app
   }) => {
+    const sent = frames(page);
     await app.goto(page);
-    await searchBox(page).fill('猫 OR 犬 OR 鳥 OR 魚 OR 花');
+    const q = '猫 OR 犬 OR 鳥 OR 魚 OR 花 OR 草';
+    await searchBox(page).fill(q);
     await searchBox(page).press('Enter');
-    await expect(page.getByTestId('results')).toBeVisible();
-    await page.getByTestId('live-switch').click();
-    await expect(page.getByTestId('notice')).toContainText('演算子の上限');
-    await expect(page.getByTestId('live-switch')).not.toBeChecked();
-    await expect(searchBox(page)).toHaveValue('猫 OR 犬 OR 鳥 OR 魚 OR 花');
+    await expect(page.getByTestId('results').or(page.getByTestId('empty'))).toBeVisible();
+    await expect(page.getByRole('alert').filter({ hasText: '条件が多いため' })).toBeVisible();
+    expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: q, limit: 20 }]);
+    await expect(searchBox(page)).toHaveValue(q);
   });
 });
 
@@ -113,32 +143,62 @@ const ev = (n: number, createdAt = 1_700_000_000 + n) => ({
   sig: 'b'.repeat(128)
 });
 
+/**
+ * Plays the relay for the REQ sockets; `n` counts them in order. The page's COUNT socket (its first
+ * frame is a COUNT) is answered apart, with CLOSED, and never counted.
+ */
 async function scripted(page: Page, onConn: (ws: WebSocketRoute, n: number) => void) {
   let n = 0;
   await page.routeWebSocket(/.*/, (ws) => {
-    n += 1;
-    onConn(ws, n);
+    let kind: 'req' | 'count' | null = null;
+    let handler: ((m: string | Buffer) => void) | null = null;
+    const held: (string | Buffer)[] = [];
+    const route = {
+      send: (m: string | Buffer) => ws.send(m),
+      close: (o?: { code?: number; reason?: string }) => ws.close(o),
+      onMessage: (h: (m: string | Buffer) => void) => {
+        handler = h;
+        for (const m of held.splice(0)) h(m);
+      }
+    } as unknown as WebSocketRoute;
+    ws.onMessage((m) => {
+      const msg = JSON.parse(String(m)) as unknown[];
+      if (kind === null) {
+        kind = msg[0] === 'COUNT' ? 'count' : 'req';
+        if (kind === 'req') {
+          n += 1;
+          onConn(route, n);
+        }
+      }
+      if (kind === 'count') {
+        if (msg[0] === 'COUNT') ws.send(JSON.stringify(['CLOSED', msg[1], 'unsupported: COUNT']));
+        return;
+      }
+      if (handler) handler(m);
+      else held.push(m);
+    });
   });
 }
-const subOf = (m: string) => (JSON.parse(m) as unknown[])[1] as string;
 
 test.describe('scripted relay (T33 T34 T36)', () => {
-  test('a 1001 after EOSE reconnects with jitter and re-subscribes with a bounded limit; duplicates are dropped', async ({
+  test('a 1001 after EOSE: rx-nostr reconnects and asks again from shortly before the newest post; duplicates are dropped', async ({
     page,
     app
   }) => {
-    const reqs: { search: string; limit: number }[] = [];
+    const reqs: { search: string; limit: number; since?: number }[] = [];
     await scripted(page, (ws, n) => {
       ws.onMessage((m) => {
-        const msg = JSON.parse(String(m)) as [string, string, { search: string; limit: number }];
+        const msg = JSON.parse(String(m)) as Req;
         if (msg[0] !== 'REQ') return;
         reqs.push(msg[2]);
         if (n === 1) {
+          ws.send(JSON.stringify(['EVENT', msg[1], ev(5)]));
           ws.send(JSON.stringify(['EOSE', msg[1]]));
           ws.close({ code: 1001, reason: 'connection lifetime reached' });
         } else {
           ws.send(JSON.stringify(['EVENT', msg[1], ev(7)]));
           ws.send(JSON.stringify(['EVENT', msg[1], ev(7)]));
+          ws.send(JSON.stringify(['EVENT', msg[1], ev(5)]));
           ws.send(JSON.stringify(['EOSE', msg[1]]));
         }
       });
@@ -146,22 +206,23 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await expect(page.getByTestId('results')).toBeVisible();
-    await page.getByTestId('live-switch').check();
     await expect.poll(() => reqs.length, { timeout: 15_000 }).toBe(2);
-    expect(reqs[0]).toEqual({ search: '猫 live:true', limit: 0 });
-    expect(reqs[1]?.limit).toBe(50);
+    expect(reqs[0]).toEqual({ search: '猫 live:true', limit: 20 });
+    expect(reqs[1]).toEqual({ search: '猫 live:true', limit: 20, since: ev(5).created_at - 600 });
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
-    await expect(page.getByTestId('fresh-button')).toContainText('1 件');
+    await expect(page.getByTestId('result-item')).toHaveCount(2);
+    await expect(page.getByTestId('result-item').first()).toContainText('scripted-7');
   });
 
   test('a CLOSED followed by a 1001 of the same socket reconnects once (S4 shape)', async ({ page, app }) => {
     let conns = 0;
+    let reqs = 0;
     await scripted(page, (ws) => {
       conns += 1;
       ws.onMessage((m) => {
         const msg = JSON.parse(String(m)) as unknown[];
         if (msg[0] !== 'REQ') return;
+        reqs += 1;
         ws.send(JSON.stringify(['EOSE', msg[1]]));
         if (conns === 1) {
           ws.send(JSON.stringify(['CLOSED', msg[1], 'error: connection lifetime reached; please reconnect']));
@@ -173,30 +234,47 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
+    await page.clock.runFor(5_000);
     await expect.poll(() => conns, { timeout: 15_000 }).toBe(2);
+    await expect.poll(() => reqs).toBe(2);
     await page.clock.runFor(120_000);
     expect(conns).toBe(2);
+    expect(reqs).toBe(2);
   });
 
-  test('a slot-limit CLOSED stops without retrying and says so', async ({ page, app }) => {
+  test('no live slot left: the search still runs once without live:true, says why, and does not retry live', async ({
+    page,
+    app
+  }) => {
     let conns = 0;
+    const reqs: Req[2][] = [];
     await scripted(page, (ws) => {
       conns += 1;
       ws.onMessage((m) => {
-        const s = subOf(String(m));
-        if (JSON.parse(String(m))[0] === 'REQ') ws.send(JSON.stringify(['CLOSED', s, 'error: subscription limit']));
+        const j = JSON.parse(String(m)) as Req;
+        if (j[0] !== 'REQ') return;
+        reqs.push(j[2]);
+        if (j[2].search.endsWith('live:true')) ws.send(JSON.stringify(['CLOSED', j[1], 'error: subscription limit']));
+        else {
+          ws.send(JSON.stringify(['EVENT', j[1], ev(5)]));
+          ws.send(JSON.stringify(['EOSE', j[1]]));
+          ws.send(JSON.stringify(['CLOSED', j[1], 'live updates require live:true']));
+        }
       });
     });
     await page.clock.install();
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
+    await expect(page.getByTestId('result-item')).toHaveCount(1);
     await expect(page.getByRole('alert').filter({ hasText: '枠がいっぱい' })).toBeVisible();
-    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'stopped');
+    await expect(page.getByTestId('error')).toHaveCount(0);
     await page.clock.runFor(120_000);
     expect(conns).toBe(1);
+    expect(reqs).toEqual([
+      { search: '猫 live:true', limit: 20 },
+      { search: '猫', limit: 20 }
+    ]);
   });
 
   test('"live updates require live:true" on a live REQ is shown as a mismatch, not as success', async ({
@@ -215,29 +293,47 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'failed');
     await expect(page.getByRole('alert').filter({ hasText: '一致しません' })).toBeVisible();
   });
 
-  test('a close 1008 pauses reconnecting for a minute', async ({ page, app }) => {
+  test('rate-limited (CLOSED) and a close 1008 pause for a minute with the countdown', async ({ page, app }) => {
     let conns = 0;
+    let reqs = 0;
+    let at1008 = 0;
     await scripted(page, (ws) => {
       conns += 1;
       ws.onMessage((m) => {
-        if (JSON.parse(String(m))[0] === 'REQ') ws.close({ code: 1008 });
+        const j = JSON.parse(String(m)) as unknown[];
+        if (j[0] !== 'REQ') return;
+        reqs += 1;
+        if (reqs === 1) ws.send(JSON.stringify(['CLOSED', j[1], 'rate-limited: retry later']));
+        else if (reqs === 2) {
+          ws.send(JSON.stringify(['EOSE', j[1]]));
+          at1008 = conns;
+          ws.close({ code: 1008 });
+        } else ws.send(JSON.stringify(['EOSE', j[1]]));
       });
     });
     await page.clock.install();
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'paused');
-    await page.clock.runFor(50_000);
-    expect(conns).toBe(1);
-    await page.clock.runFor(15_000);
-    await expect.poll(() => conns).toBe(2);
+    await expect(page.getByTestId('countdown')).toBeVisible();
+    // a minute plus up to half a minute, drawn per client
+    await page.clock.runFor(55_000);
+    expect(reqs).toBe(1);
+    await page.clock.runFor(40_000);
+    await expect.poll(() => reqs).toBe(2);
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'paused');
+    // no reconnect for a minute after the 1008
+    await page.clock.runFor(55_000);
+    expect(conns).toBe(at1008);
+    await page.clock.runFor(40_000);
+    await expect.poll(() => conns).toBe(at1008 + 1);
+    await expect.poll(() => reqs).toBe(3);
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
   });
 
   test('a failed upgrade is just "connection failed": backoff, and a manual restart after attempts run out is offered', async ({
@@ -252,27 +348,30 @@ test.describe('scripted relay (T33 T34 T36)', () => {
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect.poll(() => conns, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
     await expect(page.getByTestId('live-state')).not.toHaveAttribute('data-state', 'live');
   });
 
-  test('a hidden tab closes the subscription after a minute and resumes when shown', async ({ page, app }) => {
+  test('a hidden tab closes the subscription after a minute and asks again from the newest post when shown', async ({
+    page,
+    app
+  }) => {
     const seen: string[] = [];
-    const limits: number[] = [];
+    const reqs: { search: string; limit: number; since?: number }[] = [];
     await scripted(page, (ws) => {
       ws.onMessage((m) => {
-        const j = JSON.parse(String(m)) as unknown[];
+        const j = JSON.parse(String(m)) as Req;
         seen.push(String(j[0]));
-        if (j[0] === 'REQ') limits.push((j[2] as { limit: number }).limit);
-        if (j[0] === 'REQ') ws.send(JSON.stringify(['EOSE', j[1]]));
+        if (j[0] !== 'REQ') return;
+        reqs.push(j[2]);
+        if (reqs.length === 1) ws.send(JSON.stringify(['EVENT', j[1], ev(5)]));
+        ws.send(JSON.stringify(['EOSE', j[1]]));
       });
     });
     await page.clock.install();
     await app.goto(page);
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
-    await page.getByTestId('live-switch').check();
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { value: true, configurable: true });
@@ -285,21 +384,18 @@ test.describe('scripted relay (T33 T34 T36)', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await page.clock.runFor(2000);
-    await expect.poll(() => seen.filter((x) => x === 'REQ').length).toBe(2);
-    // the return is a recovery: a bounded initial batch instead of limit 0
-    expect(limits).toEqual([0, 50]);
+    await expect.poll(() => reqs.length).toBe(2);
+    expect(reqs[1]).toEqual({ search: '猫 live:true', limit: 20, since: ev(5).created_at - 600 });
+    await expect(page.getByTestId('result-item')).toHaveCount(1);
   });
 });
 
 test.describe('NIP-11 decides whether live may start (3)', () => {
-  test('without the capability a hand-written live:true runs HTTP only and no WebSocket is opened', async ({
+  test('without the capability newest order is a one-shot REQ: no live:true, the switch is off and says why', async ({
     page,
     app
   }) => {
-    let sockets = 0;
-    page.on('websocket', () => {
-      sockets += 1;
-    });
+    const sent = frames(page);
     await page.route('**/', async (route) => {
       if ((route.request().headers()['accept'] ?? '').includes('nostr+json')) {
         const res = await route.fetch();
@@ -313,9 +409,8 @@ test.describe('NIP-11 decides whether live may start (3)', () => {
     await searchBox(page).fill('猫 live:true');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
-    await expect(page.getByTestId('notice')).toContainText('リアルタイムを使えない');
-    await expect(page.getByTestId('live-switch')).not.toBeChecked();
-    await page.keyboard.press('Escape');
-    expect(sockets).toBe(0);
+    expect(reqsOf(sent).map((r) => r[2])).toEqual([{ search: '猫', limit: 20 }]);
+    await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'idle');
+    await expect(page.getByTestId('live-state')).toContainText('使えません');
   });
 });

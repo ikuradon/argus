@@ -1,5 +1,5 @@
 {
-  "grammar_version": 2,
+  "grammar_version": 3,
   "valid": [
     {
       "q": "(foo OR bar) live:true mode:keyword",
@@ -448,36 +448,6 @@
       "warnings": []
     },
     {
-      "q": "since:0日前 until:1日前",
-      "ast": {
-        "type": "and",
-        "children": [
-          {
-            "type": "predicate",
-            "predicate": {
-              "type": "since",
-              "value": {
-                "type": "days_ago",
-                "value": 0
-              }
-            }
-          },
-          {
-            "type": "predicate",
-            "predicate": {
-              "type": "until",
-              "value": {
-                "type": "days_ago",
-                "value": 1
-              }
-            }
-          }
-        ]
-      },
-      "canonical": "since:今日 until:昨日",
-      "warnings": []
-    },
-    {
       "q": "猫 OR domain:example.org",
       "ast": {
         "type": "or",
@@ -674,9 +644,275 @@
       },
       "canonical": "(猫 OR 犬) sort:newest live:true",
       "warnings": []
+    },
+    {
+      "q": "foo OR bar live:true",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "foo"
+            }
+          },
+          {
+            "type": "and",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "bar"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "live",
+                  "value": true
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "canonical": "foo OR bar live:true",
+      "warnings": []
+    },
+    {
+      "q": "猫 OR 犬 sort:relevance",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "and",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "犬"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "sort",
+                  "value": "relevance"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "canonical": "猫 OR 犬 sort:relevance",
+      "warnings": []
+    },
+    {
+      "q": "猫 since:2024-02-29 until:2024-03-01",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "since",
+              "value": {
+                "type": "iso",
+                "value": {
+                  "year": 2024,
+                  "month": 2,
+                  "day": 29
+                }
+              }
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "until",
+              "value": {
+                "type": "iso",
+                "value": {
+                  "year": 2024,
+                  "month": 3,
+                  "day": 1
+                }
+              }
+            }
+          }
+        ]
+      },
+      "canonical": "猫 since:2024-02-29 until:2024-03-01",
+      "warnings": []
+    },
+    {
+      "q": "猫 sort:relevance offset:020",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "sort",
+              "value": "relevance"
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "offset",
+              "value": 20
+            }
+          }
+        ]
+      },
+      "canonical": "猫 sort:relevance offset:20",
+      "warnings": []
+    },
+    {
+      "q": "猫 OR 犬 offset:999",
+      "ast": {
+        "type": "or",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "猫"
+            }
+          },
+          {
+            "type": "and",
+            "children": [
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "word",
+                  "value": "犬"
+                }
+              },
+              {
+                "type": "predicate",
+                "predicate": {
+                  "type": "offset",
+                  "value": 999
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "canonical": "猫 OR 犬 offset:999",
+      "warnings": []
+    },
+    {
+      "q": "a -b -c -d -e -f offset:40",
+      "ast": {
+        "type": "and",
+        "children": [
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "word",
+              "value": "a"
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "b"
+              }
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "c"
+              }
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "d"
+              }
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "e"
+              }
+            }
+          },
+          {
+            "type": "not",
+            "child": {
+              "type": "predicate",
+              "predicate": {
+                "type": "word",
+                "value": "f"
+              }
+            }
+          },
+          {
+            "type": "predicate",
+            "predicate": {
+              "type": "offset",
+              "value": 40
+            }
+          }
+        ]
+      },
+      "canonical": "a -b -c -d -e -f offset:40",
+      "warnings": []
     }
   ],
   "invalid": [
+    {
+      "q": "foo OR live:true",
+      "code": "invalid_live_placement",
+      "span": {
+        "start": 7,
+        "end": 16
+      }
+    },
     {
       "q": "猫 live:",
       "code": "invalid_live_value",
@@ -723,14 +959,6 @@
       "span": {
         "start": 9,
         "end": 13
-      }
-    },
-    {
-      "q": "foo OR bar live:true",
-      "code": "invalid_live_placement",
-      "span": {
-        "start": 11,
-        "end": 20
       }
     },
     {
@@ -959,7 +1187,7 @@
     },
     {
       "q": "since:2025-02-29",
-      "code": "invalid_value",
+      "code": "invalid_date",
       "span": {
         "start": 0,
         "end": 16
@@ -1035,6 +1263,102 @@
       "span": {
         "start": 0,
         "end": 14
+      }
+    },
+    {
+      "q": "since:今日",
+      "code": "invalid_date",
+      "span": {
+        "start": 0,
+        "end": 12
+      }
+    },
+    {
+      "q": "猫 until:3日前",
+      "code": "invalid_date",
+      "span": {
+        "start": 4,
+        "end": 17
+      }
+    },
+    {
+      "q": "since:今週",
+      "code": "invalid_date",
+      "span": {
+        "start": 0,
+        "end": 12
+      }
+    },
+    {
+      "q": "since:2024-02-30",
+      "code": "invalid_date",
+      "span": {
+        "start": 0,
+        "end": 16
+      }
+    },
+    {
+      "q": "a OR (live:true sort:newest)",
+      "code": "invalid_live_placement",
+      "span": {
+        "start": 6,
+        "end": 15
+      }
+    },
+    {
+      "q": "猫 OR (sort:relevance live:true)",
+      "code": "invalid_sort_placement",
+      "span": {
+        "start": 8,
+        "end": 22
+      }
+    },
+    {
+      "q": "猫 offset:1000",
+      "code": "invalid_value",
+      "span": {
+        "start": 4,
+        "end": 15
+      }
+    },
+    {
+      "q": "猫 offset:-1",
+      "code": "invalid_value",
+      "span": {
+        "start": 4,
+        "end": 13
+      }
+    },
+    {
+      "q": "猫 offset:x",
+      "code": "invalid_value",
+      "span": {
+        "start": 4,
+        "end": 12
+      }
+    },
+    {
+      "q": "猫 -offset:20",
+      "code": "invalid_offset_placement",
+      "span": {
+        "start": 5,
+        "end": 14
+      }
+    },
+    {
+      "q": "猫 offset:20 offset:40",
+      "code": "invalid_offset_placement",
+      "span": {
+        "start": 14,
+        "end": 23
+      }
+    },
+    {
+      "q": "猫 OR offset:20",
+      "code": "invalid_offset_placement",
+      "span": {
+        "start": 7,
+        "end": 16
       }
     }
   ]

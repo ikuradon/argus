@@ -6,12 +6,14 @@ mod migrate;
 mod open;
 mod publication;
 mod state;
+pub mod weekly_check;
 mod writer;
 
 pub use export::{
   Backup, EXPORT_VERSION, ExportJob, Failure, GenerationKind, Manifest, Outcome,
   RETRY_SECONDS as BACKUP_RETRY_SECONDS, RowCounts, Schedule as BackupSchedule, newest_export,
 };
+pub use meta_check::now_unix as weekly_check_now;
 pub use meta_check::{CheckState, STATE_FILE, Verdict, check_stopped_store, read_state};
 pub use migrate::{Migrated, migrate_stopped_store};
 pub use publication::current;

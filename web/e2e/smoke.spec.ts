@@ -31,7 +31,8 @@ test.describe('browser smoke @smoke', () => {
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
     violations.push(...((await page.evaluate(() => (window as unknown as { __v?: string[] }).__v)) ?? []));
     expect(violations).toEqual([]);
-    expect(wsOrigins).toEqual([app.origin.replace(/^http:/, 'ws:')]);
+    // the live REQ socket and the short-lived NIP-45 COUNT socket, both to the page origin
+    expect([...new Set(wsOrigins)]).toEqual([app.origin.replace(/^http:/, 'ws:')]);
   });
 
   test('@smoke explicit public_origin: the WebSocket goes to exactly ws://localhost:<port>', async ({
@@ -39,11 +40,11 @@ test.describe('browser smoke @smoke', () => {
     stack
   }) => {
     await page.goto(`${stack.origin}/`);
+    // newest order is a REQ: the search itself opens the socket
+    const ws = page.waitForEvent('websocket');
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
-    const ws = page.waitForEvent('websocket');
-    await page.getByTestId('live-switch').check();
     expect((await ws).url()).toBe(`ws://localhost:${stack.proxyPort}/`);
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
   });

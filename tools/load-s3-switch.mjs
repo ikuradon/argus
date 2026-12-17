@@ -35,7 +35,6 @@ if (registrationLoad) {
   assert([1000, 1024, 1500, 1536, 2048].includes(target) && target <= subscriptionCap);
 }
 const distinct = process.env.ARGUS_S3_DISTINCT === '1';
-const relativeDate = process.env.ARGUS_S3_RELATIVE === '1';
 const liveLimitFailures = [];
 
 async function until(description, check, ms = 15_000) {
@@ -80,13 +79,12 @@ async function liveTiming() {
         ([key]) =>
           key.startsWith('argus_serve_live_stage_seconds_total{') ||
           key.startsWith('argus_serve_live_cache_total{') ||
-          key.startsWith('argus_serve_query_compiler_calls_total{') ||
-          key === 'argus_serve_live_date_rebuilds_total'
+          key.startsWith('argus_serve_query_compiler_calls_total{')
       )
       .map(([key, value]) => [key, Number(value)])
   );
   if (configuredCount && mode === 'mixed') {
-    assert.equal(Object.keys(tuple.work).length, 11, 'missing live stage measurements');
+    assert.equal(Object.keys(tuple.work).length, 10, 'missing live stage measurements');
   }
   return tuple;
 }
@@ -134,7 +132,6 @@ async function openSession(count) {
   ]);
   for (let sub = 0; sub < count; sub++) {
     let search = distinct ? `argus comparison fixture -absent${session * 3 + sub}` : 'argus comparison fixture';
-    if (relativeDate) search += ' since:今日';
     socket.send(JSON.stringify(['REQ', String(sub), { search: `${search} live:true`, limit: 0 }]));
     await until('initial EOSE', () => state.ready.has(String(sub)));
   }
@@ -383,9 +380,6 @@ try {
         'live worker recompiled a subscription'
       );
       assert.equal(stages['argus_serve_query_compiler_calls_total{path="live"}'], 0);
-      if (relativeDate) {
-        assert(stages.argus_serve_live_date_rebuilds_total > 0, 'relative date rebuild not observed');
-      }
     }
     assert.deepEqual(liveLimitFailures, [], `commits exceeded the ${liveLimitMs} ms adoption-to-enqueue limit`);
     if (pendingRegistration) {
@@ -450,7 +444,6 @@ try {
       {
         mode,
         distinct,
-        relativeDate,
         subscriptions: target,
         sockets: sockets.length,
         reserved,

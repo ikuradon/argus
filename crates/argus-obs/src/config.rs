@@ -33,6 +33,8 @@ pub struct Config {
   /// Upper bound for a graceful ingest shutdown. A shutdown that takes longer exits non-zero.
   pub shutdown_seconds: NonZeroU64,
   pub monthly_night_utc: [u64; 2],
+  /// The weekly stopped-store integrity check, run by ingest itself (D46): absent means never.
+  pub weekly_meta_check: Option<WeeklyMetaCheck>,
   pub backup_dir: Option<PathBuf>,
   pub signal_socket: Option<PathBuf>,
   pub spool_dir: Option<PathBuf>,
@@ -60,6 +62,7 @@ impl Default for Config {
       maintenance_seconds: NonZeroU64::new(60).unwrap(),
       shutdown_seconds: NonZeroU64::new(45).unwrap(),
       monthly_night_utc: [17, 20],
+      weekly_meta_check: None,
       backup_dir: None,
       signal_socket: None,
       spool_dir: None,
@@ -82,6 +85,10 @@ pub enum ConfigError {
   Source,
   #[error("monthly_night_utc must contain two increasing UTC hours between 0 and 24")]
   MonthlyNight,
+  #[error(
+    "weekly_meta_check must start inside monthly_night_utc, with margin_seconds of the window left"
+  )]
+  WeeklyMetaCheck,
   #[error("absolute_input_bytes must be positive and at least the size policy's byte limits")]
   SizeLimits,
   #[error(
@@ -96,6 +103,54 @@ pub enum ConfigError {
   Denylist,
   #[error("opensearch.url must be an http:// base URL and opensearch.timeout_ms positive")]
   OpenSearch,
+}
+
+/// When ingest stops itself for the weekly stopped-store check (D46): on `weekday_utc`, from
+/// `start_delay_seconds` after the start of `monthly_night_utc` until `margin_seconds` before its
+/// end, once per window. The restarted ingest then keeps most of the night for the monthly pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeeklyMetaCheck {
+  /// The UTC weekday on which the night window starts (`sun` is Monday 02:00 JST for 17:00 UTC).
+  pub weekday_utc: Weekday,
+  #[serde(default = "WeeklyMetaCheck::default_start_delay")]
+  pub start_delay_seconds: u64,
+  #[serde(default = "WeeklyMetaCheck::default_margin")]
+  pub margin_seconds: u64,
+}
+
+impl WeeklyMetaCheck {
+  fn default_start_delay() -> u64 {
+    300
+  }
+
+  fn default_margin() -> u64 {
+    5400
+  }
+
+  /// The UNIX-second range in which the step may start on the UTC day `day` (days since the
+  /// epoch), or `None` when `day` is not the configured weekday.
+  pub fn window(&self, day: u64, night: [u64; 2]) -> Option<std::ops::Range<u64>> {
+    // 1970-01-01 was a Thursday.
+    let weekday = (day + 4) % 7;
+    (weekday == self.weekday_utc as u64).then(|| {
+      let midnight = day * 86_400;
+      midnight + night[0] * 3600 + self.start_delay_seconds
+        ..(midnight + night[1] * 3600).saturating_sub(self.margin_seconds)
+    })
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+  Sun = 0,
+  Mon,
+  Tue,
+  Wed,
+  Thu,
+  Fri,
+  Sat,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +280,13 @@ impl Config {
         ConfigError::MonthlyNight
       });
     }
+    if let Some(weekly) = &config.weekly_meta_check {
+      let window = start * 3600 + weekly.start_delay_seconds
+        ..(end * 3600).saturating_sub(weekly.margin_seconds);
+      if window.is_empty() {
+        return Err(ConfigError::WeeklyMetaCheck);
+      }
+    }
     if config.absolute_input_bytes == 0
       || config.absolute_input_bytes
         < config
@@ -251,6 +313,18 @@ impl Config {
     }
     if config.opensearch.timeout_ms == 0 {
       return Err(ConfigError::OpenSearch);
+    }
+    if let Some(value) = env("ARGUS_NIP05_DENY_CIDRS")? {
+      // Checked by serve at start, which refuses an entry that is not an address or a prefix.
+      config.serve.nip05_deny_cidrs = value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    }
+    if let Some(value) = env("ARGUS_UPSTREAM_URL")? {
+      // Checked by serve at start (a ws:// URL without credentials); empty: no upstream relay.
+      config.serve.upstream_url = (!value.is_empty()).then_some(value);
     }
     const SEARCH_BACKEND: &str = "ARGUS_SEARCH_BACKEND";
     if let Some(value) = env(SEARCH_BACKEND)? {

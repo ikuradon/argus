@@ -1,5 +1,5 @@
 import { showCode, type Shown } from './messages';
-import type { Limitation, ParseOk, SearchPage } from './types';
+import type { Limitation, ParseOk } from './types';
 
 export class ApiError extends Error {
   constructor(
@@ -71,13 +71,6 @@ async function post<T>(path: string, body: unknown, signal: AbortSignal): Promis
 }
 
 export const parseQuery = (q: string, signal: AbortSignal): Promise<ParseOk> => post('/api/query/parse', { q }, signal);
-
-export const search = (
-  q: string,
-  limit: number,
-  cursor: string | undefined,
-  signal: AbortSignal
-): Promise<SearchPage> => post('/api/search', cursor ? { q, limit, cursor } : { q, limit }, signal);
 
 const DEFAULTS: Limitation = {
   max_limit: 100,

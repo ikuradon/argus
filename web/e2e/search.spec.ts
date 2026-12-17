@@ -1,4 +1,6 @@
 import { expect, searchBox, test } from './fixtures';
+// @ts-expect-error plain JS helper
+import { OS_URL } from './stack.mjs';
 
 test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
   test('a search shows results and the chips of the expression', async ({ page, app }) => {
@@ -22,35 +24,70 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await expect(page.getByTestId('empty')).not.toContainText(/削除|拒否|失効/);
   });
 
-  test('"もっと見る" continues with the cursor without duplicates and ends cleanly', async ({ page, app }) => {
-    await app.goto(page);
-    await searchBox(page).fill('写真');
-    await searchBox(page).press('Enter');
-    await expect(page.getByTestId('result-item')).toHaveCount(20);
-    await page.getByTestId('more-button').click();
-    await expect(page.getByTestId('result-item')).toHaveCount(40);
-    await page.getByTestId('more-button').click();
-    await expect(page.getByTestId('result-item')).toHaveCount(60);
-    await page.getByTestId('more-button').click();
-    await expect(page.getByTestId('end')).toContainText('これ以上の結果はありません');
-    const ids = await page
-      .getByTestId('result-item')
-      .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.id));
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(ids.length).toBe(70);
-  });
+  // relevance order pages with `offset:` over REQ (v3 §5); newest order with `until` over REQ, which
+  // needs the OpenSearch backend (tantivy answers in score order whatever sort: says). No search
+  // goes over HTTP.
+  for (const [order, suffix] of [
+    ['relevance', ' sort:relevance'],
+    ['newest', '']
+  ] as const) {
+    test(`"もっと見る" (${order}) continues without duplicates and ends cleanly`, async ({ page, app }) => {
+      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
+      const http: string[] = [];
+      page.on('request', (r) => {
+        if (r.url().includes('/api/search')) http.push(r.url());
+      });
+      await app.goto(page);
+      await searchBox(page).fill(`写真${suffix}`);
+      await searchBox(page).press('Enter');
+      const items = page.getByTestId('result-item');
+      await expect(items).toHaveCount(20);
+      // NIP-45 COUNT of the whole search
+      await expect(page.getByTestId('total')).toHaveText('（約 70 件中）');
+      if (order === 'newest') {
+        // newest order reads on by itself as the reader nears the end of the list
+        await expect(async () => {
+          await items.last().scrollIntoViewIfNeeded();
+          await expect(page.getByTestId('end')).toBeVisible({ timeout: 1000 });
+        }).toPass({ timeout: 30_000 });
+      } else {
+        await page.getByTestId('more-button').click();
+        await expect(items).toHaveCount(40);
+        await page.getByTestId('more-button').click();
+        await expect(items).toHaveCount(60);
+        await page.getByTestId('more-button').click();
+      }
+      await expect(page.getByTestId('end')).toContainText('これ以上の結果はありません');
+      const ids = await items.evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.id));
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids.length).toBe(70);
+      expect(http).toEqual([]);
+      if (order === 'newest') {
+        const times = await items
+          .locator('time')
+          .evaluateAll((els) => els.map((e) => e.getAttribute('datetime') ?? ''));
+        expect(times).toEqual([...times].sort().reverse());
+      }
+    });
 
-  test('changing the expression starts again from the first page', async ({ page, app }) => {
-    await app.goto(page);
-    await searchBox(page).fill('写真');
-    await searchBox(page).press('Enter');
-    await page.getByTestId('more-button').click();
-    await expect(page.getByTestId('result-item')).toHaveCount(40);
-    await searchBox(page).fill('猫 写真');
-    await searchBox(page).press('Enter');
-    await expect(page.getByTestId('result-item')).toHaveCount(7);
-    await expect(page.getByTestId('more-button')).toHaveCount(0);
-  });
+    test(`changing the expression starts again from the first page (${order})`, async ({ page, app }) => {
+      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
+      const http: string[] = [];
+      page.on('request', (r) => {
+        if (r.url().includes('/api/search')) http.push(r.url());
+      });
+      await app.goto(page);
+      await searchBox(page).fill(`写真${suffix}`);
+      await searchBox(page).press('Enter');
+      await expect(page.getByTestId('result-item')).toHaveCount(20);
+      await page.getByTestId('more-button').click();
+      await expect.poll(() => page.getByTestId('result-item').count()).toBeGreaterThanOrEqual(40);
+      await searchBox(page).fill(`猫 写真${suffix}`);
+      await searchBox(page).press('Enter');
+      await expect(page.getByTestId('result-item')).toHaveCount(7);
+      await expect(page.getByTestId('more-button')).toHaveCount(0);
+    });
+  }
 
   test('a syntax error shows the position and runs no search', async ({ page, app }) => {
     await app.goto(page);
@@ -110,6 +147,54 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await page.getByTestId('sort-newest').click();
     await expect(searchBox(page)).toHaveValue('猫 (kind:1 OR kind:0)');
     await expect(page.getByTestId('sort-newest')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('relative date words become JST days when the form is applied or the search runs', async ({ page, app }) => {
+    await page.clock.setFixedTime(new Date('2024-03-04T00:00:00+09:00')); // a Monday
+    await app.goto(page);
+    await page.getByTestId('advanced-button').click();
+    await page.locator('[data-field=all]').fill('猫');
+    await page.locator('[data-field=since]').fill('先週');
+    await page.locator('[data-field=until]').fill('昨日');
+    await expect(page.getByTestId('advanced-preview')).toHaveText('猫 since:先週 until:昨日');
+    await page.getByTestId('advanced-search').click();
+    await expect(searchBox(page)).toHaveValue('猫 since:2024-02-26 until:2024-03-03');
+    // the server accepted the days (the fixture has no posts in that week)
+    await expect(page.getByRole('status').first()).toHaveText('0 件を表示');
+    // typed in the box: resolved at submit, and the share link carries the day
+    await searchBox(page).fill('猫 until:今週');
+    await searchBox(page).press('Enter');
+    await expect(searchBox(page)).toHaveValue('猫 until:2024-03-10');
+    await expect(page).toHaveURL(/until%3A2024-03-10|until:2024-03-10/);
+  });
+
+  test('older links and saved searches with relative words still work; saving keeps days', async ({ page, app }) => {
+    await page.clock.setFixedTime(new Date('2024-03-04T00:00:00+09:00')); // a Monday
+    await page.addInitScript(() => {
+      if (!localStorage.getItem('argus.v2.saved'))
+        localStorage.setItem(
+          'argus.v2.saved',
+          JSON.stringify([{ id: 'old2', name: '先週の猫', q: '猫 since:先週', g: 2, createdAt: 0 }])
+        );
+    });
+    // a shared link written before grammar 3
+    await app.goto(page, `#q=${encodeURIComponent('猫 since:先週 until:昨日')}`);
+    await expect(searchBox(page)).toHaveValue('猫 since:2024-02-26 until:2024-03-03');
+    await expect(page).toHaveURL(/since%3A2024-02-26/);
+    await expect(page.getByRole('status').first()).toHaveText('0 件を表示');
+    // a grammar-2 saved search loads without the v1 question and runs with days
+    await page.getByTestId('saved-button').click();
+    await page.getByTestId('saved-item').filter({ hasText: '先週の猫' }).getByRole('button').first().click();
+    await expect(page.getByTestId('confirm-v1')).toHaveCount(0);
+    await expect(searchBox(page)).toHaveValue('猫 since:先週');
+    await searchBox(page).press('Enter');
+    await expect(searchBox(page)).toHaveValue('猫 since:2024-02-26');
+    // saving a draft with a relative word stores the days it means now
+    await searchBox(page).fill('犬 since:今週');
+    await page.getByTestId('saved-button').click();
+    await page.getByTestId('saved-save').click();
+    const stored = await page.evaluate(() => localStorage.getItem('argus.v2.saved') as string);
+    expect((JSON.parse(stored) as { q: string }[])[0]?.q).toBe('犬 since:2024-03-04');
   });
 
   test('profile results name themselves; the names preference hides names; a lone order is not written', async ({

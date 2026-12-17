@@ -249,6 +249,11 @@ describe('sort toggle', () => {
     expect(serialize(withSort(or(w('猫'), w('犬')), 'relevance') as Expr)).toBe('(猫 OR 犬) sort:relevance');
     expect(sortOf(null)).toBe('newest');
     expect(withSort(null, 'newest')).toBeNull();
+    // a sort: inside an OR branch still orders the whole query, and the toggle moves it to the top
+    const branch = or(w('猫'), and(w('犬'), sort('relevance')));
+    expect(sortOf(branch)).toBe('relevance');
+    expect(serialize(withSort(branch, 'newest') as Expr)).toBe('猫 OR 犬');
+    expect(serialize(withSort(branch, 'relevance') as Expr)).toBe('(猫 OR 犬) sort:relevance');
   });
 
   it('counts a typed exclusion as an operator', async () => {

@@ -1,23 +1,85 @@
 // Search controller: one "search version" binds search, paging, retries, export and live frames
 // (docs/s5-design.md §10.2, §10.3). Every await re-checks the version before touching state.
+// Newest order runs over one NIP-50 REQ that stays open (docs/v3-ui-design.md §2); relevance order
+// is one-shot REQs, one per page with `offset:` (§5). Searches never use the HTTP API; only the
+// parse (chips, form) does.
 
 import { showable } from './kinds';
-import { ApiError, loadLimitation, parseQuery, search } from './api';
+import { ApiError, loadLimitation, parseQuery } from './api';
 import { applyForm, toForm, type FormModel } from './form';
-import { LiveClient, type SocketFactory, type State, type StopReason } from './relay';
+import { PageError, TimelineClient, type Phase, type State, type StateInfo, type StopReason } from './timeline';
+import type { IWebSocketConstructor } from 'rx-nostr';
 import { RateGate } from './ratelimit';
-import { checkLimits, forHttp, hasLive, utf8ToUtf16, withLive } from './queryops';
+import { forHttp, hasLive, hasOffset, liveFits, offsetOf, pageSearch, sortOf, utf8ToUtf16, withLive } from './queryops';
 import { serialize } from './serialize';
+import { resolveDates, resolveDatesMapped } from './dates';
+import { GRAMMAR } from './storage';
+import { CountClient, type Total } from './count';
 import { CLOSED_TEXT, showCode, type Shown } from './messages';
-import type { Expr, Hit, Limitation, Nostr, SearchPage } from './types';
+import type { Expr, Hit, Limitation, Nostr } from './types';
 
-export const MAX_HITS = 200; // the server's depth; a consumed-rank cap, not a display promise
+/** The server's depth (`offset:` + limit stay below it): the most a relevance search can list. */
+export const MAX_HITS = 1000;
+/** Posts the newest-order list holds (initial, older pages and live); the oldest fall off the end. */
+export const MAX_LIST = 1000;
 export const MAX_FRESH = 500;
 /** Estimated bytes the page keeps for not-yet-shown live posts; older ones are dropped (and reported). */
 export const MAX_FRESH_BYTES = 16 * 1024 * 1024;
 export const AUTO_RETRIES = 2;
 export const LONG_RETRY_MS = 30_000;
-export const CURSOR_HINT_MS = 120_000;
+/** A rate-limited REQ: the relay asks for a minute (like the timeline's pause). */
+const CLOSED_PAUSE_MS = 60_000;
+
+/** Fixed relay CLOSED reasons -> the API error code and status they correspond to. */
+const CLOSED_CODES: Record<string, [string, number]> = {
+  'rate-limited: retry later': ['rate_limited', 429],
+  'rate-limited: client table full': ['rate_limited', 429],
+  'rate-limited: initial request capacity': ['busy', 503],
+  'error: search busy': ['busy', 503],
+  'error: initial search busy': ['busy', 503],
+  'error: initial search worker unavailable': ['busy', 503],
+  'error: search unavailable': ['search_unavailable', 503],
+  'error: search index behind': ['search_index_behind', 503],
+  'error: snapshot unavailable': ['snapshot_unavailable', 503],
+  'error: subscription limit': ['busy', 503],
+  'error: client subscription limit': ['busy', 503],
+  'error: connection subscription limit': ['busy', 503],
+  'error: subscription memory limit': ['busy', 503],
+  'error: query too expensive': ['query_too_expensive', 422],
+  'error: result too large': ['result_too_large', 422],
+  'unsupported: search mode': ['unsupported_mode', 422],
+  'unsupported: has:zap requires zap receipts': ['unsupported_has_zap', 422],
+  'invalid: query syntax': ['syntax', 400],
+  'invalid: positive query term required': ['positive_required', 400],
+  'invalid: query term has no tokens': ['empty_analysis', 400],
+  'invalid: query value or limit': ['invalid_value', 400],
+  'invalid: since: and until: take a date as YYYY-MM-DD (JST)': ['invalid_date', 400],
+  'invalid: NIP-05 could not be resolved': ['nip05_unresolved', 422]
+};
+
+/**
+ * A page REQ that ended without EOSE, as the API error the HTTP search would have given: the same
+ * texts, automatic retries and countdowns. Unknown reasons are classed by their prefix and never
+ * shown verbatim.
+ */
+export function closedError(e: PageError): ApiError {
+  if (e.reason === 'timeout')
+    return new ApiError(408, 'request_timeout', undefined, undefined, showCode('request_timeout', 408));
+  // the socket ended under the page (the server closes it on purpose when busy, out of request
+  // budget, at its lifetime or on shutdown): retried automatically like a busy answer, each try on
+  // a fresh socket; shown as a connection failure if it keeps failing
+  if (e.reason === 'unreachable')
+    return new ApiError(503, undefined, undefined, undefined, { title: '接続できませんでした。', retry: 'manual' });
+  const known = CLOSED_CODES[e.reason];
+  const [code, status] = known ??
+    ([
+      [undefined, e.reason.startsWith('rate-limited:') ? 429 : 0],
+      [undefined, e.reason.startsWith('error:') ? 503 : 0],
+      [undefined, e.reason.startsWith('unsupported:') ? 422 : 0],
+      [undefined, e.reason.startsWith('invalid:') ? 400 : 0]
+    ].find(([, s]) => s !== 0) as [undefined, number] | undefined) ?? [undefined, 0];
+  return new ApiError(status, code, undefined, status === 429 ? CLOSED_PAUSE_MS : undefined, showCode(code, status));
+}
 
 export interface ErrorView extends Shown {
   code?: string;
@@ -56,29 +118,37 @@ export class Controller {
   status = $state<Status>('idle');
   error = $state<ErrorView | null>(null);
   hits = $state<Hit[]>([]);
-  nextCursor = $state<string | null>(null);
-  cursorAt = $state(0);
   ended = $state(false);
   notice = $state<string | null>(null);
-  page = $state<SearchPage | null>(null);
+  /** Relevance order: the server's depth (MAX_HITS) is reached; no further page. */
+  capped = $state(false);
   limit = $state(20);
   limitation = $state<Limitation | null>(null);
   nip11Ok = $state(true);
-  liveOn = $state(false);
+  /** Newest order keeps the REQ open after EOSE and shows new posts (the only live switch). */
+  keepLive = $state(true);
+  /** The executed search is the newest-order REQ (false: relevance over HTTP). */
+  timeline = $state(false);
   liveState = $state<State>('idle');
   liveStop = $state<StopReason | null>(null);
   liveNote = $state<string | null>(null);
+  /** New posts held back while the reader is scrolled down ("新着 N 件"). */
   fresh = $state<Nostr[]>([]);
-  shownFresh = $state<Nostr[]>([]);
+  /** The reader is at the top of the list: new posts go straight into it. */
+  atTop = true;
   gapUncertain = $state(false);
   dropped = $state(0);
+  /** Newest order: older posts may exist below the list (a page came back full). */
+  olderLeft = $state(false);
+  /** NIP-45 COUNT of the executed search ("約 N 件"); null until answered or when it failed. */
+  total = $state<Total | null>(null);
   executedQuery = $state('');
+  /** Counts executions (searches and live switches); the share hash is rewritten on each, even for the same text. */
+  executions = $state(0);
   retrying = $state<{ inMs: number; attempt: number } | null>(null);
   busyMore = $state(false);
   /** Live posts were dropped (count or byte budget): the list may be incomplete. */
   freshTruncated = $state(false);
-  /** The overlap could not cover every result, so a gap before the subscription is neither found nor ruled out. */
-  gapUnverified = $state(false);
   /** Milliseconds an explicit action is held back by a server-requested pause (0 = not held). */
   held = $state(0);
   /** Absolute end (ms since the epoch) of the server-requested pause; the UI counts down to it. Display only. */
@@ -92,33 +162,38 @@ export class Controller {
   private abort = new AbortController();
   private parseAbort: AbortController | null = null;
   private parseTimer: ReturnType<typeof setTimeout> | null = null;
-  private httpQ: string | null = null;
+  /** Relevance order: the next page's `offset:` (results the server ranked before it). */
+  private relOffset = 0;
   private executedAst: Expr | null = null;
   private lock = false;
   readonly gate: RateGate;
-  private live: LiveClient;
+  private live: TimelineClient;
+  private counter: CountClient;
   composing = false;
 
-  constructor(opts: { factory?: SocketFactory; gate?: RateGate; wsUrl?: () => string } = {}) {
+  constructor(
+    opts: {
+      websocketCtor?: IWebSocketConstructor;
+      /** Test seam for the COUNT socket (default: `websocketCtor`). */
+      countWebsocketCtor?: IWebSocketConstructor;
+      gate?: RateGate;
+      wsUrl?: () => string;
+    } = {}
+  ) {
     this.gate = opts.gate ?? new RateGate();
     this.gate.onPause = (until) => {
       this.pauseUntil = until;
     };
-    this.live = new LiveClient({
-      url: opts.wsUrl ?? (() => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/`),
-      ...(opts.factory ? { factory: opts.factory } : {}),
-      maxLimit: () => this.limitation?.max_limit ?? 100,
-      maxSubId: () => this.limitation?.max_subid_length ?? 64,
-      maxMessage: () => this.limitation?.max_message_length ?? 65536,
-      onEvent: (e, phase) => this.onLiveEvent(e, phase),
-      onEose: (recovery) => void this.gapCheck(this.version, recovery),
-      onState: (s, info) => {
-        this.liveState = s;
-        this.liveStop = info.stop ?? null;
-        this.liveNote = info.stop
-          ? (CLOSED_TEXT[info.stop] ?? (info.stop === 'attempts' ? '再接続を繰り返したため停止しました。' : null))
-          : null;
-      },
+    const wsUrl = opts.wsUrl ?? (() => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/`);
+    this.counter = new CountClient(wsUrl, opts.countWebsocketCtor ?? opts.websocketCtor);
+    this.live = new TimelineClient({
+      url: wsUrl,
+      ...(opts.websocketCtor ? { websocketCtor: opts.websocketCtor } : {}),
+      onEvent: (e, phase) => this.onTimelineEvent(e, phase),
+      onEose: (info) => this.onTimelineEose(info),
+      onState: (s, info) => this.onTimelineState(s, info),
+      // the server said rate-limited: every request waits, and the page shows the same countdown as for a 429
+      onPause: (ms) => this.gate.pause(ms),
       onDropped: () => {
         this.dropped += 1;
       },
@@ -138,11 +213,6 @@ export class Controller {
     this.limit = Math.min(this.limit, r.limitation.max_limit);
   }
 
-  get liveAllowed(): boolean {
-    const l = this.limitation;
-    return !!l && l.search_live_opt_in && l.search_live_access === 'anyone';
-  }
-
   // ---- draft input and parse -------------------------------------------------------------
 
   setInput(text: string): void {
@@ -154,6 +224,15 @@ export class Controller {
       this.parseTimer = null;
       void this.parseNow('background');
     }, 400);
+  }
+
+  private typedSpan(
+    sent: string,
+    span: { start: number; end: number },
+    back: (i: number, end?: boolean) => number
+  ): { start: number; end: number } {
+    const s = this.spanToUtf16(sent, span);
+    return { start: back(s.start), end: back(s.end, true) };
   }
 
   private spanToUtf16(text: string, span: { start: number; end: number }): { start: number; end: number } {
@@ -171,11 +250,14 @@ export class Controller {
     }
     this.parseAbort?.abort();
     const ctl = (this.parseAbort = new AbortController());
+    // relative date words (grammar 2) are resolved here; the server takes days only
+    const resolved = resolveDatesMapped(text);
+    const sent = resolved.text;
     try {
       await this.waitGate(priority, ctl.signal);
-      const r = await parseQuery(text, ctl.signal);
+      const r = await parseQuery(sent, ctl.signal);
       if (at !== this.inputVersion) return null;
-      if (r.grammar_version !== 2)
+      if (r.grammar_version !== GRAMMAR)
         throw new ApiError(0, 'grammar_version', undefined, undefined, {
           title: 'サーバの検索文法の版がこの画面と合いません。',
           retry: 'none'
@@ -192,7 +274,8 @@ export class Controller {
           ast: null,
           canonical: '',
           warnings: [],
-          span: e.span ? this.spanToUtf16(text, e.span) : null,
+          // the server's position is in the resolved text: map it back to what was typed
+          span: e.span ? this.typedSpan(sent, e.span, resolved.back) : null,
           error: { ...e.shown, ...(e.code ? { code: e.code } : {}), status: e.status }
         };
         this.parsedAt = at;
@@ -231,6 +314,7 @@ export class Controller {
     this.abort.abort();
     this.abort = new AbortController();
     this.lock = false;
+    this.moreRun = null;
     this.busyMore = false;
     this.retrying = null;
     this.held = 0;
@@ -260,8 +344,7 @@ export class Controller {
         if (e.status === 429) this.gate.pause(e.retryAfterMs ?? 10_000);
         const transient = e.status === 429 || e.status === 503 || e.status === 408;
         const wait = e.retryAfterMs ?? (e.status === 503 ? 1000 * 2 ** retries : 3000);
-        const cursorLeft = this.nextCursor ? CURSOR_HINT_MS - (Date.now() - this.cursorAt) : Infinity;
-        if (!transient || retries >= AUTO_RETRIES || wait > LONG_RETRY_MS || wait + 5000 > cursorLeft) {
+        if (!transient || retries >= AUTO_RETRIES || wait > LONG_RETRY_MS) {
           this.retrying = null;
           throw e;
         }
@@ -286,22 +369,30 @@ export class Controller {
   /** Explicit search (Enter / button / saved search). The draft becomes the executed query. */
   async search(): Promise<void> {
     const version = this.bumpVersion();
+    // what runs is what the box shows: relative date words become JST days at submit
+    const resolved = resolveDates(this.input);
+    if (resolved !== this.input) {
+      this.input = resolved;
+      this.inputVersion += 1;
+    }
     const text = this.input;
     this.status = 'loading';
     this.error = null;
     this.notice = null;
+    this.liveBlocked = null;
+    this.liveAfterLoad = false;
+    this.pageUntil = 0;
+    this.total = null;
     this.live.stop();
+    this.timeline = false;
     this.fresh = [];
     this.freshBytes = 0;
-    this.shownFresh = [];
     this.gapUncertain = false;
-    this.gapUnverified = false;
     this.freshTruncated = false;
+    this.olderLeft = false;
     this.ended = false;
-    // the previous search's cursor must never be reused if this search fails
-    this.nextCursor = null;
-    this.httpQ = null;
-    this.cursorAt = 0;
+    this.capped = false;
+    this.relOffset = 0;
     try {
       if (this.parseTimer) {
         clearTimeout(this.parseTimer);
@@ -316,74 +407,158 @@ export class Controller {
         this.status = 'error';
         return;
       }
-      this.executedAst = view.ast;
-      this.httpQ = forHttp(view.ast);
-      this.executedQuery = view.canonical;
-      this.liveOn = false;
-      if (!this.httpQ) {
+      // `live:` written in the box sets the switch; the executed expression never carries it
+      const typed = findLive(view.ast);
+      if (typed !== null) this.keepLive = typed;
+      const ast = withLive(view.ast, false);
+      this.executedAst = ast;
+      if (!ast || !forHttp(ast)) {
         this.status = 'error';
         this.error = { title: '検索語を入力してください（リアルタイムの指定だけでは検索できません）。', retry: 'none' };
         return;
       }
-      const q = this.httpQ;
-      const page = await this.op(version, 'user', (s) => search(q, this.limit, undefined, s));
-      this.applyPage(page, true);
-      if (hasLive(view.ast)) {
-        // `live:true` was written by hand: the same single decision as every other start
-        if (this.startLive(version)) this.liveOn = true;
-        else this.notice = 'このサーバではリアルタイムを使えないため、通常の検索だけを実行しました。';
+      this.executedQuery = serialize(ast);
+      this.executions += 1;
+      // the total is asked once the search itself has gone out and answered (it must not take the
+      // request budget before the search does)
+      this.countFor = version;
+      if (sortOf(ast) === 'newest') {
+        this.timeline = true;
+        this.hits = [];
+        this.startTimeline(version);
+        return;
       }
+      // relevance order: one-shot REQ pages; a typed `offset:` is where the list starts
+      this.hits = [];
+      this.relOffset = offsetOf(ast);
+      await this.relevancePage(version, true);
+      this.startCount(version);
     } catch (e) {
       this.fail(e);
     }
   }
 
-  private parsedFor = '';
-
-  private applyPage(page: SearchPage, first: boolean): void {
-    // an id is owned by exactly one list inside a search version: HTTP pages skip ids the live
-    // list already holds, and the live list skips ids HTTP already shows
-    const add = page.hits.filter((h) => showable(h.event.kind) && (first || !this.known(h.event.id)));
-    this.hits = (first ? add : [...this.hits, ...add]).slice(0, MAX_HITS);
-    this.nextCursor = page.next_cursor;
-    if (first) this.cursorAt = Date.now(); // the 120 s clock starts at the first page and is never extended
-    this.ended = page.next_cursor === null;
-    this.page = page;
+  /**
+   * Relevance order: one page as a one-shot REQ from `relOffset` (v3 §5). The server may skip
+   * results it rechecks away and fill from further down, so pages can overlap: ids already shown
+   * are dropped. Returns how many posts were added.
+   */
+  private async relevancePage(version: number, first: boolean): Promise<number> {
+    const start = this.relOffset;
+    const ask = Math.min(this.limit, MAX_HITS - start);
+    const text = pageSearch(this.executedAst, start);
+    if (text === null) {
+      // ` offset:N` would take the expression over the length limit: no further page
+      this.olderLeft = false;
+      this.notice = '式が長いため、続きの結果は読み込めません。';
+      if (first) this.status = 'ready';
+      return 0;
+    }
+    const events = await this.op(version, 'user', () => this.reqPage(text, ask));
+    if (version !== this.version) return 0;
+    // ids shown so far (a plain record: this is not reactive state)
+    const seen: Record<string, true> = {};
+    if (!first) for (const h of this.hits) seen[h.event.id] = true;
+    const add: Hit[] = [];
+    for (const event of events) {
+      if (!showable(event.kind) || seen[event.id]) continue;
+      seen[event.id] = true;
+      add.push({ event, score: null });
+    }
+    this.relOffset = start + ask;
+    this.hits = first ? add : [...this.hits, ...add];
+    const full = events.length >= ask;
+    this.olderLeft = full && this.relOffset < MAX_HITS;
+    this.capped = full && this.relOffset >= MAX_HITS;
+    this.ended = !full;
     this.status = 'ready';
+    return add.length;
   }
 
-  /** "もっと見る": a single operation at a time; same executed query, cursor never edited. */
-  async more(): Promise<void> {
-    if (this.lock || !this.nextCursor || !this.httpQ || this.status === 'loading') return;
-    const version = this.version;
-    const q = this.httpQ;
-    const cursor = this.nextCursor;
-    if (this.cursorExpired()) {
-      this.notice = showCode('cursor_expired', 409).title;
-      this.nextCursor = null;
-      this.ended = false;
-      return;
+  /** One page REQ; a CLOSED or a timeout becomes the API error the HTTP search would have given. */
+  private async reqPage(search: string, limit: number): Promise<Nostr[]> {
+    try {
+      return await this.live.page(search, null, limit);
+    } catch (e) {
+      throw e instanceof PageError ? closedError(e) : e;
     }
+  }
+
+  private parsedFor = '';
+
+  /** The search version whose total is still to be asked (-1: none). */
+  private countFor = -1;
+
+  /** Asks the total of the executed search once, after its first page has been answered. */
+  private startCount(version: number): void {
+    if (version !== this.version || this.countFor !== version) return;
+    this.countFor = -1;
+    void this.loadCount(version, this.executedQuery);
+  }
+
+  /**
+   * The total to show next to the list: none once the list is complete (the list itself is the
+   * answer) and none below what is shown (the count is an upper bound taken once; live posts and
+   * per-document checks make the two differ).
+   */
+  get shownTotal(): Total | null {
+    const t = this.total;
+    if (!t || (this.ended && !this.full) || t.count < this.hits.length) return null;
+    return t;
+  }
+
+  /** "約 N 件": one COUNT per executed search, behind the user's own requests in the shared budget. */
+  private async loadCount(version: number, search: string): Promise<void> {
+    try {
+      await this.waitGate('background', this.abort.signal);
+      if (version !== this.version) return;
+      const total = await this.counter.count(search);
+      if (version === this.version) this.total = total;
+    } catch {
+      // no count (refused, busy, an older server): the page shows none
+    }
+  }
+
+  /** Whether "もっと見る" has something to load. */
+  get hasMore(): boolean {
+    // a full newest-order list (MAX_LIST) offers no older page: it would be cut off again
+    return this.olderLeft && !this.full;
+  }
+
+  /**
+   * "もっと見る": a single operation at a time, on the executed query. A call while a page is
+   * loading returns that page's request (an export waits for it instead of stopping early).
+   */
+  more(): Promise<void> {
+    if (this.moreRun) return this.moreRun;
+    const run = this.timeline ? this.older() : this.relevanceMore();
+    if (!this.lock) return run;
+    this.moreRun = run;
+    void run.finally(() => {
+      if (this.moreRun === run) this.moreRun = null;
+    });
+    return run;
+  }
+
+  /** The page request "もっと見る" has in flight (null: none). */
+  private moreRun: Promise<void> | null = null;
+
+  private async relevanceMore(): Promise<void> {
+    if (this.lock || !this.olderLeft || this.status === 'loading' || !this.executedAst) return;
+    const version = this.version;
     this.lock = true;
     this.busyMore = true;
     this.error = null;
     try {
-      const page = await this.op(version, 'user', (s) => {
-        // checked again at the last moment before the request leaves
-        if (this.cursorExpired())
-          throw new ApiError(409, 'cursor_expired', undefined, undefined, showCode('cursor_expired', 409));
-        return search(q, this.limit, cursor, s);
-      });
-      this.applyPage(page, false);
-    } catch (e) {
-      if (e instanceof ApiError && e.shown.retry === 'restart') {
-        this.notice = e.shown.title;
-        this.nextCursor = null;
-        this.ended = false;
-      } else {
-        this.fail(e);
-        if (this.hits.length > 0 && this.status === 'error') this.status = 'ready';
+      // a page made only of posts already shown (pages overlap): read on once more
+      for (let step = 0; step < 2; step += 1) {
+        const added = await this.relevancePage(version, false);
+        if (version !== this.version || added > 0 || !this.olderLeft) break;
       }
+    } catch (e) {
+      if (version !== this.version) return;
+      this.fail(e);
+      if (this.hits.length > 0 && this.status === 'error') this.status = 'ready';
     } finally {
       if (version === this.version) {
         this.lock = false;
@@ -392,8 +567,60 @@ export class Controller {
     }
   }
 
-  private cursorExpired(): boolean {
-    return Date.now() - this.cursorAt >= CURSOR_HINT_MS;
+  /** Newest order: the page before the oldest post shown (`until`, inclusive; known ids are dropped). */
+  private async older(): Promise<void> {
+    if (this.lock || !this.olderLeft || this.status === 'loading' || this.hits.length === 0) return;
+    const version = this.version;
+    // a typed `offset:` places the first page only: older pages go on from `until` without it
+    const q = pageSearch(this.executedAst, 0) ?? this.executedQuery;
+    this.lock = true;
+    this.busyMore = true;
+    this.error = null;
+    try {
+      // the oldest post of the first and older pages: a live post dated long ago (a late-indexed
+      // event) is shown but must not move the cursor past posts that were never read
+      let until = this.pageUntil || Math.min(...this.hits.map((h) => h.event.created_at));
+      for (let step = 0; step < 2; step += 1) {
+        // `until` is inclusive: ask for as many more as the posts of that second already shown
+        const shown = this.hits.filter((h) => h.event.created_at === until).length;
+        const ask = Math.min(this.limitation?.max_limit ?? 100, this.limit + shown);
+        await this.waitGate('user', this.abort.signal);
+        const events = await this.olderPage(q, until, ask, version);
+        if (version !== this.version) return;
+        this.pageUntil = events.reduce((m, e) => Math.min(m, e.created_at), until);
+        const add = events.filter((e) => showable(e.kind) && !this.known(e.id));
+        this.hits = [...this.hits, ...add.map((event) => ({ event, score: null }))].sort(byNewest).slice(0, MAX_LIST);
+        this.olderLeft = events.length >= ask && this.hits.length < MAX_LIST;
+        this.ended = !this.olderLeft;
+        // a full page of posts all already shown (one crowded second): step past that second once
+        if (add.length > 0 || !this.olderLeft) break;
+        until -= 1;
+        this.pageUntil = until;
+      }
+    } catch (e) {
+      if (version !== this.version || (e instanceof DOMException && e.name === 'AbortError')) return;
+      // rate-limited: the shared pause holds every request and shows the countdown
+      if (e instanceof PageError && e.action.type === 'pause') this.gate.pause(60_000);
+      this.error = { title: '続きを読み込めませんでした。', retry: 'manual' };
+    } finally {
+      if (version === this.version) {
+        this.lock = false;
+        this.busyMore = false;
+      }
+    }
+  }
+
+  /** One older page; once more on a fresh socket if the socket ended under it. */
+  private async olderPage(q: string, until: number, ask: number, version: number): Promise<Nostr[]> {
+    try {
+      return await this.live.page(q, until, ask);
+    } catch (e) {
+      if (!(e instanceof PageError) || e.reason !== 'unreachable') throw e;
+      await sleep(1000 + Math.random() * 100, this.abort.signal);
+      if (version !== this.version) throw new DOMException('stale', 'AbortError');
+      await this.waitGate('user', this.abort.signal);
+      return this.live.page(q, until, ask);
+    }
   }
 
   /** The current search version; an export remembers it and is abandoned when it changes. */
@@ -407,14 +634,14 @@ export class Controller {
    */
   async loadAll(): Promise<{ complete: boolean; loaded: number; stale: boolean; hits: Hit[] }> {
     const version = this.version;
-    while (this.nextCursor && version === this.version && this.hits.length < MAX_HITS) {
+    while (this.hasMore && version === this.version && this.hits.length < MAX_HITS) {
       const before = this.hits.length;
       await this.more();
       if (this.hits.length === before || this.notice || this.error) break;
     }
     if (version !== this.version) return { complete: false, loaded: 0, stale: true, hits: [] };
     return {
-      complete: this.nextCursor === null && !this.notice,
+      complete: !this.hasMore && !this.notice,
       loaded: this.hits.length,
       stale: false,
       hits: [...this.hits]
@@ -429,98 +656,139 @@ export class Controller {
 
   /** Manual retry: continue the shown search, or repeat it; the draft is not used. */
   async retry(): Promise<void> {
-    if (this.hits.length > 0 && this.nextCursor) await this.more();
+    if (this.hits.length > 0 && this.hasMore) await this.more();
     else await this.restart();
   }
 
-  // ---- live --------------------------------------------------------------------------------
+  // ---- newest-order timeline ----------------------------------------------------------------
 
-  /** The expression with live applied to the executed AST. Null when over the grammar limits. */
-  liveQuery(on: boolean): { text: string | null; reason?: string } {
-    const ast = withLive(this.executedAst ?? this.parse.ast, on);
-    if (!ast) return { text: null };
-    const r = checkLimits(ast);
-    if (!r.ok) return { text: null, reason: r.reason ?? 'limits' };
-    return { text: serialize(ast) };
+  get liveAllowed(): boolean {
+    const l = this.limitation;
+    return !!l && l.search_live_opt_in && l.search_live_access === 'anyone';
   }
 
-  async setLive(on: boolean): Promise<void> {
-    if (on && !this.liveAllowed) return;
-    const base = this.executedAst ?? this.parse.ast;
-    if (!base) {
-      this.notice = '先に検索語を入力してください。';
-      return;
-    }
-    const next = this.liveQuery(on);
-    if (on && next.text === null) {
-      this.notice =
-        next.reason === 'operators'
-          ? 'リアルタイムを付けると演算子の上限（5個）を超えるため、有効にできません。'
-          : 'リアルタイムを付けると式の長さの上限を超えるため、有効にできません。';
-      return;
-    }
-    const ast = withLive(base, on);
-    this.notice = null;
-    this.executedAst = ast;
-    this.liveOn = on;
-    this.input = ast ? serialize(ast) : '';
-    this.inputVersion += 1;
-    if (!this.httpQ) this.httpQ = forHttp(base);
-    // a new version: it aborts in-flight pages, releases the paging lock, and makes stale live frames drop
-    const version = this.bumpVersion();
-    if (on) {
-      if (!this.startLive(version)) this.liveOn = false;
-    } else {
-      this.live.stop();
-      this.fresh = [];
-      this.freshBytes = 0;
-      this.gapUncertain = false;
-      this.gapUnverified = false;
-      this.freshTruncated = false;
-    }
-    void this.parseNow('background');
+  /** The subscription keeps running after EOSE (newest order, the switch on, the server allows it). */
+  get liveOn(): boolean {
+    return this.timeline && this.liveWanted;
   }
 
-  /**
-   * The ONE place that decides whether a live subscription may start: search with a hand-written
-   * `live:true`, the switch, a manual restart and a tab coming back all go through here. Without
-   * the NIP-11 capability nothing opens and only HTTP is used.
-   */
-  private startLive(version: number, recovery = false): boolean {
-    if (!this.liveAllowed) return false;
-    const ast = withLive(this.executedAst, true);
-    if (!ast) return false;
-    this.live.start(serialize(ast), version, recovery);
-    return true;
+  /** Newest order can stay open: the switch, the server and the grammar limits all allow it. */
+  private get liveWanted(): boolean {
+    return this.keepLive && this.liveAllowed && liveFits(this.executedAst);
   }
 
-  pauseLive(): void {
-    if (this.liveOn) this.live.stop();
-  }
-  resumeLive(): void {
-    // coming back from a hidden tab is a recovery: limit 50 and the two-page overlap
-    if (this.liveOn && this.liveState === 'idle' && !this.startLive(this.version, true)) this.liveOn = false;
-  }
-  restartLive(): void {
-    if (!this.liveOn || !this.liveAllowed) return;
-    this.live.restart();
-  }
-
-  private known(id: string): boolean {
-    return (
-      this.hits.some((h) => h.event.id === id) ||
-      this.fresh.some((e) => e.id === id) ||
-      this.shownFresh.some((e) => e.id === id)
+  private startTimeline(version: number, resume = false): void {
+    if (version !== this.version || !this.executedQuery) return;
+    // resume from the newest post the subscription held, clamped to the time it arrived (a post
+    // dated in the future must not move `since` past the posts written after it arrived); the list
+    // itself (clamped to now) only when the timeline held none
+    const now = Math.floor(Date.now() / 1000);
+    const newest =
+      this.live.newestSeen || this.hits.reduce((m, h) => Math.max(m, Math.min(h.event.created_at, now)), 0);
+    const live = this.liveWanted;
+    this.liveBlocked =
+      this.keepLive && this.liveAllowed && !live
+        ? hasOffset(this.executedAst)
+          ? 'ページの指定（offset:）があるため、新着は受け取れません。'
+          : '条件が多いため、新着は受け取れません（演算子は5個まで・式の長さにも上限があります）。'
+        : null;
+    this.live.start(
+      { search: this.executedQuery, limit: this.limit, live },
+      resume && newest > 0 ? { since: newest } : undefined
     );
   }
 
-  private onLiveEvent(e: Nostr, _phase: 'initial' | 'live'): void {
-    this.addFresh(e);
+  /** Why the newest-order search could not stay open although the switch is on (shown with the state). */
+  private liveBlocked: string | null = null;
+  /** The switch went on while a one-shot REQ was loading: subscribe after its EOSE. */
+  private liveAfterLoad = false;
+  /** Oldest created_at of the first and older pages (0: none): where "もっと見る" goes on. */
+  private pageUntil = 0;
+
+  private onTimelineEvent(e: Nostr, phase: Phase): void {
+    if (!this.timeline) return;
+    if (phase === 'initial') this.pageUntil = this.pageUntil ? Math.min(this.pageUntil, e.created_at) : e.created_at;
+    if (!showable(e.kind) || this.known(e.id)) return;
+    if (phase === 'initial') {
+      this.hits = [...this.hits, { event: e, score: null }].sort(byNewest).slice(0, MAX_LIST);
+      return;
+    }
+    this.addLive(e);
   }
 
-  /** Adds a live post to the not-yet-shown list within a count and byte budget; drops are reported. */
-  private addFresh(e: Nostr): void {
-    if (!showable(e.kind) || this.known(e.id)) return;
+  private onTimelineEose(info: { phase: Phase; count: number; limit: number }): void {
+    if (!this.timeline) return;
+    if (info.phase === 'initial') {
+      this.olderLeft = info.count >= info.limit;
+      this.ended = !this.olderLeft;
+    } else if (info.phase === 'recovery' && info.count >= info.limit) {
+      // the REQ re-sent after a reconnect came back full (posts already held are not counted):
+      // posts between may be missing
+      this.gapUncertain = true;
+    }
+    if (this.status !== 'ready') {
+      // the first EOSE of this search, also one that came after a failure and a manual reconnect
+      if (info.phase !== 'initial') {
+        this.olderLeft = this.hits.length > 0;
+        this.ended = !this.olderLeft;
+      }
+      this.status = 'ready';
+      this.error = null;
+      this.startCount(this.version);
+    }
+    if (this.liveAfterLoad) {
+      this.liveAfterLoad = false;
+      // the switch went on while the one-shot REQ loaded: subscribe now, from the posts it brought
+      if (this.liveWanted && !this.live.keeps) this.startTimeline(this.version, true);
+    }
+  }
+
+  private onTimelineState(s: State, info: StateInfo): void {
+    const stop = info.stop ?? null;
+    this.liveState = s;
+    this.liveStop = stop;
+    this.liveNote = stop
+      ? (CLOSED_TEXT[stop] ??
+        (stop === 'attempts'
+          ? '再接続を繰り返したため停止しました。'
+          : stop === 'timeout'
+            ? 'サーバから応答がありません。'
+            : null))
+      : this.liveBlocked;
+    // the server has no live slot left: the client already asked again without live:true, so the
+    // search goes on; the note stays while that one-shot search is shown
+    if (info.fellBack && this.timeline) {
+      this.liveBlocked = CLOSED_TEXT.limit ?? null;
+      return;
+    }
+    // a subscription that ends before its first EOSE is the search failing
+    if (stop && this.timeline && this.status === 'loading') {
+      this.error = {
+        title:
+          stop === 'invalid'
+            ? '検索式を受け付けられませんでした。'
+            : stop === 'limit'
+              ? 'サーバが混み合っています。しばらくしてから再度お試しください。'
+              : stop === 'timeout' || stop === 'attempts'
+                ? 'サーバに接続できないか、応答がありません。'
+                : '検索できませんでした。',
+        retry: stop === 'invalid' || stop === 'unsupported' ? 'none' : 'manual'
+      };
+      this.status = 'error';
+    }
+  }
+
+  /** The reader scrolled: at the top, new posts go straight into the list. */
+  setAtTop(top: boolean): void {
+    this.atTop = top;
+  }
+
+  /** A live post: into the list when the reader is at the top (and nothing waits), else behind "新着 N 件". */
+  private addLive(e: Nostr): void {
+    if (this.atTop && this.fresh.length === 0) {
+      this.insert([e]);
+      return;
+    }
     const size = (x: Nostr): number => x.content.length * 3 + JSON.stringify(x.tags).length * 3 + 400;
     const next = [...this.fresh, e];
     let bytes = this.freshBytes + size(e);
@@ -535,38 +803,65 @@ export class Controller {
     this.freshBytes = bytes;
   }
 
-  showFresh(): void {
-    const sorted = [...this.fresh].sort((a, b) => b.created_at - a.created_at);
-    this.shownFresh = [...sorted, ...this.shownFresh].slice(0, MAX_FRESH);
-    this.fresh = [];
-    this.freshBytes = 0;
+  private insert(events: Nostr[]): void {
+    const merged = [...events.map((event) => ({ event, score: null })), ...this.hits].sort(byNewest);
+    if (merged.length > MAX_LIST) {
+      // the oldest fall off the end; a full list offers no "もっと見る" (the page says it is full)
+      this.olderLeft = false;
+      this.ended = false;
+    }
+    this.hits = merged.slice(0, MAX_LIST);
   }
 
-  /**
-   * After EOSE: HTTP page 1 (and page 2 on recovery) overlaps the gap before the subscription.
-   * Unknown ids join the live list. If a whole checked page is unknown and more results exist, the
-   * overlap cannot prove the gap is closed (low-ranked posts may sit outside it): that is reported.
-   */
-  private async gapCheck(version: number, recovery: boolean): Promise<void> {
-    const q = this.httpQ;
-    if (!q || version !== this.version) return;
-    try {
-      const first = await this.op(version, 'background', (s) => search(q, 20, undefined, s));
-      const unseen = first.hits.filter((h) => !this.known(h.event.id));
-      for (const h of unseen) this.addFresh(h.event);
-      // Whether ids on a page are already known says nothing about a gap (the order is relevance, not
-      // time); only the last cursor does. The overlap is a bounded relevance-ordered scan. Unless it reached the end of the results
-      // (no cursor left) it can neither find nor rule out a post that ranks lower: say "unverified".
-      if (first.next_cursor && !recovery) this.gapUnverified = true;
-      if (recovery && first.next_cursor) {
-        const second = await this.op(version, 'background', (s) => search(q, 20, first.next_cursor as string, s));
-        const more = second.hits.filter((h) => !this.known(h.event.id));
-        for (const h of more) this.addFresh(h.event);
-        if (second.next_cursor) this.gapUnverified = true;
-      }
-    } catch {
-      if (version === this.version) this.gapUncertain = true;
+  /** "新着 N 件": the held posts join the list (the page scrolls to the top). */
+  showFresh(): void {
+    const held = this.fresh;
+    this.fresh = [];
+    this.freshBytes = 0;
+    this.insert(held);
+  }
+
+  /** The switch: keep receiving new posts after the first results (newest order only). */
+  async setLive(on: boolean): Promise<void> {
+    this.keepLive = on;
+    if (!this.timeline || !this.executedQuery) return;
+    if (this.status === 'loading') {
+      // the first results are still coming: that REQ is never cut, the switch applies at its EOSE
+      this.liveAfterLoad = on;
+      if (on) this.live.keepAfterEose();
+      else this.live.finishAtEose();
+      return;
     }
+    if (on && this.liveWanted) this.startTimeline(this.version, true);
+    // posts waiting behind "新着 N 件" stay there: the subscription has already counted them as
+    // seen, so a later resume would not bring them again
+    else this.live.stop();
+  }
+
+  pauseLive(): void {
+    if (!this.liveOn) return;
+    // a hidden tab while the first results load: they still arrive, the subscription ends at EOSE
+    if (this.status === 'loading') this.live.finishAtEose();
+    else this.live.stop();
+  }
+  resumeLive(): void {
+    if (!this.liveOn) return;
+    if (this.status === 'loading') this.live.keepAfterEose();
+    // coming back from a hidden tab: ask again from shortly before the newest post held
+    else if (this.liveState === 'idle') this.startTimeline(this.version, true);
+  }
+
+  /** Newest order: the list holds MAX_LIST posts, the most it shows (no "もっと見る"). */
+  get full(): boolean {
+    return this.timeline ? this.hits.length >= MAX_LIST : this.capped;
+  }
+  restartLive(): void {
+    if (!this.liveOn) return;
+    this.live.restart();
+  }
+
+  private known(id: string): boolean {
+    return this.hits.some((h) => h.event.id === id) || this.fresh.some((e) => e.id === id);
   }
 
   // ---- form / chips ------------------------------------------------------------------------
@@ -592,7 +887,8 @@ export class Controller {
       return false;
     }
     const ast = applyForm(token ? token.ast : this.parse.ast, form);
-    this.setInput(ast ? serialize(ast) : '');
+    // the date presets (今日・今週 …) become JST days when the form is applied
+    this.setInput(ast ? resolveDates(serialize(ast)) : '');
     void this.parseNow('user');
     return true;
   }
@@ -601,7 +897,19 @@ export class Controller {
     this.bumpVersion();
     this.parseAbort?.abort();
     if (this.parseTimer) clearTimeout(this.parseTimer);
-    this.live.stop();
+    this.live.dispose();
+    this.counter.dispose();
     this.gate.close();
   }
+}
+
+/** Newest first; the same second by id (the server's order). */
+function byNewest(a: Hit, b: Hit): number {
+  return b.event.created_at - a.event.created_at || (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0);
+}
+
+/** The value of a `live:` written anywhere in the expression (outside a negation), or null. */
+function findLive(ast: Expr): boolean | null {
+  if (hasLive(ast)) return true;
+  return withLive(ast, false) !== null && serialize(withLive(ast, false) as Expr) !== serialize(ast) ? false : null;
 }

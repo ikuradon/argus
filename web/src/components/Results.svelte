@@ -11,7 +11,8 @@
     terms,
     who,
     now,
-    onopen
+    onopen,
+    onfresh
   }: {
     c: Controller;
     showScore: boolean;
@@ -20,7 +21,37 @@
     who: (pubkey: string) => ProfileText | undefined;
     now: number;
     onopen: (e: Nostr) => void;
+    onfresh: () => void;
   } = $props();
+
+  // newest order reads on as the reader nears the end of the list (v3 §4); the button stays for
+  // keyboards, errors and relevance order
+  let sentinel = $state<HTMLElement | null>(null);
+  let near = $state(false);
+  $effect(() => {
+    const el = sentinel;
+    // observed afresh after each page: the first report then says where the sentinel is now (the
+    // last report, from before the page landed, would ask for a second page at once)
+    if (!el || c.busyMore || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((entries) => (near = entries.some((e) => e.isIntersecting)), {
+      rootMargin: '800px 0px'
+    });
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      near = false;
+    };
+  });
+  // a page that added nothing stops the automatic reading (the button can still ask)
+  // (per executed search: a new search reads on again even with the same number of items)
+  let readAt = '';
+  $effect(() => {
+    if (!near || !c.timeline || !c.hasMore || c.busyMore || c.error || c.status !== 'ready') return;
+    const at = `${c.executions}:${c.hits.length}`;
+    if (at === readAt) return;
+    readAt = at;
+    void c.more();
+  });
 </script>
 
 {#snippet row(e: Nostr, score: number | null)}
@@ -28,29 +59,17 @@
 {/snippet}
 
 {#if c.fresh.length > 0}
-  <div class="more">
-    <button type="button" class="primary" data-testid="fresh-button" onclick={() => c.showFresh()}>
-      新着 {c.fresh.length} 件を表示
+  <div class="fresh">
+    <button type="button" class="primary" data-testid="fresh-button" onclick={onfresh}>
+      新着 {c.fresh.length} 件
     </button>
   </div>
 {/if}
 {#if c.gapUncertain}
   <div class="banner warn" data-testid="gap-warning">
     取りこぼしの可能性があります{c.freshTruncated ? '（新着が多く、古い分を省きました）' : ''}。
-    <button type="button" class="link" onclick={() => void c.restart()}>通常の検索で確認する</button>
+    <button type="button" class="link" onclick={() => void c.restart()}>検索し直す</button>
   </div>
-{/if}
-{#if c.gapUnverified}
-  <div class="banner warn" data-testid="gap-unverified">
-    新着の取りこぼしがないかは確認できていません（確認した範囲の後ろにも結果があります）。
-    <button type="button" class="link" onclick={() => void c.restart()}>通常の検索で確認する</button>
-  </div>
-{/if}
-{#if c.shownFresh.length > 0}
-  <h2 class="group-title mt12">新着</h2>
-  <ol class="results mt8" data-testid="fresh-list">
-    {#each c.shownFresh as e (e.id)}{@render row(e, null)}{/each}
-  </ol>
 {/if}
 {#if c.status === 'ready' && c.hits.length === 0}
   <div class="panel hero" data-testid="empty">
@@ -62,13 +81,8 @@
   <ol class="results" data-testid="results" aria-label="検索結果">
     {#each c.hits as h (h.event.id)}{@render row(h.event, h.score)}{/each}
   </ol>
-  {#if c.page?.partial}
-    <div class="banner warn" data-testid="partial">
-      一部の結果です{c.page.reason ? `（理由コード: ${c.page.reason}）` : ''}。
-      {#if c.page.coverage?.ratio != null}意味検索の対象 {Math.round(c.page.coverage.ratio * 100)}%{/if}
-    </div>
-  {/if}
-  {#if c.nextCursor}
+  {#if c.hasMore}
+    <div class="sentinel" bind:this={sentinel} aria-hidden="true"></div>
     <div class="more">
       <button
         type="button"
@@ -79,6 +93,12 @@
         {c.busyMore ? '読み込み中…' : 'もっと見る'}
       </button>
     </div>
+  {:else if c.full}
+    <p class="state end-note" data-testid="full">
+      {c.timeline
+        ? '表示は 1,000 件までです。古い投稿は条件を絞って検索してください。'
+        : '関連度順で表示できるのは上位 1,000 件までです。条件を絞って検索してください。'}
+    </p>
   {:else if c.ended}
     <p class="state end-note" data-testid="end">これ以上の結果はありません。</p>
   {/if}

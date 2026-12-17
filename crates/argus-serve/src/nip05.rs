@@ -10,6 +10,7 @@ use argus_query::Nip05;
 use http_body_util::Empty;
 use hyper::{Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
+use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::{
   net::TcpStream,
@@ -48,6 +49,8 @@ struct Cache {
 }
 
 struct Inner {
+  /// `[serve] nip05_deny_cidrs`: never connected to, like the reserved ranges.
+  deny: Vec<IpNet>,
   cache: Mutex<Cache>,
   waiters: Semaphore,
   dns: Arc<Semaphore>,
@@ -57,13 +60,36 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Nip05Resolver(Arc<Inner>);
 
+/// `[serve] nip05_deny_cidrs`: each entry a prefix (`192.0.2.0/24`) or a single address. An
+/// IPv4-mapped IPv6 entry is refused: answers in that form are never public, so it would match
+/// nothing, and the IPv4 address it means would stay allowed.
+pub(crate) fn deny_list(entries: &[String]) -> anyhow::Result<Vec<IpNet>> {
+  let mapped: IpNet = "::ffff:0:0/96".parse().expect("constant");
+  entries
+    .iter()
+    .map(|entry| {
+      let net = entry
+        .parse::<IpNet>()
+        .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
+        .map(|net| net.trunc())
+        .map_err(|_| anyhow::anyhow!("invalid serve nip05_deny_cidrs entry: {entry}"))?;
+      anyhow::ensure!(
+        !mapped.contains(&net),
+        "serve nip05_deny_cidrs entry {entry} is IPv4-mapped: write the IPv4 address"
+      );
+      Ok(net)
+    })
+    .collect()
+}
+
 impl Nip05Resolver {
-  pub fn new() -> Self {
+  pub fn new(deny: Vec<IpNet>) -> Self {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = ClientConfig::builder()
       .with_root_certificates(roots)
       .with_no_client_auth();
     Self(Arc::new(Inner {
+      deny,
       cache: Mutex::default(),
       waiters: Semaphore::new(MAX_WAITERS),
       dns: Arc::new(Semaphore::new(MAX_PENDING)),
@@ -167,13 +193,14 @@ impl Nip05Resolver {
       .try_acquire_owned()
       .map_err(|_| DNS_BUSY)?;
     let absolute = format!("{}.", id.domain);
+    let resolver = self.clone();
     let candidates = tokio::task::spawn_blocking(move || {
       // The DNS permit outlives the caller if libc is still resolving.
       let _permit = permit;
       let answers = (absolute.as_str(), 443)
         .to_socket_addrs()
         .map_err(|_| UNRESOLVED)?;
-      approved(answers)
+      approved(answers, &resolver.0.deny)
     })
     .await
     .map_err(|_| UNRESOLVED)??;
@@ -246,10 +273,12 @@ impl Drop for Driver {
 
 struct Approved(Vec<SocketAddr>);
 
-fn approved(answers: impl IntoIterator<Item = SocketAddr>) -> Result<Approved> {
+/// The whole answer is refused when any address is not public or is on the deny list, so a name
+/// cannot mix an allowed address with a refused one.
+fn approved(answers: impl IntoIterator<Item = SocketAddr>, deny: &[IpNet]) -> Result<Approved> {
   let mut candidates = Vec::new();
   for addr in answers {
-    if addr.port() != 443 || !public(addr.ip()) {
+    if addr.port() != 443 || !public(addr.ip()) || deny.iter().any(|net| net.contains(&addr.ip())) {
       return Err(UNRESOLVED);
     }
     if !candidates.contains(&addr) {
@@ -336,19 +365,63 @@ mod tests {
       "ff00::1",
     ] {
       let candidate = SocketAddr::new(ip.parse().unwrap(), 443);
-      assert!(approved([candidate]).is_err(), "{ip}");
+      assert!(approved([candidate], &[]).is_err(), "{ip}");
       assert!(
-        approved(["8.8.8.8:443".parse().unwrap(), candidate]).is_err(),
+        approved(["8.8.8.8:443".parse().unwrap(), candidate], &[]).is_err(),
         "{ip}"
       );
     }
     assert!(
-      approved([
-        "8.8.8.8:443".parse().unwrap(),
-        "[2606:4700::1111]:443".parse().unwrap()
-      ])
+      approved(
+        [
+          "8.8.8.8:443".parse().unwrap(),
+          "[2606:4700::1111]:443".parse().unwrap()
+        ],
+        &[]
+      )
       .is_ok()
     );
+  }
+
+  #[test]
+  fn the_deny_list_refuses_listed_public_addresses_and_any_answer_that_contains_one() {
+    let deny = deny_list(&[
+      "8.8.4.4".into(),
+      "1.1.1.0/24".into(),
+      "2606:4700::/32".into(),
+      // Host bits are ignored: the prefix counts.
+      "9.9.9.9/16".into(),
+    ])
+    .unwrap();
+    for ip in [
+      "8.8.4.4",
+      "1.1.1.1",
+      "1.1.1.255",
+      "2606:4700::1111",
+      "9.9.1.1",
+    ] {
+      let candidate = SocketAddr::new(ip.parse().unwrap(), 443);
+      assert!(approved([candidate], &deny).is_err(), "{ip}");
+      assert!(
+        approved(["8.8.8.8:443".parse().unwrap(), candidate], &deny).is_err(),
+        "{ip}"
+      );
+    }
+    for ip in ["8.8.8.8", "1.1.2.1", "2606:4701::1", "9.10.0.1"] {
+      let candidate = SocketAddr::new(ip.parse().unwrap(), 443);
+      assert!(approved([candidate], &deny).is_ok(), "{ip}");
+    }
+    assert!(deny_list(&[]).unwrap().is_empty());
+    for bad in [
+      "",
+      "1.2.3.4/33",
+      "example.com",
+      "1.2.3",
+      "::ffff:8.8.4.4",
+      "::ffff:8.8.0.0/112",
+    ] {
+      assert!(deny_list(&[bad.into()]).is_err(), "{bad}");
+    }
   }
 
   #[test]
@@ -365,7 +438,7 @@ mod tests {
 
   #[tokio::test]
   async fn identical_misses_join_and_new_resolutions_use_the_expired_keys_replacement() {
-    let resolver = Nip05Resolver::new();
+    let resolver = Nip05Resolver::new(Vec::new());
     let id = Nip05 {
       name: "_".into(),
       domain: "cache.example".into(),
@@ -443,6 +516,7 @@ mod tests {
       .with_root_certificates(roots)
       .with_no_client_auth();
     let resolver = Nip05Resolver(Arc::new(Inner {
+      deny: Vec::new(),
       cache: Mutex::default(),
       waiters: Semaphore::new(MAX_WAITERS),
       dns: Arc::new(Semaphore::new(MAX_PENDING)),

@@ -6,12 +6,14 @@ use std::fmt::{self, Write};
 use argus_nostr::{Address, EventId, Pubkey};
 use serde::{Deserialize, Serialize};
 
-pub use date::RelativeDate;
+pub use date::Day;
 pub use parser::parse;
 
-pub const GRAMMAR_VERSION: u8 = 2;
+pub const GRAMMAR_VERSION: u8 = 3;
 pub const MAX_SCALARS: usize = 256;
 pub const MAX_BYTES: usize = 1_024;
+/// How deep `offset:` pages may reach: `offset` plus the page size stays within this many results.
+pub const MAX_DEPTH: u16 = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Span {
@@ -53,8 +55,8 @@ pub enum Predicate {
   Reply(Reference),
   Kind(u16),
   Tag(String),
-  Since(RelativeDate),
-  Until(RelativeDate),
+  Since(Day),
+  Until(Day),
   Has(Media),
   Site(String),
   Include(String),
@@ -64,6 +66,8 @@ pub enum Predicate {
   Domain(String),
   Mode(Mode),
   Sort(Sort),
+  /// Results to skip (`offset:`), a page of a ranked list; below [`MAX_DEPTH`].
+  Offset(u16),
   Live(bool),
 }
 
@@ -151,6 +155,8 @@ pub struct ParsedQuery {
   pub live: Option<bool>,
   /// The `sort:` key, when given.
   pub sort: Option<Sort>,
+  /// The `offset:` key, when given.
+  pub offset: Option<u16>,
   canonical: String,
 }
 
@@ -168,7 +174,11 @@ impl ParsedQuery {
 
 impl Predicate {
   pub fn ignored(&self) -> bool {
-    self.warning().is_some() || matches!(self, Self::Mode(_) | Self::Sort(_) | Self::Live(_))
+    self.warning().is_some()
+      || matches!(
+        self,
+        Self::Mode(_) | Self::Sort(_) | Self::Offset(_) | Self::Live(_)
+      )
   }
 
   fn warning(&self) -> Option<&'static str> {
@@ -211,6 +221,7 @@ impl Predicate {
       Self::Domain(value) => ("domain", value.clone()),
       Self::Mode(Mode::Keyword) => ("mode", "keyword".into()),
       Self::Sort(sort) => ("sort", sort.as_str().into()),
+      Self::Offset(value) => ("offset", value.to_string()),
       Self::Live(value) => ("live", value.to_string()),
     };
     write!(output, "{key}:").expect("writing to String succeeds");

@@ -1,11 +1,33 @@
 name: argus
 
+# The 10.88.x.x defaults in this file are examples; a deployment sets its own addresses in .env.
+
 # The internal network of OpenSearch: any private range that overlaps nothing on the host. To move
 # it, set all three in .env.
 x-search-subnet: &search-subnet ${ARGUS_SEARCH_SUBNET:-10.88.2.0/24}
 # Dynamic addresses (serve, argus-mirror) come from here; OpenSearch's is fixed outside it.
 x-search-ip-range: &search-ip-range ${ARGUS_SEARCH_IP_RANGE:-10.88.2.128/25}
 x-opensearch-ip: &opensearch-ip ${ARGUS_OPENSEARCH_IP:-10.88.2.2}
+
+# The monitoring network: internal (no way out), but the host keeps its address on the bridge (the
+# gateway), so a scraper on the host network reaches the three metrics listeners on it, and the
+# metrics listen nowhere else. To move it, set these in .env, and serve's `metrics_listen` in
+# argus.toml to the serve address.
+x-metrics-subnet: &metrics-subnet ${ARGUS_METRICS_SUBNET:-10.88.3.0/24}
+x-metrics-ip-range: &metrics-ip-range ${ARGUS_METRICS_IP_RANGE:-10.88.3.128/25}
+x-metrics-gateway: &metrics-gateway ${ARGUS_METRICS_GATEWAY_IP:-10.88.3.1}
+x-serve-metrics-ip: &serve-metrics-ip ${ARGUS_SERVE_METRICS_IP:-10.88.3.3}
+x-ingest-metrics-ip: &ingest-metrics-ip ${ARGUS_INGEST_METRICS_IP:-10.88.3.4}
+
+# Serve's fixed addresses (argus.toml `listen`, `ws_listen` and `trusted_proxies` name them too).
+x-serve-backend-ip: &serve-backend-ip ${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}
+x-serve-edge-ip: &serve-edge-ip ${ARGUS_SERVE_EDGE_IP:-10.88.1.3}
+
+# The entrance's network (docs/api.md "入口"): serve and the relay behind it, nothing else. This project
+# creates it under a fixed name; the relay's own compose joins it as an external network with a fixed
+# address (10.88.4.2 by default). No address is handed out dynamically: both members are fixed.
+x-upstream-subnet: &upstream-subnet ${ARGUS_UPSTREAM_SUBNET:-10.88.4.0/29}
+x-serve-upstream-ip: &serve-upstream-ip ${ARGUS_SERVE_UPSTREAM_IP:-10.88.4.3}
 
 x-argus: &argus
   image: '${ARGUS_IMAGE:?Set ARGUS_IMAGE to the approved Argus image}'
@@ -48,12 +70,20 @@ services:
       - argus
     command: [ingest]
     user: '23101:23101'
+    environment:
+      ARGUS_CONFIG: /etc/argus.toml
+      # /metrics on the monitoring network only (ingest.prom, its age and the weekly check).
+      ARGUS_INGEST_METRICS_ADDR: ${ARGUS_INGEST_METRICS_IP:-10.88.3.4}:9091
     cpus: 2
     mem_limit: 4g
     memswap_limit: 4g
-    # Start through the runbook so a reboot cannot start an unfinished daytime bootstrap.
-    restart: 'no'
-    networks: [relay]
+    # The bootstrap is finished: come back after a reboot like the other services. The weekly
+    # check does not need the policy (ingest starts itself again in place), a crash does.
+    restart: unless-stopped
+    networks:
+      relay: {}
+      metrics:
+        ipv4_address: *ingest-metrics-ip
     volumes:
       - *config
       - type: bind
@@ -69,14 +99,18 @@ services:
         source: '${ARGUS_BACKUP_DIR:?Set ARGUS_BACKUP_DIR to the separate backup mount}'
         target: /var/backups/argus
         bind: { create_host_path: false }
+    # Fresh metrics without safe mode, or a weekly check in progress (it stops the writer for
+    # minutes; at most 30 since its last state change, as the alerts it holds back).
     healthcheck:
       test:
         - CMD-SHELL
         - >-
           test -r /var/lib/argus/ingest.prom &&
           grep -qx 'argus-backup-v1' /var/backups/argus/.argus-backup-volume &&
-          test "$$(($$(date +%s) - $$(stat -c %Y /var/lib/argus/ingest.prom)))" -lt 180 &&
-          grep -qx 'argus_ingest_safe_mode 0' /var/lib/argus/ingest.prom
+          { { test "$$(($$(date +%s) - $$(stat -c %Y /var/lib/argus/ingest.prom)))" -lt 180 &&
+          grep -qx 'argus_ingest_safe_mode 0' /var/lib/argus/ingest.prom; } ||
+          { grep -q '"in_progress":true' /var/lib/argus/weekly-check.json &&
+          test "$$(($$(date +%s) - $$(stat -c %Y /var/lib/argus/weekly-check.json)))" -lt 1800; }; }
       interval: 30s
       timeout: 3s
       retries: 3
@@ -85,6 +119,7 @@ services:
   serve:
     <<: *argus
     command: [serve]
+    # Unprivileged from the start: no capability, no_new_privs and a read-only root (x-argus).
     user: '23102:23102'
     # Search on OpenSearch is opt-in: `tantivy` (the default) never contacts it. Flip the backend in
     # .env and recreate serve (docs/runbook-opensearch.md).
@@ -92,6 +127,14 @@ services:
       ARGUS_CONFIG: /etc/argus.toml
       ARGUS_SEARCH_BACKEND: ${ARGUS_SEARCH_BACKEND:-tantivy}
       ARGUS_OPENSEARCH_URL: &opensearch-url ${ARGUS_OPENSEARCH_URL:-http://opensearch:9200}
+      ARGUS_SERVE_METRICS_IP: *serve-metrics-ip
+      # Addresses a NIP-05 lookup never connects to, on top of the reserved and private ranges:
+      # every public address of the host itself, and the organisation's own public ranges.
+      ARGUS_NIP05_DENY_CIDRS: ${ARGUS_NIP05_DENY_CIDRS?List the host's own public IPv4 addresses and the organization-owned public prefixes (or set it empty)}
+      # The entrance (docs/api.md): a ws:// relay that receives everything but search. Empty keeps
+      # serve read-only. The relay sits on the upstream network: with it at 10.88.4.2 the value
+      # is ws://10.88.4.2:7777/ (docs/production.md §3).
+      ARGUS_UPSTREAM_URL: ${ARGUS_UPSTREAM_URL:-}
     # serve's resolv.conf points at the managed resolver, not at Docker's, so the name is in /etc/hosts.
     extra_hosts:
       opensearch: *opensearch-ip
@@ -102,8 +145,7 @@ services:
     memswap_limit: 8g
     ulimits:
       nofile: { soft: 16384, hard: 16384 }
-    # Boot through the host firewall setup first. Retry process failures only.
-    restart: 'on-failure:5'
+    restart: unless-stopped
     tmpfs:
       - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23102,gid=23102
     sysctls:
@@ -113,14 +155,23 @@ services:
     expose: ['8080', '8081']
     # Create resolver.conf with this same address before starting serve (runbook §1).
     dns: ['${ARGUS_RESOLVER_IP:?Set ARGUS_RESOLVER_IP to the managed IPv4 resolver}']
-    # The 10.88.x.x defaults are examples; set the addresses of the site networks.
+    # No firewall: the public listeners (8080, 8081) bind only the backend address, which only
+    # Traefik shares (an internal network); the metrics listener binds only the metrics address;
+    # serve refuses a wildcard public listener beside a metrics address of its own. edge is the way
+    # out (NIP-05), search the way to OpenSearch and upstream the way to the relay behind the
+    # entrance; nothing listens on these three. A bind does not stop a neighbour on edge, or the
+    # relay on upstream, that sends raw packets (docs/production.md §3).
     networks:
       backend:
-        ipv4_address: ${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}
+        ipv4_address: *serve-backend-ip
       edge:
-        ipv4_address: ${ARGUS_SERVE_EDGE_IP:-10.88.1.3}
+        ipv4_address: *serve-edge-ip
         gw_priority: 1
       search: {}
+      metrics:
+        ipv4_address: *serve-metrics-ip
+      upstream:
+        ipv4_address: *serve-upstream-ip
     volumes:
       - *config
       - type: bind
@@ -139,7 +190,7 @@ services:
         - bash
         - -ec
         - >-
-          exec 3<>/dev/tcp/127.0.0.1/9090;
+          exec 3<>/dev/tcp/$$ARGUS_SERVE_METRICS_IP/9090;
           printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3;
           grep -qx 'argus_serve_reader_available 1' <&3
       interval: 15s
@@ -169,7 +220,7 @@ services:
     memswap_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-2560m}
     ulimits:
       nofile: { soft: 65536, hard: 65536 }
-    restart: 'on-failure:5'
+    restart: unless-stopped
     networks:
       search:
         ipv4_address: *opensearch-ip
@@ -202,7 +253,8 @@ services:
     environment:
       ARGUS_CONFIG: /etc/argus.toml
       ARGUS_OPENSEARCH_URL: *opensearch-url
-      ARGUS_MIRROR_METRICS_ADDR: 0.0.0.0:19191
+      # /metrics on the monitoring network only.
+      ARGUS_MIRROR_METRICS_ADDR: ${ARGUS_MIRROR_METRICS_IP:-10.88.3.5}:19191
       # Write load of a backfill, a rebuild or a repair; set in .env, empty means the default
       # (docs/runbook-opensearch.md §4).
       ARGUS_MIRROR_BULK_CONCURRENCY: ${ARGUS_MIRROR_BULK_CONCURRENCY:-} # default 8 requests
@@ -212,10 +264,13 @@ services:
     cpus: 2
     mem_limit: 2g
     memswap_limit: 2g
-    restart: 'on-failure:5'
+    restart: unless-stopped
     tmpfs:
       - /run/argus:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=23103,gid=23103
-    networks: [search]
+    networks:
+      search: {}
+      metrics:
+        ipv4_address: ${ARGUS_MIRROR_METRICS_IP:-10.88.3.5}
     depends_on:
       opensearch: { condition: service_healthy }
     volumes:
@@ -231,7 +286,7 @@ services:
         - bash
         - -ec
         - >-
-          exec 3<>/dev/tcp/127.0.0.1/19191;
+          exec 3<>/dev/tcp/$${ARGUS_MIRROR_METRICS_ADDR%:*}/$${ARGUS_MIRROR_METRICS_ADDR##*:};
           printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3;
           grep -qx 'argus_mirror_opensearch_up 1' <&3
       interval: 15s
@@ -269,7 +324,7 @@ networks:
     external: true
     name: ${ARGUS_BACKEND_NETWORK:?Set ARGUS_BACKEND_NETWORK to the site internal backend bridge}
   # Serve and the mirror to OpenSearch, nothing else. `isolated` leaves no host address on the
-  # bridge, so serve gets no new way out (deploy/serve-firewall.sh does not cover this network).
+  # bridge, so serve gets no way to the host through it.
   search:
     internal: true
     driver_opts:
@@ -278,6 +333,27 @@ networks:
       config:
         - subnet: *search-subnet
           ip_range: *search-ip-range
+  # ingest, serve and argus-mirror to the scraper on the host network, nothing else (see above).
+  # Internal: no route out. Each member's metrics listener binds only its address here.
+  metrics:
+    internal: true
+    ipam:
+      config:
+        - subnet: *metrics-subnet
+          ip_range: *metrics-ip-range
+          gateway: *metrics-gateway
+
+  # serve and the relay behind the entrance, nothing else (the relay's compose joins it as an
+  # external network under this name). Internal and `isolated`: no way out and no host address on
+  # the bridge, so neither member reaches the host or anything else through it.
+  upstream:
+    name: ${ARGUS_UPSTREAM_NETWORK:-argus_upstream}
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: *upstream-subnet
 
 volumes:
   opensearch-data:

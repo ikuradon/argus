@@ -12,6 +12,8 @@ export interface Stack {
   dir: string;
   originFor(name: string): string;
   publish(events: unknown[]): void;
+  /** Resolves once the mirror has copied what was published (OpenSearch mode; immediate otherwise). */
+  mirrored(): Promise<void>;
   metrics(): Promise<string>;
   stop(): Promise<void>;
 }

@@ -132,11 +132,11 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
     stack
   }) => {
     await page.goto(`${stack.origin}/`);
+    // newest order is a REQ: the search itself opens the socket
+    const ws = page.waitForEvent('websocket');
     await searchBox(page).fill('猫');
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
-    const ws = page.waitForEvent('websocket');
-    await page.getByTestId('live-switch').check();
     expect((await ws).url()).toBe(`ws://localhost:${stack.proxyPort}/`);
     await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
   });

@@ -157,7 +157,6 @@ async fn search_vectors_pass_through_the_rust_translation() {
   let keys = keys(&vectors);
   let context = Context {
     now: vectors.now,
-    evaluated: vectors.now,
     keys: &keys,
   };
   let mut failures = Vec::new();
@@ -279,7 +278,6 @@ async fn empty_leaves_origin_bound_sorts_and_paging() {
   let keys = keys(&vectors);
   let context = Context {
     now: vectors.now,
-    evaluated: vectors.now,
     keys: &keys,
   };
   // Leaves that analyse to nothing on both sides are the empty-word error; one side is enough.
@@ -580,7 +578,6 @@ async fn percolator_leaves_follow_the_search_rules() {
       let keys = BTreeMap::new();
       let context = Context {
         now: vectors.now,
-        evaluated: vectors.now,
         keys: &keys,
       };
       let translation = translate(&query, &Filter::default(), &context, None).ok()?;

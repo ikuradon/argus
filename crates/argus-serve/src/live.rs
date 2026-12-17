@@ -818,13 +818,7 @@ impl LiveHub {
       let started = Arc::new(OnceLock::new());
       let started_at = Instant::now();
       let matched = self
-        .match_batch(
-          source.as_ref(),
-          &snapshot,
-          &batch,
-          now,
-          Arc::clone(&started),
-        )
+        .match_batch(source.as_ref(), &snapshot, &batch, Arc::clone(&started))
         .await;
       self
         .metrics
@@ -1157,7 +1151,6 @@ impl LiveHub {
     source: Option<&Arc<LiveIndex>>,
     snapshot: &Arc<Snapshot>,
     batch: &[LiveMatchJob],
-    now: u64,
     started: Arc<OnceLock<Instant>>,
   ) -> std::result::Result<Vec<MatchResult>, LiveWorkError> {
     let Some(source) = source.cloned() else {
@@ -1195,7 +1188,7 @@ impl LiveHub {
         if let Some(gate) = shared {
           gate.stop_for(WORK * 4);
         }
-        Ok(source.match_batch(&batch, now, budget, &metrics, || {
+        Ok(source.match_batch(&batch, budget, &metrics, || {
           let _ = started.set(Instant::now());
           #[cfg(test)]
           if let Some(gate) = individual.take() {
@@ -1318,7 +1311,6 @@ impl LiveIndex {
   fn match_batch(
     &self,
     batch: &[(u64, Arc<QuerySet>)],
-    now: u64,
     parent: &Budget,
     metrics: &Metrics,
     mut before: impl FnMut(),
@@ -1337,7 +1329,7 @@ impl LiveIndex {
           SUBSCRIPTION_RAW_WORK,
         );
         let matches = self
-          .match_subscription(plan, now, &mut budget, &mut memo, metrics)
+          .match_subscription(plan, &mut budget, &mut memo, metrics)
           .map_err(|error| {
             if error.code == Failure::EXPENSIVE.code && parent.check().is_ok() {
               MatchFailure::Cost
@@ -1353,7 +1345,6 @@ impl LiveIndex {
   fn match_subscription(
     &self,
     plan: &QuerySet,
-    now: u64,
     budget: &mut Budget,
     memo: &mut MatchCache,
     metrics: &Metrics,
@@ -1374,21 +1365,15 @@ impl LiveIndex {
       let start_raw = budget.raw_bytes;
       let query = &filter.compiled;
       let hits = match &self.documents {
-        LiveDocuments::Ram { docs, events } => query.live_matches(
-          &self.searcher,
-          docs,
-          events,
-          now,
-          self.texts.as_ref(),
-          budget,
-        )?,
+        LiveDocuments::Ram { docs, events } => {
+          query.live_matches(&self.searcher, docs, events, self.texts.as_ref(), budget)?
+        }
         LiveDocuments::Published(doc) => query
           .live_match_at(
             &self.searcher,
             doc.address,
             &doc.event,
             doc.size,
-            now,
             self.texts.as_ref(),
             budget,
           )?
@@ -1457,7 +1442,7 @@ pub(crate) fn measure_ram(
     return Ok(jobs.into_iter().map(|(id, _)| (id, Vec::new())).collect());
   };
   index
-    .match_batch(&jobs, now, budget, &Metrics::new().unwrap(), || {})
+    .match_batch(&jobs, budget, &Metrics::new().unwrap(), || {})
     .into_iter()
     .map(|(id, matches)| Ok((id, matches?)))
     .collect()
@@ -1800,8 +1785,7 @@ mod tests {
         let interval = work.build(budget).unwrap();
         assert!(interval.end > position);
         if let Some(index) = interval.index {
-          for (n, result) in index.match_batch(&jobs, 200, budget, &Metrics::new().unwrap(), || {})
-          {
+          for (n, result) in index.match_batch(&jobs, budget, &Metrics::new().unwrap(), || {}) {
             delivered[n as usize].extend(result.unwrap().into_iter().map(|admission| admission.id));
           }
         }
@@ -1919,7 +1903,7 @@ mod tests {
           .iter()
           .map(|(id, job)| (*id, Arc::clone(job)))
           .collect();
-        let matches = index.match_batch(&jobs, 200, budget, &Metrics::new().unwrap(), || {});
+        let matches = index.match_batch(&jobs, budget, &Metrics::new().unwrap(), || {});
         let first = matches[0].1.as_ref().unwrap();
         let second = matches[1].1.as_ref().unwrap();
         assert_eq!(first, second);

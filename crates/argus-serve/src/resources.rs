@@ -243,7 +243,7 @@ impl Limits {
         && (1024..=512 * 1024).contains(&config.max_message_length)
         && config.ws_connections * (64 * 1024 + config.max_message_length * 3)
           <= 1024 * 1024 * 1024
-        && (1..=2048).contains(&config.max_total_subscriptions)
+        && (1..=4096).contains(&config.max_total_subscriptions)
         && (1..=config.max_total_subscriptions).contains(&subscriptions_per_ip)
         && (1..=SUBSCRIPTION_BYTES).contains(&config.subscription_memory_per_ip)
         && (isolated

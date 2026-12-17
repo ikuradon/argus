@@ -234,8 +234,7 @@ docker compose ps serve
 ```
 
 - serve の再起動なので、ライブ購読は一度切れる。切り替え前のカーソルは使えなくなる。
-- serve の固定 IP は変わらないので、firewall の適用し直しは要らない。`search` ネットワークは
-  ホスト側のアドレスを持たない（`isolated`）。
+- serve の固定 IP は変わらない。`search` ネットワークはホスト側のアドレスを持たない（`isolated`）。
 - 確認: runbook.md の公開確認（検索と NIP-50 の REQ）、serve の指標
   `argus_serve_search_backend_info{backend="opensearch"}`、`argus_serve_os_errors_total` が
   増えないこと。

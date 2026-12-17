@@ -8,6 +8,33 @@ export const LIMITS = { chars: 256, bytes: 1024, operators: 5 } as const;
 const pred = (predicate: Predicate): Expr => ({ type: 'predicate', predicate });
 const isLive = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'live';
 
+/**
+ * A modifier (`live:`, `sort:`, `mode:`) applies to the whole query wherever it is written, also as
+ * an AND term inside an OR branch (`a OR b live:true`, docs/query-grammar.md "修飾子の位置"). The
+ * first one outside a negation, or undefined.
+ */
+function findModifier(e: Expr, is: (x: Expr) => boolean): Expr | undefined {
+  if (is(e)) return e;
+  if (e.type === 'and' || e.type === 'or') {
+    for (const c of e.children) {
+      const found = findModifier(c, is);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+/** Removes every leaf `is` matches outside a negation; a group left with one child collapses. */
+function stripModifier(e: Expr, is: (x: Expr) => boolean): Expr | null {
+  if (is(e)) return null;
+  if (e.type === 'and' || e.type === 'or') {
+    const kids = e.children.map((c) => stripModifier(c, is)).filter((c): c is Expr => c !== null);
+    if (kids.length === 0) return null;
+    return kids.length === 1 ? (kids[0] as Expr) : { ...e, children: kids };
+  }
+  return e;
+}
+
 /** Children of the top-level AND (a lone expression counts as one child). */
 export function topChildren(e: Expr): Expr[] {
   return e.type === 'and' ? e.children : [e];
@@ -24,18 +51,15 @@ export function fromChildren(children: Expr[]): Expr | null {
  * by the serializer: `(a OR b) live:true`. Plain text appending is never used.
  */
 export function withLive(ast: Expr | null, on: boolean): Expr | null {
-  const rest = ast ? topChildren(ast).filter((c) => !isLive(c)) : [];
+  const base = ast ? stripModifier(ast, isLive) : null;
+  const rest = base ? topChildren(base) : [];
   if (on) rest.push(pred({ type: 'live', value: true }));
   return fromChildren(rest);
 }
 
 export function hasLive(ast: Expr | null): boolean {
-  return (
-    !!ast &&
-    topChildren(ast).some(
-      (c) => isLive(c) && c.type === 'predicate' && c.predicate.type === 'live' && c.predicate.value
-    )
-  );
+  const live = ast ? findModifier(ast, isLive) : undefined;
+  return live?.type === 'predicate' && live.predicate.type === 'live' && live.predicate.value;
 }
 
 /**
@@ -81,6 +105,48 @@ export function checkLimits(ast: Expr | null): LimitReport {
   else if (bytes > LIMITS.bytes) reason = 'bytes';
   else if (operators > LIMITS.operators) reason = 'operators';
   return { ok: !reason, chars, bytes, operators, reason };
+}
+
+const isOffset = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'offset';
+
+/** The expression asks for one page of a ranked list (`offset:`). */
+export function hasOffset(ast: Expr | null): boolean {
+  return !!ast && findModifier(ast, isOffset) !== undefined;
+}
+
+/** The `offset:` written in the expression (0 when none). */
+export function offsetOf(ast: Expr | null): number {
+  const found = ast ? findModifier(ast, isOffset) : undefined;
+  return found?.type === 'predicate' && found.predicate.type === 'offset' ? found.predicate.value : 0;
+}
+
+/**
+ * The REQ `search` of one relevance page (v3 §5): the expression without its `offset:`, then
+ * ` offset:N` when N > 0. A modifier may end the last OR branch (`a OR b offset:20` pages the whole
+ * query), so no parentheses (an operator) are added. Null when that text is over the length limits
+ * (`offset:` is not an operator).
+ */
+export function pageSearch(ast: Expr | null, offset: number): string | null {
+  const base = ast ? stripModifier(ast, isOffset) : null;
+  if (!base) return null;
+  const text = offset > 0 ? `${serialize(base)} offset:${offset}` : serialize(base);
+  return Array.from(text).length <= LIMITS.chars && new TextEncoder().encode(text).length <= LIMITS.bytes ? text : null;
+}
+
+/**
+ * Whether `<expression> live:true` (the REQ of a newest-order search that stays open) is within the
+ * grammar limits: `live:` is one more operator and a few more characters.
+ */
+export function liveFits(ast: Expr | null): boolean {
+  if (!ast) return false;
+  // `offset:` asks for one page of the first results: such a REQ cannot stay open
+  if (hasOffset(ast)) return false;
+  const text = `${serialize(ast)} live:true`;
+  return (
+    Array.from(text).length <= LIMITS.chars &&
+    new TextEncoder().encode(text).length <= LIMITS.bytes &&
+    countOperators(ast) + 1 <= LIMITS.operators
+  );
 }
 
 export function getAt(root: Expr, path: Path): Expr | undefined {
@@ -262,13 +328,14 @@ const isSort = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type 
 
 /** The order a top-level `sort:` asks for; newest when there is none. */
 export function sortOf(ast: Expr | null): 'newest' | 'relevance' {
-  const s = ast ? topChildren(ast).find(isSort) : undefined;
+  const s = ast ? findModifier(ast, isSort) : undefined;
   return s?.type === 'predicate' && s.predicate.type === 'sort' ? s.predicate.value : 'newest';
 }
 
 /** Sets the order: top-level `sort:` leaves are removed, and `sort:relevance` is appended when asked for (newest is the default). */
 export function withSort(ast: Expr | null, value: 'newest' | 'relevance'): Expr | null {
-  const rest = ast ? topChildren(ast).filter((c) => !isSort(c)) : [];
+  const base = ast ? stripModifier(ast, isSort) : null;
+  const rest = base ? topChildren(base) : [];
   if (value === 'relevance') rest.push(pred({ type: 'sort', value }));
   return fromChildren(rest);
 }

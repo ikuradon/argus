@@ -703,7 +703,7 @@ mod tests {
       .unwrap();
     assert_eq!(
       frame(&mut ws).await,
-      json!(["CLOSED", "probe", "unsupported: COUNT"])
+      json!(["CLOSED", "probe", "unsupported: COUNT needs search"])
     );
 
     published(
@@ -785,7 +785,7 @@ mod tests {
       .unwrap();
     assert_eq!(
       frame(&mut ws).await,
-      json!(["CLOSED", "probe", "unsupported: COUNT"])
+      json!(["CLOSED", "probe", "unsupported: COUNT needs search"])
     );
     if measure_publication {
       use crate::test_fixture::metric;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resolveDates } from '../lib/dates';
   import { makeSaved, parseImport, type Saved } from '../lib/storage';
 
   let {
@@ -28,7 +29,8 @@
       message = '保存する検索式がありません。';
       return;
     }
-    onchange([makeSaved(name.trim(), current), ...items].slice(0, 100));
+    // relative date words are saved as the days they mean now, like a search or a shared link
+    onchange([makeSaved(name.trim(), resolveDates(current)), ...items].slice(0, 100));
     name = '';
     message = '保存しました。';
   }

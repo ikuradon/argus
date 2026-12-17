@@ -2,11 +2,27 @@ import AxeBuilder from '@axe-core/playwright';
 import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, searchBox, test } from './fixtures';
+// @ts-expect-error plain JS helper
+import { OS_URL } from './stack.mjs';
 
 const axe = async (page: Page) =>
   (
     await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'best-practice']).analyze()
   ).violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(' | ')}`);
+
+/** Searches sent by a page: HTTP (relevance order) and REQ frames (newest order). */
+function countSearches(page: Page): () => number {
+  let n = 0;
+  page.on('request', (r) => {
+    if (r.url().endsWith('/api/search')) n += 1;
+  });
+  page.on('websocket', (ws) =>
+    ws.on('framesent', (f) => {
+      if (String(f.payload).startsWith('["REQ"')) n += 1;
+    })
+  );
+  return () => n;
+}
 
 async function run(page: Page, q = '猫') {
   await searchBox(page).fill(q);
@@ -17,7 +33,8 @@ async function run(page: Page, q = '猫') {
 test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
   test('axe finds no violations in the main states (light and dark)', async ({ page, app }) => {
     for (const scheme of ['light', 'dark'] as const) {
-      await page.emulateMedia({ colorScheme: scheme });
+      // colors only: without motion a dialog is not measured halfway through its fade-in
+      await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
       await app.goto(page);
       expect(await axe(page), `intro ${scheme}`).toEqual([]);
       await run(page);
@@ -100,10 +117,7 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
   });
 
   test('IME: Enter during composition does not search; the confirmed text does', async ({ page, app }) => {
-    let searches = 0;
-    page.on('request', (r) => {
-      if (r.url().endsWith('/api/search')) searches += 1;
-    });
+    const searches = countSearches(page);
     await page.clock.install();
     await app.goto(page);
     await searchBox(page).focus();
@@ -117,7 +131,7 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
       );
     });
     await page.clock.runFor(2000);
-    expect(searches).toBe(0);
+    expect(searches()).toBe(0);
     await page.evaluate(() => {
       const el = document.querySelector('[data-testid=search-input]') as HTMLInputElement;
       el.value = '猫';
@@ -125,7 +139,7 @@ test.describe('accessibility, keyboard, mobile, IME (T15 T16 T17 T18)', () => {
     });
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results')).toBeVisible();
-    expect(searches).toBe(1);
+    expect(searches()).toBe(1);
   });
 
   for (const [w, h] of [
@@ -212,7 +226,8 @@ test.describe('saved searches, export, hash (T12 T13)', () => {
     const stored = await page.evaluate(() => localStorage.getItem('argus.v2.saved') as string);
     expect(stored).not.toMatch(/synthetic|写真|cursor|npub/);
     await page.keyboard.press('Escape');
-    await page.reload();
+    // the address now carries the search (#q=); open the page without it
+    await page.goto(`${app.origin}/`);
     await page.getByTestId('saved-button').click();
     await page.getByTestId('saved-item').getByRole('button').first().click();
     await expect(searchBox(page)).toHaveValue('猫 OR 犬');
@@ -291,38 +306,115 @@ test.describe('saved searches, export, hash (T12 T13)', () => {
     expect(parsed[0]?.event.sig).toMatch(/^[0-9a-f]{128}$/);
   });
 
-  test('the share link puts the expression in the hash; opening it only fills the input', async ({ page, app }) => {
+  test('every search writes its expression into the hash; opening the link runs it once; nothing leaks into URLs', async ({
+    page,
+    app
+  }) => {
+    // every request of every page of this context: neither term may appear in a URL or a Referer
+    const leaks: string[] = [];
+    page.context().on('request', (r) => {
+      const text = `${r.url()} ${r.headers()['referer'] ?? ''}`;
+      if (/猫|写真|%E7%8C%AB|%E5%86%99/i.test(text)) leaks.push(text);
+    });
     await app.goto(page);
-    await searchBox(page).fill('猫 OR 犬');
-    await page.getByRole('button', { name: '共有リンク' }).click();
-    expect(page.url()).toContain('#q=');
+    await run(page, '猫 OR 犬');
+    await expect(page.getByTestId('result-item').first()).toBeVisible();
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫 OR 犬')}`);
     const url = page.url();
-    const requests: string[] = [];
-    page.on('request', (r) => requests.push(r.url()));
+    // a second search replaces the hash (no new history entry)
+    const before = await page.evaluate(() => history.length);
+    await run(page, '写真');
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('写真')}`);
+    expect(await page.evaluate(() => history.length)).toBe(before);
+    // the sort switch runs the search again, and so writes the hash
+    await page.getByTestId('sort-relevance').click();
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('写真 sort:relevance')}`);
+    // a failed parse and loading a saved search leave the hash alone
+    await run(page, '写真 (');
+    await expect(page.getByTestId('parse-error')).toBeVisible();
+    expect(new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('写真 sort:relevance')}`);
+
     const second = await page.context().newPage();
-    await second.clock.install();
-    second.on('request', (r) => requests.push(r.url()));
-    await second.goto(url);
+    const searches = countSearches(second);
+    await app.goto(second, new URL(url).hash);
     await expect(second.getByTestId('search-input')).toHaveValue('猫 OR 犬');
-    await second.clock.runFor(5000);
-    expect(requests.some((u) => u.endsWith('/api/search'))).toBe(false);
-    expect(requests.some((u) => u.includes('%E7%8C%AB') || u.includes('猫'))).toBe(false);
+    await expect(second.getByTestId('result-item').first()).toBeVisible();
+    await second.waitForLoadState('networkidle');
+    expect(searches()).toBe(1);
+
+    // a link pasted into the same tab runs too
+    await second.evaluate(() => (location.hash = `#q=${encodeURIComponent('写真')}`));
+    await expect(second.getByTestId('search-input')).toHaveValue('写真');
+    await expect(second.getByTestId('count')).toContainText('件を表示');
+    expect(leaks).toEqual([]);
+
     const bad = await page.context().newPage();
     await bad.goto(`${app.origin}/#q=%E0%A4%A`);
     await expect(bad.getByTestId('message')).toContainText('読み込めませんでした');
   });
 
-  test('"remaining pages, then export" loads within the depth limit and the file includes what was loaded', async ({
+  test('a shared link waits for the limits but never overrides what the user typed meanwhile', async ({
     page,
     app
   }) => {
-    await app.goto(page);
-    await run(page, '写真');
-    const [csv] = await Promise.all([
-      page.waitForEvent('download'),
-      page.getByRole('button', { name: '残りも読み込んで CSV' }).click()
-    ]);
-    const text = readFileSync((await csv.path()) as string, 'utf8');
-    expect(text.trim().split('\r\n').length).toBe(71);
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    await page.route(
+      (u) => u.pathname === '/',
+      async (route) => {
+        if (route.request().headers()['accept'] === 'application/nostr+json') await held;
+        await route.continue();
+      }
+    );
+    const searches = countSearches(page);
+    await app.goto(page, `#q=${encodeURIComponent('猫')}`);
+    await expect(searchBox(page)).toHaveValue('猫');
+    await searchBox(page).fill('写');
+    const limits = page.waitForResponse((r) => r.request().headers()['accept'] === 'application/nostr+json');
+    release();
+    await limits;
+    await page.waitForLoadState('networkidle');
+    expect(searches()).toBe(0);
+    await expect(searchBox(page)).toHaveValue('写');
+    expect(new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫')}`);
   });
+
+  test('the share button copies the link; the skip link keeps the hash; the same search repairs a changed hash', async ({
+    page,
+    app
+  }) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.goto(page);
+    await run(page, '猫');
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫')}`);
+    await page.getByRole('button', { name: '共有リンク' }).click();
+    await expect(page.getByTestId('message')).toContainText('コピーしました');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      `${app.origin}/#q=${encodeURIComponent('猫')}`
+    );
+    await page.getByRole('link', { name: '本文へ移動' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#main')).toBeFocused();
+    expect(new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫')}`);
+    // a fragment changed by anything else is replaced by the next execution of the same text
+    await page.evaluate(() => history.replaceState(null, '', '#elsewhere'));
+    await run(page, '猫');
+    await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫')}`);
+  });
+
+  for (const order of ['relevance', 'newest'] as const)
+    test(`"remaining pages, then export" (${order}) loads within the depth limit and the file includes what was loaded`, async ({
+      page,
+      app
+    }) => {
+      test.skip(order === 'newest' && !OS_URL, 'newest-order paging needs ARGUS_E2E_OS_URL');
+      await app.goto(page);
+      await run(page, order === 'newest' ? '写真' : '写真 sort:relevance');
+      const [csv] = await Promise.all([
+        page.waitForEvent('download'),
+        page.getByRole('button', { name: '残りも読み込んで CSV' }).click()
+      ]);
+      const text = readFileSync((await csv.path()) as string, 'utf8');
+      expect(text.trim().split('\r\n').length).toBe(71);
+    });
 });

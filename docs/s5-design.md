@@ -6,7 +6,7 @@
 
 - **フレームワーク**: Svelte 5（SvelteKit は使わない）＋ Vite ＋ TypeScript の単一ページ。実行時の依存は 0。理由は §2。
 - **画面**: 1 つの URL `/` に、検索欄・チップ・詳細検索・結果・詳細・保存した検索を載せる。検索式は URL の `#` の後ろに置く（サーバのログに検索語が出ない）。構成は §3。
-- **リアルタイム**: 「リアルタイム」のスイッチを入れたときだけ、式に `live:true` を付けて WebSocket を購読する。結果の取得とページ送りは HTTP。
+- **リアルタイム**: 「リアルタイム」のスイッチを入れたときだけ、式に `live:true` を付けて WebSocket を購読する。結果の取得とページ送りは HTTP。 v3 で変更: 新しい順の検索は REQ 1 本で初回結果と新着を受け取り、スイッチは「EOSE で止めるか」だけを決める（既定は受け取る）。関連度順も v3 §5 から一度きりの REQ（[v3-ui-design.md](v3-ui-design.md) §2・§5）。
 - **埋め込み**: `web/` を Node でビルドし、圧縮済みのファイルと一覧を `crates/argus-serve` が `include_bytes!` で取り込む。`cargo build` に Node は要らない（Node が無ければ「UI 未ビルド」の代替ページが入る。公開用の Docker のビルドと CI は本物の UI を入れ、入っていなければ失敗させる）。構成は §6。
 - **公開の経路**: Traefik に「`/assets/` の GET」と「`/favicon.svg`」の 2 つの経路を足す。Argus 用のファイルだけを変える。
 - **意味検索（S4）**: つまみ・mode・似た投稿・プロフィール検索は、部品と契約の型だけ作り、「まだ使えない」の表示に固定する。有効にする条件は §1.2。
@@ -173,7 +173,7 @@ AST の型（`and`/`or` の `children`、`not` の `child`、`predicate`）の�
 | `not` | 「除外: …」（子のチップに ー を付ける） | NOT の NOT は読み取り専用の「式」チップ |
 | `from`／`to`・`mention`／`reply` | 「投稿者」「宛先」「返信先」 | `to` と `mention` は同義（正規形は `to:`）。値は npub なら短縮して title に全文 |
 | `kind`、`t`、`has`、`site` | 各ラベル | `kind:01` → `kind:1` のように正規形で表示 |
-| `since`／`until` | 「期間 …」 | 相対日付は相対のまま |
+| `since`／`until` | 「期間 …」 | 相対日付は相対のまま（v3 で変更: 文法 v3 で相対日付を廃止。画面が実行時に JST の日付へ直す。[v3-ui-design.md](v3-ui-design.md) §3） |
 | `live` | 「リアルタイム」（トグルと連動） | チップを外す = スイッチを切る |
 | `mode` | 「mode: keyword」 | keyword 以外は S4 まで警告 |
 | 無視する拡張（`include:`・`language:`・`nsfw:`・`sentiment:`・`domain:`） | 灰色の「無視されます: language:ja」 | `warnings` の写し |
@@ -188,7 +188,7 @@ AST の型（`and`/`or` の `children`、`not` の `child`、`predicate`）の�
 
 ### 4.4 往復の契約（試験の元）
 
-`tests/query-vectors.json`（`grammar_version: 2`。`valid` 25 件、`invalid` 39 件）を、Vitest が実際のサーバなしで読む（サーバとの照合は実バイナリの試験、§8）。
+`tests/query-vectors.json`（当時は `grammar_version: 2`。v3 §3 で 3。`valid` 25 件、`invalid` 39 件）を、Vitest が実際のサーバなしで読む（サーバとの照合は実バイナリの試験、§8）。
 
 1. **直列化**: すべての `valid[i]` で `serialize(ast) === canonical`（この AST は `{type:"and"|"or"|"not"|"predicate"}` の JSON）。
 2. **安定**: `serialize` の結果を実バイナリの `/api/query/parse` に通すと、同じ `ast`・同じ `canonical` が返る（冪等）。
@@ -196,13 +196,13 @@ AST の型（`and`/`or` の `children`、`not` の `child`、`predicate`）の�
 4. **フォーム**: AST → フォームのモデル → AST が等しい。**フォームで表せない部分は「その他の式」に原文のまま**保持し、適用しても意味が変わらない（不変条件: フォームを開いて何も変えず「適用」しても canonical が変わらない）。
 5. **無効の式**: `invalid[i]` はチップを作らず、`code` と `span`（UTF-8 の byte）を UTF-16 の位置に変換して正しい文字に下線を引く（日本語・絵文字・結合文字を含む式で試験）。コードは 8 種（`syntax`・`invalid_live_placement`・`invalid_live_value`・`invalid_mode_placement`・`invalid_value`・`positive_required`・`unsupported_has_zap`・`unsupported_mode`）すべてに日本語の文言を持つ。未知の `code` は汎用の文言に落とす。
 6. 追加の**性質試験**（fast-check は依存を増やすので使わず、乱数の種を固定した自前の生成器）: 語・フレーズ・OR・NOT・各キーの組み合わせを数千件生成し、(a) `serialize` の冪等、(b) 実バイナリの parse で `canonical` と一致、をまとめて検査する（後者は実バイナリの試験の中）。
-7. 文法の版: `grammar_version` が TS の想定（2）と違えば、チップを出さず「サーバの文法の版が合いません」で止める。ベクトルの `grammar_version` を TS の定数と比べる試験もある。
+7. 文法の版: `grammar_version` が TS の想定（当時 2、v3 §3 で 3）と違えば、チップを出さず「サーバの文法の版が合いません」で止める。ベクトルの `grammar_version` を TS の定数と比べる試験もある。
 
 ### 4.5 `live:` の生成の規則
 
 申し送り（`s3r-live-optin-design.md` の S5）に従う。AST に対する純粋関数 `withLive(ast, on)` と `forHttp(ast)`。
 
-- **付ける**: 既存の `live` の葉を**すべて除いて**から、根が `or` なら `and[ or, live:true ]`（直列化で `(a OR b) live:true`）、根が `and` なら子の末尾に足す、それ以外（単一の項）は `and[x, live:true]`。**文字列の単純な追記はしない**（`foo OR bar live:true` は OR の枝になり `invalid_live_placement`）。
+- **付ける**: 既存の `live` の葉を**すべて除いて**から、根が `or` なら `and[ or, live:true ]`（直列化で `(a OR b) live:true`）、根が `and` なら子の末尾に足す、それ以外（単一の項）は `and[x, live:true]`。**文字列の単純な追記はしない**（`foo OR bar live:true` は OR の枝になり `invalid_live_placement`）。 v3 で変更: 修飾子は OR の枝の AND 項にも置け、式全体に効く（`foo OR bar live:true` は有効）。REQ には実行した式の末尾に ` live:true` を足す（[v3-ui-design.md](v3-ui-design.md) §2）。
 - **置き換える**: 既存の `live:false` は `live:true` に置き換える（重複させない）。OFF にするときは `live` の葉を除く（`live:false` は書かない。HTTP に送らないためと、正規形を短くするため）。
 - **入れ子**: `(foo (bar live:true))` のような括弧の中の live は平坦化されて最上位の AND の項になる。OR の枝・否定の下の live は元からエラー（サーバが返す）。UI は生成せず、入力で見つけたら「リアルタイムの指定は OR の枝や否定の中に置けません」と出す。
 - **HTTP に送る式**: `forHttp(ast)` は live の葉をすべて除いて直列化する（HTTP は `live:true` も `live:false` も 422）。ほかの項は触らない。`"live:true"`（引用）は raw 本文の検索なので**除かない**。除いた結果が空（`live:true` だけ）なら検索を実行せず「検索語を入れてください」を出す。
@@ -220,7 +220,7 @@ AST の型（`and`/`or` の `children`、`not` の `child`、`predicate`）の�
 ### 5.1 HTTP
 
 - `POST /api/query/parse`: `{q}` → `{grammar_version, ast, canonical, warnings}`。`Content-Type: application/json`（charset は付けない、付けるなら `utf-8` を 1 回）。入力は 16 KiB まで（式の上限で超えない）。
-- `POST /api/search`: `{q, limit?, cursor?}`。`q` は `forHttp(ast)` の結果。`limit` は NIP-11 の `default_limit`・`max_limit` と 100 の小さい方の範囲で、既定は 20（設定で 20/50/100）。応答 `{hits:[{event,score}], next_cursor, generation}`。S4 後は `ranking`・`partial`・`coverage`・`reason` を読む（あれば表示）。
+- （v3 §5 で変更: 画面の検索は WS の REQ だけになり、`/api/search` を使わない。[v3-ui-design.md](v3-ui-design.md#5-画面は-ws-の-req-と-count-だけhttp-は-nip-01-のフィルタも)）`POST /api/search`: `{q, limit?, cursor?}`。`q` は `forHttp(ast)` の結果。`limit` は NIP-11 の `default_limit`・`max_limit` と 100 の小さい方の範囲で、既定は 20（設定で 20/50/100）。応答 `{hits:[{event,score}], next_cursor, generation}`。S4 後は `ranking`・`partial`・`coverage`・`reason` を読む（あれば表示）。
 - カーソル: 続きは同じ `q`（`forHttp` の結果が同一）に `cursor` を付けて送る。**式を変えたらカーソルを捨てて 1 ページ目から**。カーソルは 2,048 bytes 以下の opaque な文字列で、中身を解釈しない。120 秒の期限は表示用に 1 ページ目の確定から数えて「あと N 秒で続きが切れます」を出す（権威はサーバの 409）。
 - 同時に走らせる HTTP は 1 本（新しい検索で前の `AbortController` を中止）。HTTP は 1 要求ごとに接続を閉じるので、キープアライブを前提にしない。
 - 429 は `Retry-After`（秒）に従う。URL や body の検索語をログ・エラーメッセージに出さない。
@@ -231,7 +231,7 @@ AST の型（`and`/`or` の `children`、`not` の `child`、`predicate`）の�
 
 ### 5.3 WebSocket（NIP-50）
 
-UI の通常の検索・ページ送りは HTTP。WS は**リアルタイムの購読だけ**に使う（購読枠が 1,024 と小さいので、live を入れた人だけが枠を使う）。WS クライアントは `web/src/lib/relay.ts` に自前で書く（REQ・CLOSE・受信の `EVENT`/`EOSE`/`CLOSED`/`NOTICE`）。
+UI の通常の検索・ページ送りは HTTP。WS は**リアルタイムの購読だけ**に使う（購読枠が 1,024 と小さいので、live を入れた人だけが枠を使う）。 v3 で変更: 新しい順の検索とその「もっと見る」は REQ、WS クライアントは rx-nostr（[v3-ui-design.md](v3-ui-design.md) §2）。WS クライアントは `web/src/lib/relay.ts` に自前で書く（REQ・CLOSE・受信の `EVENT`/`EOSE`/`CLOSED`/`NOTICE`）。
 
 **REQ**: `["REQ", subId, {"search": withLive(ast,true の直列化), "limit": L}]`。`subId` は `argus-<乱数>`（`max_subid_length` 以内）。最初の接続のときの `L`: すでに HTTP で 1 ページ目を持っているので **`limit:0`**（初回の EVENT を省く。新着だけ受ける）。再接続のときの `L` は §5.3.2。
 
@@ -274,7 +274,7 @@ UI の通常の検索・ページ送りは HTTP。WS は**リアルタイムの�
 - 制御用の双方向文字（U+202A〜202E、U+2066〜2069）、ゼロ幅、制御文字は、表示のときに可視の記号に置き換える（本文の見た目での偽装を防ぐ）。1 つの本文の表示長に上限（詳細は全文だが 200 KB を超えたら切る）。
 - npub・note・nevent は自前の bech32 でエンコードし、`textContent` で出す。`from:` の値にする際は検索式の字句に使える形だけ（npub か 64 hex）。検索式に入れる文字列は常にサーバの正規化に任せ、TS で NFKC をかけない。
 - kind 0 の JSON は `JSON.parse` の例外を捕まえ、文字列の項目だけ使い長さを制限する。`picture`・`banner` は https の画像としてだけ読み込み（http は https に読み替え、ローカルのホストや私用のアドレスは使わない）、`website` はリンクにする（表示はホストを省略せず、パスだけ短くする）。
-- URL の `#` から読む式は、検索欄に text として入れるだけで、実行は利用者の操作（または初回の読み込み時の 1 回の自動検索）。
+- URL の `#` から読む式は、検索欄に text として入れるだけで、実行は利用者の操作（または初回の読み込み時の 1 回の自動検索）。 v3 で変更: 共有リンクを開くと読み込み時に 1 回実行する（[v3-ui-design.md](v3-ui-design.md) §1）。
 
 ## 6. バイナリへの埋め込み
 
@@ -520,7 +520,7 @@ live →(CLOSED invalid:/unsupported:)→ failed(表示)   連続 3 回の接続
 - フォームは根の AND の子を 2 種に分ける: **フォームが所有する原子**（語・フレーズ・`from`/`to`/`reply`・`kind`・`t`・`since`/`until`・`has`・`site`、語の否定、語だけの OR）と**非対応**（それ以外: 入れ子の OR・否定の下の複合・無視する拡張・`mode`・`live` など）。適用では、所有する原子の古い位置に新しい原子を順に入れ、足りない分は最後の所有位置の後に足し、余る分は除く。**非対応は触らず同じ位置に残す**。根が AND でない（`foo OR bar baz` のように根が OR）場合は、全体が非対応で、フォームで足した条件は `(元の式) 新しい条件` の形で AND に包む。何も変えずに適用しても canonical は変わらない。
 - 差し替えの結果は直列化して parse に通し、**応答の canonical を採用**する。parse の応答は検索版（§10.2）の入力版と照合し、逆転した古い応答は捨てる。
 - v1 の `live:true`: v2 の parse は `live:true` を語として返さない（有効な指定か `invalid_live_*`）。保存・取り込み・ハッシュから見つけた式は、**有効な AST が得られる前に実行しない**。版（`g`）が 2 でない、または無いものは、「旧版では `live:true` は普通の語でした」の確認を出し、(a)「語として検索」（`"live:true"` の引用に直す。raw 本文の検索に意味が変わると明示）、(b)「リアルタイムの指定として使う」、(c) 取り消し、を選ぶ。
-- **自動実行の境界を 1 つに決める**: ハッシュ・保存した検索・取り込みは**検索欄に入れるだけ**で、検索（HTTP）は利用者が Enter／検索ボタン／保存した検索の項目を押したときだけ実行する。WS を開くのは、リアルタイムのスイッチを**このページの利用者の操作で**入れたときだけ（スイッチの状態は保存・ハッシュから復元しない。式に `live:true` が書かれていても、検索ボタンの押下で式を実行するときに「リアルタイムで購読しますか」の確認なしに開くことはせず、スイッチを入れた状態に更新して利用者に見せたうえで、検索の押下＝同意として開く）。ハッシュのデコード失敗・2 KiB 超は無視して注意を出す。
+- **自動実行の境界を 1 つに決める**（v3 で変更: ハッシュは開いたときに 1 回実行し、式に `live:true` があれば購読も開く。保存した検索・取り込みは従来どおり入れるだけ。[v3-ui-design.md](v3-ui-design.md) §1）: ハッシュ・保存した検索・取り込みは**検索欄に入れるだけ**で、検索（HTTP）は利用者が Enter／検索ボタン／保存した検索の項目を押したときだけ実行する。WS を開くのは、リアルタイムのスイッチを**このページの利用者の操作で**入れたときだけ（スイッチの状態は保存・ハッシュから復元しない。式に `live:true` が書かれていても、検索ボタンの押下で式を実行するときに「リアルタイムで購読しますか」の確認なしに開くことはせず、スイッチを入れた状態に更新して利用者に見せたうえで、検索の押下＝同意として開く）。ハッシュのデコード失敗・2 KiB 超は無視して注意を出す。
 - 上限の試験（T6）: 演算子は「キー付きの各項・`OR`・単項の否定・括弧一組・`live:`」。`a b c d`（キー付きなら 4 演算子）＋ live = 5 で通る／`a OR b OR c OR d` は OR が 3、根 OR の括弧 1、live 1 の計 5 で通り、`a OR b OR c OR d OR e` は括弧と live を足して 6 で不可。文字数は 256 Unicode scalar（補助平面 256 個は通り 257 個で不可。UTF-8 では 1,024 bytes に収まる）、正規形の増加は TS で知れないので parse の応答を最終判定とし、TS が通して parse が落とす場合は parse の結果を出す。葉数（128）と深さ（8）の境界は parse の応答を出す。
 
 ### 10.5 ビルドと配信の失敗条件（重要 5）
@@ -537,7 +537,7 @@ live →(CLOSED invalid:/unsupported:)→ failed(表示)   連続 3 回の接続
 - `[serve].public_origin`（任意、`argus-proto` の `ServeConfig`）。起動時に `url::Url` で検証する: scheme は `http`/`https`、host あり、ユーザ情報なし、パスは空か `/` のみ、クエリ・フラグメントなし。違えば**起動を失敗させる**。ここから WS の origin（`https`→`wss`、`http`→`ws`、port はそのまま）を作り、CSP の `connect-src 'self' <ws origin>` を組み立てる。リクエストの `Host` や未検証の文字列は CSP に入れない。未設定なら `connect-src 'self'` のみ。
 - 公開は HTTPS と WSS が同じ origin（Traefik が Upgrade で 8081 へ）。ローカルの試験は**実ルーティングを模した小さな proxy**（Upgrade → 8081、それ以外 → 8080、`X-Forwarded-For` を付ける）を `web/e2e/proxy.mjs` に置き、ブラウザはその 1 つの origin（`http://127.0.0.1:<port>`、`public_origin` に同じ値）へつなぐ。`ws:`（ローカル）と `wss:`（公開）の組み立ては、サーバ側の単体試験で両方を確かめる。
 - ブラウザ試験は HTTP だけでなく WS の接続先も検査する（`page.on('websocket')` で URL が `public_origin` の WS origin だけ）。
-- ハッシュは HTTP の URL・Traefik のログには出ないが、**ブラウザの履歴・画面共有・コピーには残る**ので、ヘルプにその旨を書く。ハッシュに式を書くのは利用者が「共有リンクをコピー」を押したときだけ（検索のたびに自動で書かない）。
+- ハッシュは HTTP の URL・Traefik のログには出ないが、**ブラウザの履歴・画面共有・コピーには残る**ので、ヘルプにその旨を書く。~~ハッシュに式を書くのは利用者が「共有リンクをコピー」を押したときだけ（検索のたびに自動で書かない）。~~ v3 で変更: 検索のたびにハッシュを書き、共有リンクを開くと検索を実行する（[v3-ui-design.md](v3-ui-design.md) §1）。
 - 保存・取り込み: 取り込みのファイルは 256 KiB まで（読む前にサイズを検査）、1 件の名前 80 文字・式 1,024 bytes、100 件、`id` は重複なら振り直し、版の検証、破損は項目ごとに捨てて件数を表示、localStorage が不可なら保存系の操作に理由を表示（メモリのみで動作）。
 - CSV: **すべての文字列セル**が対象。先頭の空白・制御文字・ゼロ幅（LF・CR・TAB・NBSP・U+200B 等）を読み飛ばした最初の文字が `= + - @ | %` および全角の `＝ ＋ － ＠` のとき、セルの先頭に `'` を足す。引用は常に行う。JSON は別。
 - メモリの予算: 読み込み済みの結果は 200 件（深さの上限）、ライブの新着バッファは 500 件、書き出しの Blob は 8 MiB まで。超える・途中で取得できなくなったときは、書き出しに**含まれた範囲**（件数・どこまで）を表示する。

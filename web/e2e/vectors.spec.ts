@@ -30,7 +30,7 @@ test.describe('vectors against the real parser (T3)', () => {
     };
     for (const v of vectors.valid) {
       const got = await parse(v.q);
-      expect(got.grammar_version).toBe(2);
+      expect(got.grammar_version).toBe(3);
       expect(got.ast, v.q).toEqual(v.ast);
       expect(got.canonical, v.q).toBe(v.canonical);
       const again = await parse(serialize(v.ast));
@@ -62,8 +62,8 @@ test.describe('vectors against the real parser (T3)', () => {
       'kind:42',
       't:nostr',
       't:"猫 写真"',
-      'since:今週',
-      'until:3日前',
+      'since:2026-12-14',
+      'until:2026-12-10',
       'has:image',
       'site:example.org',
       'from:' + 'ab'.repeat(32),

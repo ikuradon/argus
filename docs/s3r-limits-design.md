@@ -50,7 +50,7 @@ Argus ではこの考え方を既存の `Connection` で実現している。Arg
   公開の burst 30 を越す同一 IP からの一斉登録はレート制限の対象になる。
   接続容量の対照では要求を刻むか計測用のレートを明示し、IP の接続上限と区別する。
 - `Limits::new` の合計 512 制約を、HTTP 1–512・WS 1–4,096 と受信メモリの条件に置き換える。
-  IP の接続上限は各リスナーの総枠以下。購読総数は 1–2,048、IP の購読上限は購読総数以下。
+  IP の接続上限は各リスナーの総枠以下。購読総数は 1–2,048（v3 で 1–4,096 に変更。[v3-ui-design.md](v3-ui-design.md) §2.1）、IP の購読上限は購読総数以下。
   値 0、範囲外、積のオーバーフローは起動時エラー。接続・購読・寿命の実効値は NIP-11 で照合する。
 - 移行では公開 TOML の数値を明記する。小規模の既存利用者向けに、接続設定の省略時は既存値、
   購読総数の省略時は 1,024 を使う。IP の購読設定を省略した場合は従来の算出式を既定として使い、
@@ -409,12 +409,11 @@ S3X は全走査との配送集合・順序、索引に載らない条件と候�
 解析済み AST と解決表は登録に残さない。世代の切り替えと O1 待機では購読版の
 条件と位置を保持する。置換で新しい版を組み立て、CLOSE と接続寿命で旧版を終了する。
 取り出し済みの照合 worker が版を保持している間は、購読のバイト予約も残る。
-JST の相対日付は時刻に依存する境界として保持し、照合時の範囲を求める。
 世代ごとに作る Tantivy の weight と postings のカーソルも照合時に得る。
-相対日付つき候補の BooleanQuery の再構築は `live_date_rebuilds_total` と
-`live_stage_seconds_total{stage="date_candidates"}` で独立に計上する。キーワードの
-コンパイラ入口は `query_compiler_calls_total{path="registration"|"live"}` で数える。
-期間をまたいでも同じ購読版を使い、相対日付の境界はライブで評価する。
+キーワードのコンパイラ入口は `query_compiler_calls_total{path="registration"|"live"}` で数える。
+期間をまたいでも同じ購読版を使う。（文法 3 で相対日付を廃止し、日付は固定の JST 日だけになったため、
+相対日付の境界をライブで評価する処理と `live_date_rebuilds_total`・
+`live_stage_seconds_total{stage="date_candidates"}` は削除した。）
 
 受付のフレーム・AST の予約に、組み立てた節、トークンと候補として複製する
 フィルタの値の見積もりを加える。予約は版ごとに 4 MiB、IP ごとに 8 MiB、
@@ -428,7 +427,7 @@ S4 の意味購読は別の条件と予約を版に載せられる。
 | 追加の確認 | 対応 | 試験名 |
 | --- | --- | --- |
 | 照合時のコンパイル | 異なる問いに対する採用と配信を行い、ライブの compile カウンターの差分 0 を確認する。 | `s3r_c10_matches_different_versions_without_compiling` |
-| 日付境界 | 同じ購読版で JST の日付をまたぎ、索引と raw 条件の相対日付が更新される。 | `subscription_relative_dates_follow_the_match_clock` |
+| 日付境界 | 日付は固定の JST 日。照合時刻が進んでも同じ日の範囲で照合する（文法 3 で相対日付を廃止）。 | `subscription_dates_are_fixed_jst_days` |
 | 版の予約 | コンパイル後に予約を増やし、個別の拒否、置換、解除の返却を確かめる。 | `limits_compiled_subscription_memory_admission_and_release` |
 | 登録負荷の競合 | コンパイラ入口が実際に計上されることと、O1 の修復世代で取り消し済みの worker の予約が返ることを確かめる。混合負荷では採用時の登録 worker・HTTP の稼働、全件配送と C10 500 ms を確認する。 | `limits_compiler_meter_detects_live_entry`、`s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication`、`tools/run-s3-local-load` の登録負荷モード |
 

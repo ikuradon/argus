@@ -5,9 +5,10 @@
 //! `open.rs`), and this module keeps the full check where it can run without costing live latency:
 //!
 //! * `argus meta-check` runs it by hand. The runbook runs it before every ingest upgrade or
-//!   restart (`just meta-check`) and in the weekly maintenance step (`deploy/maintenance/`), which
-//!   stops ingest first and starts it afterwards. **The running ingest never runs it**: a copy of a
-//!   multi-GB file on the writer's thread would stall commits for minutes (D46).
+//!   restart (`just meta-check`), and the weekly step (`weekly_check.rs`) runs it in a new ingest
+//!   process after the old one stopped, before the store is opened again. **The running ingest
+//!   never runs it**: a copy of a multi-GB file on the writer's thread would stall commits for
+//!   minutes (D46).
 //! * It holds the data directory lock (`.ingest.lock`, the lock every writer takes) from before
 //!   the copy to after the record is published, so a writer cannot start in between. The redb
 //!   lock probe stays as an extra guard against a process outside the lock protocol.

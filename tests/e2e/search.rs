@@ -650,7 +650,7 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
   );
   assert_eq!(status, 200);
   let info: Value = serde_json::from_str(&info).unwrap();
-  assert_eq!(info["supported_nips"], json!([1, 11, 50]));
+  assert_eq!(info["supported_nips"], json!([1, 11, 45, 50]));
   assert_eq!(info["limitation"]["max_limit"], 100);
   assert_eq!(info["limitation"]["max_message_length"], 524288);
   // Without NIP-11 in Accept the same URL is the embedded WebUI (or its stub), never NIP-11 JSON.
@@ -958,7 +958,7 @@ fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
         "-H",
         "Content-Type: application/json; charset=UTF-8",
         "-d",
-        r#"{"q":"from:_@example.invalid since:今週"}"#
+        r#"{"q":"from:_@example.invalid since:2026-12-14"}"#
       ]
     )
     .0,

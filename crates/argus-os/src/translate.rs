@@ -25,9 +25,6 @@ use crate::document::{nfkc, os_keyword};
 pub struct Context<'a> {
   /// Unix seconds; events with `expiration <= now` are excluded.
   pub now: u64,
-  /// The reference time of relative dates (`今日`, `先週`, `N日前`). A cursor keeps the first
-  /// page's value so later pages do not drift across midnight.
-  pub evaluated: u64,
   /// Resolved NIP-05 identifiers of `from:`. A missing key is [`TranslateError::Invalid`].
   pub keys: &'a BTreeMap<Nip05, Pubkey>,
 }
@@ -261,7 +258,7 @@ fn node(
         Predicate::Kind(kind) => term("kind", (*kind).into()),
         Predicate::Tag(value) => term("tag", tag_key('t', value).ok_or_else(invalid)?.into()),
         Predicate::Since(date) | Predicate::Until(date) => {
-          let (start, end) = date.bounds(context.evaluated).ok_or_else(invalid)?;
+          let (start, end) = date.bounds().ok_or_else(invalid)?;
           if matches!(predicate, Predicate::Since(_)) {
             json!({"range": {"created_at": {"gte": start.max(0)}}})
           } else if end < 0 {
@@ -438,8 +435,6 @@ mod tests {
   use crate::client::Pit;
 
   const NOW: u64 = 1_765_000_000;
-  // 2026-01-15 12:00 JST.
-  const EVALUATED: u64 = 1_768_446_000;
 
   fn keys() -> BTreeMap<Nip05, Pubkey> {
     BTreeMap::from([(
@@ -455,7 +450,6 @@ mod tests {
     let keys = keys();
     let context = Context {
       now: NOW,
-      evaluated: EVALUATED,
       keys: &keys,
     };
     translate(&argus_query::parse(query).unwrap(), filter, &context, max)
@@ -657,7 +651,7 @@ mod tests {
   }
 
   #[test]
-  fn dates_use_the_evaluated_time_in_jst() {
+  fn dates_are_jst_days() {
     // 2026-01-01 00:00:00 JST = 2025-12-31T15:00:00Z.
     assert_eq!(
       tree("since:2026-01-01"),
@@ -666,21 +660,6 @@ mod tests {
     assert_eq!(
       tree("until:2026-01-01"),
       json!({"range": {"created_at": {"lte": 1_767_193_200 + 86_399}}})
-    );
-    // 今日 is 2026-01-15 JST at EVALUATED, whatever `now` says.
-    let today = 1_767_193_200 + 14 * 86_400;
-    assert_eq!(
-      tree("since:今日"),
-      json!({"range": {"created_at": {"gte": today}}})
-    );
-    assert_eq!(
-      tree("until:昨日"),
-      json!({"range": {"created_at": {"lte": today - 1}}})
-    );
-    // Monday 2026-01-12 starts this week.
-    assert_eq!(
-      tree("since:今週"),
-      json!({"range": {"created_at": {"gte": today - 3 * 86_400}}})
     );
     assert_eq!(tree("until:1969-12-31"), json!({"match_none": {}}));
   }

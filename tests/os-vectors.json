@@ -722,11 +722,11 @@
    "note": "until: ISO in JST, end of day inclusive"
   },
   {
-   "q": "猫 since:今日",
+   "q": "猫 since:2026-01-15",
    "expect": [
     "a3"
    ],
-   "note": "relative date at the evaluated time (2026-01-15 12:00 JST)"
+   "note": "since: ISO in JST, start of day inclusive"
   },
   {
    "q": "猫 -kind:1",

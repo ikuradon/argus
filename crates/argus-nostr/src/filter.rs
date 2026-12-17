@@ -89,6 +89,26 @@ impl Filter {
     true
   }
 
+  /// The same conditions with every list sorted and without repeats (equal filters written
+  /// differently compare equal).
+  pub fn normalized(&self) -> Self {
+    fn tidy<T: Ord>(list: &mut Option<Vec<T>>) {
+      if let Some(list) = list {
+        list.sort();
+        list.dedup();
+      }
+    }
+    let mut filter = self.clone();
+    tidy(&mut filter.ids);
+    tidy(&mut filter.authors);
+    tidy(&mut filter.kinds);
+    for values in filter.tags.values_mut() {
+      values.sort();
+      values.dedup();
+    }
+    filter
+  }
+
   pub fn tags(&self) -> impl Iterator<Item = (&str, &[String])> {
     self
       .tags

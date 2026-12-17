@@ -617,3 +617,16 @@ fn peek_event_frame_keeps_its_rules_for_duplicate_and_escaped_ids() {
   let text = format!(r#"["EVENT","sub",{{"id":"\u0047{}"}}]"#, &lower[1..]);
   assert!(peek(text).unwrap().id.is_none());
 }
+
+#[test]
+fn normalized_filters_ignore_list_order_and_repeats() {
+  let parse = |text: &str| serde_json::from_str::<argus_nostr::Filter>(text).unwrap();
+  let a = parse(r##"{"kinds":[7,1,1],"#t":["b","a","b"],"search":"x"}"##);
+  let b = parse(r##"{"kinds":[1,7],"#t":["a","b"],"search":"x"}"##);
+  assert_ne!(a, b);
+  assert_eq!(a.normalized(), b.normalized());
+  assert_ne!(
+    a.normalized(),
+    parse(r##"{"kinds":[1],"#t":["a","b"],"search":"x"}"##).normalized()
+  );
+}

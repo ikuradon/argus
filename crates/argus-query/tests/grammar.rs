@@ -96,6 +96,14 @@ fn query_vectors_live_v2() {
     json!({"type":"live","value":true})
   );
   assert_eq!(parsed.canonical(), "(猫 OR 犬) live:true mode:keyword");
+  // A modifier written in an OR branch applies to the whole query (it is not a branch itself).
+  let branch = parse("foo OR bar live:true").unwrap();
+  assert_eq!(branch.live, Some(true));
+  assert_eq!(branch.canonical(), "foo OR bar live:true");
+  assert_eq!(
+    parse("猫 OR 犬 sort:relevance").unwrap().sort,
+    Some(argus_query::Sort::Relevance)
+  );
   assert_eq!(
     json!(parse("猫 live:false").unwrap().ast)["children"][1]["predicate"],
     json!({"type":"live","value":false})
@@ -104,7 +112,7 @@ fn query_vectors_live_v2() {
     ("猫 live:", "invalid_live_value", 9, 9),
     ("猫 live:\"true\"", "invalid_live_value", 9, 15),
     ("猫 live:猫", "invalid_live_value", 9, 12),
-    ("foo OR bar live:true", "invalid_live_placement", 11, 20),
+    ("foo OR live:true", "invalid_live_placement", 7, 16),
     ("猫 -live:true", "invalid_live_placement", 5, 14),
     ("猫 live:true live:false", "invalid_live_placement", 14, 24),
     ("live:true", "positive_required", 0, 9),

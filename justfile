@@ -29,7 +29,7 @@ spike-ml *models="30m 70m 130m":
 spike-vectors input=env_var_or_default("ARGUS_ANN_INPUT", data / "ml-runs/stress") label="ngram" *dimensions="768 256 384 512":
   if test -f spike/vectors/run-ann.sh; then bash spike/vectors/run-ann.sh "{{data}}" "{{input}}" "{{label}}" {{dimensions}}; fi
 
-check: check-format check-artemis-deps check-backfill-deps check-night check-maintenance
+check: check-format check-artemis-deps check-backfill-deps check-night check-maintenance check-serve-identity
   cargo fmt --all --check
   cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
   cargo test --locked --workspace
@@ -49,23 +49,15 @@ meta-check compose="deploy/compose.yaml":
   docker compose -f {{compose}} stop -t 60 ingest
   docker compose -f {{compose}} run --rm --no-deps ingest meta-check
 
-# The weekly maintenance step (D46): stop ingest, check the stopped store, start ingest again. For
-# the host scheduler; see docs/runbook.md, "The weekly maintenance step". Pass --force to run it
-# outside the night window.
-maintenance-meta-check *args:
-  bash deploy/maintenance/weekly-meta-check.sh {{args}}
-
-# deploy/maintenance/weekly-meta-check.sh against stub docker/date/sleep commands on a fake clock,
-# and the example R2 copy job against a stub rclone.
+# The example R2 copy job (D49) against a stub rclone.
 check-maintenance:
-  bash tests/maintenance-meta-check.sh
-  bash tests/maintenance-units.sh
   bash tests/r2-meta-export.sh
 
-# deploy/serve-firewall.sh applied twice and removed twice on iptables-nft 1.8.7 (Ubuntu 22.04),
-# in a throwaway container. Needs Docker; builds a small image once.
-check-firewall:
-  bash tests/serve-firewall.sh
+# deploy/compose.yaml: every Argus service unprivileged, serve on its five networks only, and the
+# identity a process gets with serve's options (UID 23102, no capability, no_new_privs), and the
+# listeners of deploy/argus.toml. Skipped without Docker.
+check-serve-identity:
+  ARGUS_ALLOW_SKIP=1 bash tests/serve-identity.sh
 
 # deploy/measure/night.sh stops ingest gracefully and before the cutoff (stub docker, fake clock).
 check-night:
@@ -125,6 +117,12 @@ web-audit: _web-node
 web-e2e: web-build
   ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
   cd web && npx playwright test
+
+# The same against a disposable OpenSearch (search_backend = "opensearch", fed by `argus mirror`), the
+# deployed backend: newest-order paging only runs here. The stack deletes the argus-* indices of that cluster.
+web-e2e-os os_url: web-build
+  ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
+  cd web && ARGUS_E2E_OS_URL={{os_url}} npx playwright test
 
 # The smoke subset in Firefox (needs `npx playwright install firefox`).
 web-e2e-firefox: web-build

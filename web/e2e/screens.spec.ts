@@ -42,22 +42,17 @@ for (const [name, size] of Object.entries(sizes))
       await shot('4-advanced');
       await page.keyboard.press('Escape');
 
-      await page.getByTestId('live-switch').check();
+      // newest order stays open: scrolled down, a new post waits behind "新着 N 件"
       await expect(page.getByTestId('live-state')).toHaveAttribute('data-state', 'live');
+      await page.getByTestId('result-item').last().scrollIntoViewIfNeeded();
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(64);
       stack.publish([liveEvent(stack.now + 300, n, '猫')]);
       await expect(page.getByTestId('fresh-button')).toBeVisible({ timeout: 15_000 });
       await shot('5-live');
 
       await page.getByTestId('live-switch').uncheck();
-      await page.route('**/api/search', (r) =>
-        r.fulfill({
-          status: 429,
-          contentType: 'application/json',
-          headers: { 'retry-after': '90' },
-          body: JSON.stringify({ code: 'rate_limited' })
-        })
-      );
-      await searchBox(page).fill('鳥');
+      // a search the server refuses (semantic search is not available yet)
+      await searchBox(page).fill('鳥 mode:semantic');
       await searchBox(page).press('Enter');
       await expect(page.getByTestId('error')).toBeVisible();
       await shot('6-error');

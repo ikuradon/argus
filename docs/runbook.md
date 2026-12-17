@@ -6,8 +6,8 @@ D15 に沿い、公開ホスト名（例 `search.yabu.me`）の DNS と共有 Tr
 
 ## 1. 初回の準備と非公開の計測配備
 
-作業ディレクトリは `<deploy-dir>`（同梱の systemd ユニットの例では `/opt/argus`）。承認済みの Argus イメージを digest で
-固定し、`deploy/` の Compose、TOML、Traefik 設定例、firewall スクリプトを配置する。
+作業ディレクトリは `<deploy-dir>`。承認済みの Argus イメージを digest で
+固定し、`deploy/` の Compose、TOML、Traefik 設定例を配置する。
 この手順のホスト側コマンドは、rootful Docker を使う本番ホストで root として実行する。
 Compose の `gw_priority` には 2.33.1 以降が必要。Docker Engine 側も、edge が
 実際にデフォルト経路になったことを確認する。
@@ -35,7 +35,8 @@ PID/IPC は別。serve の一時 UDS はコンテナ内に閉じ、ingest との
 毎秒ポーリングを使う。
 
 次を配備用 `.env` に設定する。IP は設定例の値。既存ネットワークと重なる場合は予約済み
-アドレスに置換し、Compose、TOML、Traefik、ACL の四か所を合わせる。
+アドレスに置換し、`.env`（Compose）、TOML、Traefik の三か所を合わせる。
+本番の構成全体（サービス、ネットワーク、metrics、再起動時の動き）は [production.md](production.md)。
 
 ```dotenv
 ARGUS_IMAGE=argus@sha256:<approved-digest>
@@ -46,6 +47,7 @@ ARGUS_BACKEND_NETWORK=<backend-network>
 ARGUS_SERVE_BACKEND_IP=10.88.0.3
 ARGUS_SERVE_EDGE_IP=10.88.1.3
 ARGUS_RESOLVER_IP=<managed-resolver-ipv4>
+ARGUS_NIP05_DENY_CIDRS=<every public address of this host, then organization-owned public prefixes, separated by spaces or commas>
 ```
 
 `.env` の `ARGUS_RESOLVER_IP` は引用符なしの管理済み IPv4 1 個で設定する。
@@ -77,7 +79,6 @@ serve の edge 網は NIP-05 の外向き通信に使い、HTTP の待受は内�
 Traefik の固定 IP は例では `10.88.0.2`。参加コンテナは共有 Traefik と serve の 2 つに限る。
 この配備手順では共有 Traefik の Compose を変更しない。backend 網への接続が
 未整備なら運用担当が既存構成を確認し、必要な作業をオーナーの判断に上げる。
-次節の ACL を先に有効にする。
 初回は Argus の公開ルーターファイルを置かず、対象 Host の拒否を維持する。
 ここでは serve だけを起動する。空の snapshots では
 `argus_serve_reader_available 0` のまま最初の世代を待つ。
@@ -94,20 +95,15 @@ docker compose ps
 
 Traefik の HTTPS で対象 Host を引いても Argus が応答しないことを、外部から確認する。
 既存の汎用ルーターに吸収される場合は明示的に閉じる。
-以下は rootful Docker のホストで root として実行する。PID は再起動ごとに取得し直す。
+serve 自身への直接の確認は、serve のネットワーク名前空間に一回限りの curl のコンテナを
+加えて行う。`$CURL_IMAGE` は curl を含む、digest で固定したイメージ。
 
 ```sh
-pid=$(docker inspect --format '{{.State.Pid}}' <project>-serve-1)
-nsenter --target "$pid" --net curl --noproxy '*' -fsS \
-  -H 'Accept: application/nostr+json' "http://${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}:8080/"
-```
-
-rootless Docker のローカル検証では、Docker を実行しているユーザーで次を実行する。
-
-```sh
-pid=$(docker inspect --format '{{.State.Pid}}' <project>-serve-1)
-nsenter --target "$pid" --user --preserve-credentials --net curl --noproxy '*' -fsS \
-  -H 'Accept: application/nostr+json' "http://${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}:8080/"
+serve_curl() {
+  docker run --rm --network "container:$(docker compose ps -q serve)" "$CURL_IMAGE" \
+    --noproxy '*' "$@"
+}
+serve_curl -fsS -H 'Accept: application/nostr+json' "http://${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}:8080/"
 ```
 
 計測専用の HTTP 16 並列では、同じ測定元 IP のレート上限に当たらないよう負荷経路を
@@ -135,41 +131,37 @@ HTTP 16 MiB と WS 4 MiB の送出封筒、NIP-11 の広告と wire を照合す
   mount するので、変更時には原本を置き換え、serve を再作成する。管理済み resolver は
   本番ホストのホスト上の IP でなく、Docker の転送経路上で到達する専用のアドレスを使う。
   resolver の再帰先、ログ保持と転送先を監視担当と確認する。
-- `serve-firewall.sh` は Docker の iptables backend を使うホストの
-  `DOCKER-USER` と INPUT/OUTPUT に、固定の所有印 `argus-s3r-managed` 付き jump を追加する。
-  IP の規則は `ARGUS-SERVE-FWD`、`ARGUS-SERVE-IN`、`ARGUS-SERVE-OUT` 内にまとめる。
-  許可経路は `RETURN` で既存のホスト firewall と Docker 自身の規則を通す。
-  `br_netfilter` と `net.bridge.bridge-nf-call-iptables=1`、実際の bridge 名と
-  IPv4 ルーティングを先に確かめる。ホストのネットワーク方式が合わない場合は
-  同等の ACL をレビューしてから配備する。
-- serve が停止している間に、上記 `.env` の IP と resolver に加え、
-  `ARGUS_TRAEFIK_BACKEND_IP`、`ARGUS_EDGE_BRIDGE`、`ARGUS_BACKEND_BRIDGE`、
-  `ARGUS_LOCAL_DENY_CIDRS`（自組織の内部用途の public IPv4 CIDR を空白区切りで指定。
-  該当域がなければ空文字）を root 管理の環境ファイルに設定し、環境を渡してスクリプトを root で
-  実行する。DNS は指定先への TCP/UDP 53、外部通信は TCP/443。RFC1918、loopback、
-  link-local、メタデータ、CGNAT、予約域、自組織の内部宛先を拒否する。
-  ホスト自身向けとホストからの直接アクセスも拒否する。IPv6 は serve の netns で
-  無効化する。Docker の独自 DNAT/NAT や NAT64 が存在する場合は変換後の宛先でも確認する。
-- ルールは他のコンテナの設定を残す。ホストの既存 firewall 管理に取り込み、
-  Docker 起動後かつ serve 起動前に復元して確認する。serve の `on-failure:5` は
-  プロセス障害時の再試行用。daemon 再起動後は ACL を確認してから Compose で起動する。
-  `FORWARD` 内で `DOCKER-USER` が先に評価され、Argus の jump より前に対象通信を
-  受理する規則がないか確認する。IP の変更では serve を止めて `apply` を再実行する。
-  撤去時も serve を先に止め、`./serve-firewall.sh remove` を実行する。旧 IP の入力は不要。
-  旧版を適用した環境では、作業記録と `iptables-save` を照らし合わせ、
-  旧版が直接追加したルールだけを別途取り除く。
+- serve にファイアウォールは置かない（[production.md](production.md) §3）。通常の入口は
+  ネットワークで決まる: 8080・8081 は backend の serve のアドレス（`listen`、`ws_listen`）、9090 は
+  metrics ネットワークの serve のアドレス（`metrics_listen`）だけに bind し、edge と search では
+  待ち受けない。backend は internal で、参加するのは共有 Traefik と serve だけ。ただし bind は
+  届く相手を限らない: edge を serve と共有するコンテナは Docker の既定の capability（NET_RAW）だけで
+  serve のそのアドレスへ届く。届くのは公開の検索 API と serve の指標で、送り元を選べるので IP ごとの
+  上限は効かず、全体の接続数の上限だけが効く。その送り元の XFF は信頼しない。
+- 出口は NIP-05 の取得だけで、アプリが宛先を確かめる: 解決結果が全部公開のアドレスであること
+  （RFC1918、loopback、link-local、メタデータ、CGNAT、予約域は拒否）、`ARGUS_NIP05_DENY_CIDRS` に
+  ないこと、TCP 443 だけ、確かめたアドレスにだけ接続、TLS の名前の照合、リダイレクトなし、大きさと
+  時間の上限。ホストの公開アドレスは外部の宛先と区別できないので、ホストのすべての公開アドレスを
+  `ARGUS_NIP05_DENY_CIDRS` に入れる。値が不正なら serve は起動しない。
+- serve は最初から 23102 で、capability なし、`no-new-privileges`、読み取り専用のルートで動く
+  （`just check-serve-identity` が Compose の設定と実際の権限を確かめる）。IPv6 は serve の
+  名前空間で無効にしている。
+- 以前の版はホストの `DOCKER-USER`・`INPUT`・`OUTPUT` に所有印 `argus-s3r-managed` 付きの jump と
+  `ARGUS-SERVE-FWD`・`ARGUS-SERVE-IN`・`ARGUS-SERVE-OUT` を入れていた。残っている環境では、
+  新しい serve が動いて確認が済んだ後に jump を外してから 3 つのチェーンを消す。
 
-入口と egress の確認は非公開環境で行う。8080・8081・9090 を外部、ホスト、
-edge 上の無関係なコンテナから試し、到達しないことを確かめる。末端 Traefik だけが
-backend の HTTP 8080 と WS 8081 へ到達する。9090 は serve のループバックで待ち受ける。
+入口と egress の確認は非公開環境で行う。8080・8081・9090 を外部と edge 上の無関係な
+コンテナから試し、経路を足さない通常の状態で到達しないことを確かめる（上の限界は残る）。
+backend ネットワークが internal で、参加するのが共有 Traefik と serve だけであることも
+`docker network inspect` で確かめる。コンテナでは末端 Traefik だけが backend の HTTP 8080 と
+WS 8081 へ到達する。9090 は監視用ネットワークの serve のアドレスで待ち受け、そのゲートウェイ
+（ホスト）から届く。
 HTTP と WSS のそれぞれで、同じ IP から偽の XFF を変えても同じ枠を消費し、
 実際に異なるクライアントは別の枠になることを確認する。
-serve の netns 内から許可済みの検証用 FQDN で管理済み resolver に問い合わせ、
-公開 TCP/443 上の管理下の NIP-05 応答を取得する。別 resolver、公開 TCP/80、
-内部・予約・組織内 public IP の 443、ホスト IP、IPv6 は遮断を確認する。
-ローカル loopback は metrics のため存在する。NIP-05 が loopback を解決結果として
-拒否することはアプリ経路で確認する。iptables のカウンターと resolver の送信先を
-照合し、既存サービスの DNS・入口に変化がないことを確認する。
+管理下の検証用の名前で NIP-05 検索を行い、公開 TCP/443 上の応答で解決できることを確かめる。
+解決結果が内部・予約・ホストの公開アドレス・`ARGUS_NIP05_DENY_CIDRS` の宛先になる名前は
+`nip05_unresolved` になることを、アプリ経路で確かめる。resolver の送信先を照合し、既存サービスの
+DNS・入口に変化がないことを確認する。
 
 ## 3. 全件テキスト backfill
 
@@ -299,13 +291,8 @@ relay の進捗率は kind の完了を基にするため、件数比率では�
 原本の取り込みが冪等でも上流負荷を増やすので、台帳から再開する。spool が増え続ける、
 空き容量が不足する、上流が遅い場合は次の窓を流さない。
 
-自動化案は systemd timer の `OnCalendar=*-*-* 01:00:00 Asia/Tokyo`、
-`Persistent=false`。対応するサービスは `Type=exec`、`RuntimeMaxSec=20min`、
-`WorkingDirectory=<deploy-dir>`。root 管理の
-`EnvironmentFile=/etc/argus/backfill-window` の SINCE/UNTIL を使い、`ExecStart` に
-上の Compose コマンドを絶対パスで指定する。`ExecStopPost=-/usr/bin/docker stop --time 5 <project>-backfill-window`
-で、打ち切り時もコンテナを止める。窓を置いた夜だけ起動する運用とし、
-翌朝に成否を記録して次の入力へ進む。
+窓は手で一つずつ流す。自動化するときもホストの timer は使わない（[production.md](production.md)
+の原則）。窓を置いた夜だけ動かし、翌朝に成否を記録して次の入力へ進む。
 
 自動の月次全履歴照合は CLI timer とは別。`deploy/argus.toml` の
 `monthly_night_utc = [17, 20]` は翌日 02:00–05:00 JST に当たる。
@@ -587,48 +574,48 @@ writer's thread stalls commits for minutes, which breaks the live latency target
 check runs only against a **stopped store**, in two places: before every ingest upgrade or restart
 (`just meta-check`, above) and in a planned weekly step in the night window.
 
-`deploy/maintenance/weekly-meta-check.sh` (`just maintenance-meta-check`) does, in order:
+Ingest runs the step itself; there is no host timer and no script (the layout is in
+[production.md](production.md) §6). With a `[weekly_meta_check]` section in `argus.toml`, the
+long-running ingest, in order:
 
-1. checks the window and the margin (below) and that ingest is running, otherwise exits 75;
-2. `docker compose stop -t 60 ingest` (graceful; a non-zero exit code is logged as a warning and
-   the next start then takes the full path);
-3. `docker compose run --rm --no-deps ingest meta-check` (lock, invalidate, copy, check, record);
-4. `docker compose up -d ingest` **always**, even after a failed check (the failed marker sends the
-   start to the full path, which enters safe mode if the damage is real, the same as "When the
-   integrity check fails" step 3), then waits up to 300 s for `writer_ready`. The boundary for that
-   wait is the new container's own `StartedAt` (read after `up`, sub-second), so a fast ingest that
-   logs `writer_ready` before `up` returns is seen, and the readiness line of the earlier start is
-   not, even when both fall in the same wall-clock second. Each poll reads the whole filtered log
-   before matching;
-5. writes its metrics (below) and exits 0 only when the check passed and ingest is ready.
+1. at the scheduled time records a request in `weekly-check.json` (in the data directory, so it
+   survives a reboot) and logs `weekly_check_requested`;
+2. stops the same way as on SIGTERM (a batch boundary, a clean close of `meta.redb`, the data
+   directory lock released);
+3. executes its own binary again in the same container (`weekly_check_restart`; the container
+   does not stop and its RestartCount does not change);
+4. before anything is opened, the new process finds the request and runs the same check as
+   `argus meta-check` on the stopped store (lock, invalidate, copy, check, record;
+   `weekly_check_started`, `meta_check_*`, `weekly_check_finished`);
+5. opens the store as every start does, **always**, even after a failed check (the failed marker
+   sends the start to the full path, which enters safe mode if the damage is real, the same as
+   "When the integrity check fails" step 3). `writer_ready` ends the step.
+
+A check cut short by the end of the process (`docker compose stop`, a kill, a lost host) is counted
+as a failure (`reason: interrupted`) at the next start and not repeated; that start takes the full
+path because of the failed marker. A SIGTERM or SIGINT always wins over the restart: a stop
+requested while the step is stopping ingest ends the process.
 
 **Schedule: in the same night window as the monthly reconcile, no extra window.** The window is
-`monthly_night_utc` (17:00-20:00 UTC, 02:00-05:00 JST). The step starts at the beginning of it and
-refuses to start later than `ARGUS_MAINTENANCE_MARGIN_SECONDS` (default 5400, 90 minutes) before
-its end, so the restarted ingest always has most of the window left.
+`monthly_night_utc` (17:00-20:00 UTC, 02:00-05:00 JST). The step may start from
+`start_delay_seconds` (default 300) after the beginning of the window on `weekday_utc` and no
+later than `margin_seconds` (default 5400, 90 minutes) before its end, so the restarted ingest
+always has most of the window left. A configuration whose window is empty is refused at start.
+At most one step runs per window. An ingest that was down for the whole window skips that week;
+the missed alert below reports a long gap.
 
-Install (root, like the other host timers). The units are checked in under `deploy/maintenance/`
-(`tests/maintenance-units.sh`, part of `just check`, runs `systemd-analyze calendar` and
-`systemd-analyze verify` on them):
-
-```sh
-install -d <deploy-dir>/maintenance-bin
-install -m 0755 deploy/maintenance/weekly-meta-check.sh <deploy-dir>/maintenance-bin/
-install -m 0644 deploy/maintenance/argus-meta-check.{timer,service} \
-  deploy/maintenance/argus-meta-check-metrics.service /etc/systemd/system/
-systemd-analyze calendar 'Sun *-*-* 17:05:00 UTC'   # Monday 02:05 JST; OnCalendar takes no trailing comment
-systemd-analyze verify /etc/systemd/system/argus-meta-check.{timer,service} \
-  /etc/systemd/system/argus-meta-check-metrics.service
-systemctl daemon-reload
-systemctl enable --now argus-meta-check-metrics.service argus-meta-check.timer
+```toml
+[weekly_meta_check]
+weekday_utc = "sun"        # Monday 02:05 JST with the defaults below
+start_delay_seconds = 300
+margin_seconds = 5400
 ```
 
-`argus-meta-check-metrics.service` runs the script with `--restore-metrics` at every boot: `/run`
-is cleared by a reboot, and the script rewrites `argus-maintenance.prom` from its persistent state
-(`maintenance/meta-check.state`) without touching ingest. An install without any state starts the
-missed-run grace period (its "last success" is the install time). `--force` runs a step outside
-the window by hand. Install the timer before the alert rules, or expect `ArgusMaintenanceMetaCheckMissed`
-(which also fires when the series is absent, after a day of grace) until the first metrics file exists.
+A first start without `weekly-check.json` starts the missed-step grace period (its "last success"
+is that time). Install the section before the alert rules, or expect
+`ArgusMaintenanceMetaCheckMissed` (which also fires when the series is absent, after a day of
+grace) until ingest serves its metrics. A step outside the window is the manual `just meta-check`
+(above).
 
 **Order against a running monthly pass.** The step stops ingest with the ordinary graceful stop. A
 monthly window that is being scanned is abandoned and reported *incomplete*, never complete; the
@@ -659,10 +646,9 @@ are held back for at most 30 minutes while the step is in progress (below).
   (`success`, `failed`, `skipped`) and, for a failure or skip, a fixed `reason`: `integrity_failed`,
   `read_failed`, `copy_failed`, `state_unwritable`, `locked`, `lock_unavailable`, `in_use`,
   `open_failed`, `disk_space`. Never a key or a value.
-- **Metrics of the script** (`argus-maintenance.prom` in `ARGUS_METRICS_DIR`, scraped by Alloy's
-  textfile collector; the counters are kept in `maintenance/meta-check.state`, so they survive a
-  reboot of `/run`): `argus_maintenance_meta_check_runs_total`,
-  `argus_maintenance_meta_check_failures_total`, `argus_maintenance_meta_check_skipped_total`,
+- **Metrics of the step** (part of `GET /metrics` of ingest; the counters are kept in
+  `weekly-check.json`): `argus_maintenance_meta_check_runs_total`,
+  `argus_maintenance_meta_check_failures_total`,
   `argus_maintenance_meta_check_last_success_timestamp_seconds`,
   `argus_maintenance_meta_check_last_run_timestamp_seconds`,
   `argus_maintenance_meta_check_last_result` (1 passed, 0 failed),
@@ -679,9 +665,8 @@ are held back for at most 30 minutes while the step is in progress (below).
   for 30 m). `ArgusIngestStopped`, `ArgusLastEventOld` and `ArgusReaderOld` are held back while
   `argus_maintenance_meta_check_in_progress` is 1 and the step started less than 30 minutes ago,
   so a step that died and left the marker silences nothing for long.
-- **Skipped is not a success.** An outside-the-window, ingest-not-running or already-running skip
-  touches nothing and exits 75 (`argus_maintenance_meta_check_skipped_total`); the success time
-  does not move, so a long run of skips ends in the missed alert.
+- **A missed week is not a success.** When ingest is not running in the window, nothing happens
+  and the success time does not move, so a long gap ends in the missed alert.
 - **Damage between two checks.** A cleanly closed file with a damaged data page passes the fast
   start; the weekly step (or a manual `just meta-check`) finds it. That is the accepted window of
   D45/D46.
@@ -778,12 +763,12 @@ Upgrade 後のフレーム送出は Argus の 5 秒の期限で扱う。
 共有 entryPoint やサービスの既存 middleware による buffering が Argus に掛からない
 ことも確認する。
 HTTP 用の `argus-public-http` は backend 8080、WS 用の `argus-public-ws` は 8081 に
-接続する。公開前に Argus 専用の `traefik-dynamic.yaml` を先に採用させ、対応する
-`serve-firewall.sh apply` を serve 停止中に実行する。公開前の確認で 8080 への Upgrade は
+接続する。公開前に Argus 専用の `traefik-dynamic.yaml` を先に採用させる（serve の作り直しは
+要らない）。公開前の確認で 8080 への Upgrade は
 400、8081 への通常 HTTP は 426、HTTPS の検索・NIP-11・API と WSS は正常応答になることを確認する。
 
 公開設定は `http_connections = 512` と `ws_connections = 4096`、IP ごと各 64 本。
-`live:true` の購読は全体 1,024、IP ごと 512、1 接続あたり 8。NIP-11 と
+`live:true` の購読は全体 4,096、IP ごと 512、1 接続あたり 8。NIP-11 と
 `argus_serve_max_total_subscriptions`、`argus_serve_reserved_live_subscriptions` を確認する。
 使用数の内訳は `argus_serve_open_subscriptions`（版の枠）と
 `argus_serve_live_replacement_credits`（置換の継承枠）で確認する。
@@ -792,27 +777,27 @@ NIP-11 の `limitation` から読む。Alloy の現行監視で実効上限を�
 配備・設定変更の確認では §1 の NIP-11 の応答を保存し、次の項目を期待値と比較する。
 
 ```sh
-nsenter --target "$pid" --net curl --noproxy '*' -fsS \
+serve_curl -fsS \
   -H 'Accept: application/nostr+json' "http://${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}:8080/" |
   jq '.limitation | {http_connections,http_connections_per_ip,ws_connections,ws_connections_per_ip,
     max_total_subscriptions,max_subscriptions_per_ip,max_subscriptions,subscription_memory_per_ip,ws_max_lifetime}'
 ```
 
-rootless では §1 の `--user --preserve-credentials` を添える。
+`serve_curl` は §1 の関数。
 これらの実効設定を定期監視する場合は NIP-11 の JSON を比較する probe を使う。
 信頼済み proxy のヘッダー待ちは各受け口の内数で、XFF の検査後に利用者 IP へ計上する。
 WS 側が満杯なら有界な応答枠で 503 を返す。両方の受け口でヘッダー待ちを作り、
 片方を埋めても反対側が受付可能なことを非公開環境で確認する。
 
-公開前の直接確認は §1 と同じ network namespace で行う。以下を rootful のホストから
-実行し、8080 の Upgrade が 400、8081 の NIP-11 が 426 になることを確かめる。
+公開前の直接確認は §1 と同じく serve の network namespace で行う。8080 の Upgrade が 400、
+8081 の NIP-11 が 426 になることを確かめる。
 
 ```sh
 backend=${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}
-nsenter --target "$pid" --net curl --noproxy '*' -sS -i --http1.1 \
+serve_curl -sS -i --http1.1 \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
   -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://$backend:8080/"
-nsenter --target "$pid" --net curl --noproxy '*' -sS -i \
+serve_curl -sS -i \
   -H 'Accept: application/nostr+json' "http://$backend:8081/"
 ```
 
@@ -824,7 +809,7 @@ nsenter --target "$pid" --net curl --noproxy '*' -sS -i \
 cargo test --locked -p argus-serve s3r_split_listeners_ -- --nocapture
 ```
 
-serve の `nofile` は soft/hard とも 16,384。HTTP 512・WS 4,096・購読 1,024 を使い、
+serve の `nofile` は soft/hard とも 16,384。HTTP 512・WS 4,096・購読 1,024（この確認をした当時の上限。いまの上限は 4,096）を使い、
 受信を遅らせた WS の出力と reader の切替、過去カーソル、HTTP 16 並列を重ねる。
 fd ピーク 8,192 以下、cgroup ピーク 7 GiB 以下、OOM・OOM kill の差分と swap・再起動が
 いずれも 0 であることを非公開で確認する。`memory.stat` の anon/file/sock/kernel を記録する。
@@ -1144,10 +1129,15 @@ ingest は UTC の 1 日に 1 回（起動時と日付の変わり目）、`meta
 
 ### 日次の書き出しを R2 に写す
 
-D49: R2 への複製はホスト側のジョブが行う（担当は運用担当）。**Argus は R2 の資格情報を持たず、
-R2 と通信しない**。資格情報はホストの rclone 設定だけに置き、このリポジトリや配備用の `.env` には
-書かない。`deploy/maintenance/r2-meta-export.sh` はそのまま使える例で、環境に合わせて調整してよい
+D49: R2 への複製は Argus の外のジョブが行う（担当は運用担当）。**Argus は R2 の資格情報を持たず、
+R2 と通信しない**。資格情報はジョブの rclone 設定だけに置き、このリポジトリや Argus の `.env` には
+書かない。`deploy/maintenance/r2-meta-export.sh` はジョブの本体の例で、環境に合わせて調整してよい
 （`tests/r2-meta-export.sh` が `just check` の中で動きを確かめる）。`rclone`、`jq`、`flock` が必要。
+
+**本番には未導入。** 本番はホストの timer を使わない（[production.md](production.md) §6）ので、入れる
+ときは rclone と資格情報だけを持つコンテナとして Compose に加え、書き出しのディレクトリを読み取り専用で
+渡す。起動の周期と指標の受け渡し（`argus_r2_meta_export_newest_timestamp_seconds` を Alloy に届ける
+方法）はそのときに決める。それまで `ArgusR2MetaExportStale` は取り込まない。
 
 | 変数 | 既定値 | 意味 |
 | --- | --- | --- |
@@ -1170,43 +1160,13 @@ R2 と通信しない**。資格情報はホストの rclone 設定だけに置�
    理由には消さないので、空の媒体や作り直した媒体で実行しても R2 は消えない。
 5. `argus_r2_meta_export_newest_timestamp_seconds` を書く。
 
-書き出しは `0600`（UID 23101）なので、root か UID 23101 で実行する。systemd の例:
-
-```ini
-# /etc/systemd/system/argus-r2-meta-export.service
-[Unit]
-Description=Copy the Argus metadata exports to R2
-
-[Service]
-Type=oneshot
-Environment=ARGUS_BACKUP_DIR=<backup-mount>/exports
-Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf
-ExecStart=<deploy-dir>/maintenance-bin/r2-meta-export.sh
-SuccessExitStatus=75
-TimeoutStartSec=6h
-
-# /etc/systemd/system/argus-r2-meta-export.timer
-[Unit]
-Description=Copy the Argus metadata exports to R2 every hour
-
-[Timer]
-OnCalendar=hourly
-RandomizedDelaySec=5min
-
-[Install]
-WantedBy=timers.target
-```
-
-```sh
-install -m 0755 deploy/maintenance/r2-meta-export.sh <deploy-dir>/maintenance-bin/
-systemctl daemon-reload && systemctl enable --now argus-r2-meta-export.timer
-systemctl start argus-r2-meta-export.service && rclone lsl <remote>:<bucket>/argus/meta-export/
-```
+書き出しは `0600`（UID 23101）なので、ジョブは UID 23101 で実行し、書き出しのディレクトリは読み取り専用で
+渡す。`ARGUS_METRICS_DIR` と `ARGUS_R2_LOCK` はジョブのコンテナの中で書ける場所を指す。
 
 新しい世代がない回は何も送らない（manifest を読むだけ）。終了コードは 0（完了）、1（失敗。送信に失敗した
 回は何も消さない）、75（別の実行が動作中）。
 
-指標は成功した回の終わりにだけ書く。`/run` は再起動で消えるので、次に成功するまで指標はない。
+指標は成功した回の終わりにだけ書く。書き先が再起動で消える場所なら、次に成功するまで指標はない。
 `ArgusR2MetaExportStale` は指標がない状態が 1 日続いても発報する（一度も成功していない場合を含む）。
 ジョブを入れて最初の実行が成功してからアラート規則を取り込むか、取り込んで 1 日以内に成功させる。
 
@@ -1310,7 +1270,6 @@ ID を指定して取り寄せた写し（exact-ID の応答）が、その ID �
   運用者の操作は不要。新しく作った schema 2 のストアには無い。
 
 - [Docker Compose の gw_priority](https://docs.docker.com/reference/compose-file/container-spec/#gw_priority)
-- [Docker の DOCKER-USER チェーン](https://docs.docker.com/engine/network/firewall-iptables/)
 - [Traefik の backend 応答ヘッダー期限](https://doc.traefik.io/traefik/v3.8/reference/routing-configuration/http/load-balancing/serverstransport/)
 - [Traefik v3.7 のルーター優先度](https://doc.traefik.io/traefik/v3.7/reference/routing-configuration/http/routing/rules-and-priority/)
 - [Traefik v3.7 の buffering](https://doc.traefik.io/traefik/v3.7/reference/routing-configuration/http/middlewares/buffering/)

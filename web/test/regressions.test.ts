@@ -3,59 +3,44 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Controller, MAX_FRESH } from '../src/lib/controller.svelte';
 import { toCsv, toJson } from '../src/lib/csv';
 import { RateGate } from '../src/lib/ratelimit';
-import type { Socket } from '../src/lib/relay';
 import type { Expr, Hit } from '../src/lib/types';
+import { answer, ev, fakeSockets, relaySockets, type FakeWS } from './fakews';
 
 const w = (value: string): Expr => ({ type: 'predicate', predicate: { type: 'word', value } });
 const live: Expr = { type: 'predicate', predicate: { type: 'live', value: true } };
+const rel = (e: Expr): Expr => ({
+  type: 'and',
+  children: [e, { type: 'predicate', predicate: { type: 'sort', value: 'relevance' } }]
+});
+// 猫 and 犬 search in relevance order (one-shot REQ pages); 'new 猫' and '猫 live:true' run the newest-order REQ.
 const ASTS: Record<string, Expr> = {
-  猫: w('猫'),
-  犬: w('犬'),
+  猫: rel(w('猫')),
+  犬: rel(w('犬')),
+  '猫 sort:relevance': rel(w('猫')),
+  '犬 sort:relevance': rel(w('犬')),
+  'new 猫': w('猫'),
   'a OR b': { type: 'or', children: [w('a'), w('b')] },
   '猫 live:true': { type: 'and', children: [w('猫'), live] }
 };
-const ev = (n: number) => ({
-  id: n.toString(16).padStart(64, '0'),
-  pubkey: 'a'.repeat(64),
-  created_at: 1000 + n,
-  kind: 1,
-  tags: [],
-  content: `c${n}`,
-  sig: 'b'.repeat(128)
-});
-const hit = (n: number) => ({ event: ev(n), score: n });
-const gen = { store_id: 's', batch: 1 };
-
-class FakeSocket implements Socket {
-  sent: unknown[] = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((d: string) => void) | null = null;
-  onclose: ((c: number) => void) | null = null;
-  onerror: (() => void) | null = null;
-  send(d: string) {
-    this.sent.push(JSON.parse(d));
-  }
-  close() {}
-  recv(...m: unknown[]) {
-    this.onmessage?.(JSON.stringify(m));
-  }
-}
 
 let calls: { url: string; body: Record<string, unknown> }[] = [];
 let handler: (url: string, body: Record<string, unknown>) => Promise<Response> | Response;
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
-const parseOk = (q: string) => json(200, { grammar_version: 2, ast: ASTS[q], canonical: q, warnings: [] });
-const searches = () => calls.filter((c) => c.url === '/api/search');
+const parseOk = (q: string) => json(200, { grammar_version: 3, ast: ASTS[q], canonical: q, warnings: [] });
 
-function make(allowed = true, sockets: FakeSocket[] = []) {
+function make(allowed = true, sockets: FakeWS[] = []) {
+  const fake = fakeSockets();
   const c = new Controller({
     gate: new RateGate(1000, 1000, undefined, null),
-    factory: () => {
-      const s = new FakeSocket();
-      sockets.push(s);
-      return s;
+    websocketCtor: class extends fake.ctor {
+      constructor(url: string) {
+        super(url);
+        sockets.push(fake.sockets.at(-1) as FakeWS);
+      }
     },
+    // the COUNT socket is its own: the tests play the REQ socket only
+    countWebsocketCtor: fakeSockets().ctor,
     wsUrl: () => 'ws://x/'
   });
   c.limitation = {
@@ -71,12 +56,31 @@ function make(allowed = true, sockets: FakeSocket[] = []) {
   return c;
 }
 
+/** A controller whose relay answers every REQ through `respond` (see relaySockets). */
+function makeRelay(respond: Parameters<typeof relaySockets>[0]) {
+  const relay = relaySockets(respond);
+  const c = new Controller({
+    gate: new RateGate(1000, 1000, undefined, null),
+    websocketCtor: relay.ctor,
+    countWebsocketCtor: fakeSockets().ctor,
+    wsUrl: () => 'ws://x/'
+  });
+  c.limitation = {
+    max_limit: 100,
+    default_limit: 20,
+    max_subscriptions: 8,
+    max_subid_length: 64,
+    max_message_length: 65536,
+    search_live_opt_in: true,
+    search_live_access: 'anyone',
+    ws_max_lifetime: 3600
+  };
+  return { c, requests: relay.requests };
+}
+
 beforeEach(() => {
   calls = [];
-  handler = (url, body) =>
-    url === '/api/query/parse'
-      ? parseOk(body.q as string)
-      : json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
+  handler = (url, body) => (url === '/api/query/parse' ? parseOk(body.q as string) : json(404, { code: 'not_found' }));
   vi.stubGlobal('location', { protocol: 'http:', host: 'x' });
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(init.body as string) as Record<string, unknown>;
@@ -91,72 +95,31 @@ afterEach(() => {
 });
 
 const hold = () => {
-  let release: (r: Response) => void = () => {};
-  const promise = new Promise<Response>((r) => {
+  let release: () => void = () => {};
+  const promise = new Promise<void>((r) => {
     release = r;
   });
   return { promise, release };
 };
 
 describe('1. a version change releases everything it owned', () => {
-  it('toggling live during a pending "more" does not leave the lock held', async () => {
-    const slow = hold();
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      if (n === 1) return json(200, { hits: [hit(1)], next_cursor: 'c1', generation: gen });
-      if (n === 2) return slow.promise;
-      return json(200, { hits: [hit(2)], next_cursor: null, generation: gen });
-    };
-    const c = make();
-    c.input = '猫';
-    await c.search();
-    const pending = c.more();
-    await vi.waitFor(() => expect(searches().length).toBe(2));
-    await c.setLive(true);
-    expect(c.busyMore).toBe(false);
-    slow.release(json(200, { hits: [hit(9)], next_cursor: null, generation: gen }));
-    await pending;
-    expect(c.busyMore).toBe(false);
-    await c.more();
-    expect(searches().length).toBeGreaterThanOrEqual(3);
-    c.dispose();
-  });
-
-  it('a version change during the first search does not leave "loading" behind', async () => {
-    const slow = hold();
-    handler = (url, body) => (url === '/api/query/parse' ? parseOk(body.q as string) : slow.promise);
-    const c = make();
-    c.input = '猫';
-    const first = c.search();
-    await vi.waitFor(() => expect(searches().length).toBe(1));
-    await c.setLive(true);
-    expect(c.status).not.toBe('loading');
-    slow.release(json(200, { hits: [hit(1)], next_cursor: null, generation: gen }));
-    await first;
-    expect(c.status).not.toBe('loading');
-    c.dispose();
-  });
-
   it('an export that was loading pages when the search changed is reported stale and carries no hits of the new search', async () => {
     const slow = hold();
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      if (n === 1) return json(200, { hits: [hit(1)], next_cursor: 'c1', generation: gen });
-      if (n === 2) return slow.promise;
-      return json(200, { hits: [hit(50)], next_cursor: null, generation: gen });
-    };
-    const c = make();
+    const { c, requests } = makeRelay(async (f, id, n) => {
+      if (n === 1) {
+        await slow.promise;
+        return answer(id, [ev(2)]);
+      }
+      return answer(id, [String(f.search).startsWith('犬') ? ev(50) : ev(1)]);
+    });
+    c.limit = 1;
     c.input = '猫';
     await c.search();
     const exporting = c.loadAll();
-    await vi.waitFor(() => expect(searches().length).toBe(2));
+    await vi.waitFor(() => expect(requests.length).toBe(2));
     c.input = '犬';
     await c.search();
-    slow.release(json(200, { hits: [hit(2)], next_cursor: null, generation: gen }));
+    slow.release();
     const result = (await exporting) as { stale?: boolean; hits?: Hit[] };
     expect(result.stale).toBe(true);
     expect(result.hits ?? []).toEqual([]);
@@ -164,48 +127,37 @@ describe('1. a version change releases everything it owned', () => {
   });
 });
 
-describe('2. cursor expiry and Retry-After', () => {
-  it('the 120 s expiry counts from the first page only; a later page does not extend it', async () => {
-    vi.useFakeTimers();
+describe('2. paging and retry waits', () => {
+  it('relevance pages have no cursor to expire: a page read minutes later still continues', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(0);
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      return json(200, { hits: [hit(n)], next_cursor: n < 5 ? `c${n}` : null, generation: gen });
-    };
-    const c = make();
+    const { c, requests } = makeRelay((_f, id, n) => answer(id, [ev(n + 1)]));
+    c.limit = 1;
     c.input = '猫';
     await c.search();
-    vi.setSystemTime(100_000);
+    vi.setSystemTime(600_000);
     await c.more();
-    expect(searches().length).toBe(2);
-    vi.setSystemTime(125_000);
-    await c.more();
-    expect(searches().length).toBe(2); // expired: no request is sent with the old cursor
-    expect(c.notice).toContain('有効期限');
+    expect(requests.length).toBe(2);
+    expect(requests[1]?.search).toBe('猫 sort:relevance offset:1');
+    expect(c.notice).toBeNull();
+    expect(c.hits.length).toBe(2);
     c.dispose();
   });
 
-  it('a 429 wait is never shorter than Retry-After (no negative jitter)', async () => {
+  it('an automatic retry never comes before its wait (no negative jitter)', async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      return n === 1
-        ? json(429, { code: 'rate_limited' }, { 'retry-after': '1' })
-        : json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-    };
-    const c = make();
+    const { c, requests } = makeRelay((_f, id, n) =>
+      n === 0 ? [['CLOSED', id, 'error: search busy']] : answer(id, [ev(1)])
+    );
     c.input = '猫';
     const done = c.search();
     await vi.advanceTimersByTimeAsync(999);
-    expect(searches().length).toBe(1);
+    expect(requests.length).toBe(1);
     await vi.advanceTimersByTimeAsync(300);
     await done;
-    expect(searches().length).toBe(2);
+    expect(requests.length).toBe(2);
+    expect(c.status).toBe('ready');
     c.dispose();
   });
 
@@ -219,77 +171,118 @@ describe('2. cursor expiry and Retry-After', () => {
     expect(gate.take('user')).toBe(true);
   });
 
-  it('a failed new search does not keep the previous search cursor, and "start over" repeats the displayed search', async () => {
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      if (n === 1) return json(200, { hits: [hit(1)], next_cursor: 'old', generation: gen });
-      return json(503, { code: 'busy' });
-    };
-    const c = make();
+  it('a failed new search does not continue the previous search, and "start over" repeats the displayed search', async () => {
+    const { c, requests } = makeRelay((f, id) =>
+      String(f.search).startsWith('犬') ? [['CLOSED', id, 'error: query too expensive']] : answer(id, [ev(1)])
+    );
+    c.limit = 1;
     c.input = '猫';
     await c.search();
+    expect(c.hasMore).toBe(true);
     c.input = '犬';
-    n = 1;
     await c.search();
-    expect(c.nextCursor).toBeNull();
+    expect(c.status).toBe('error');
+    expect(c.hasMore).toBe(false);
+    await c.more();
+    expect(requests.length).toBe(2);
+    await c.restart();
+    expect(requests.at(-1)?.search).toBe('犬 sort:relevance');
     c.dispose();
   });
 });
 
+/** The newest-order REQ of a search, once rx-nostr has opened the socket and sent it. */
+async function opened(sockets: FakeWS[]): Promise<{ s: FakeWS; sub: string }> {
+  await vi.waitFor(() => expect(sockets.length).toBe(1));
+  const s = sockets[0] as FakeWS;
+  s.open();
+  await vi.waitFor(() => expect(s.reqs().length).toBe(1));
+  return { s, sub: (s.reqs()[0] as unknown[])[1] as string };
+}
+
 describe('3. one decision for starting live', () => {
-  it('a hand-written live:true is ignored (HTTP only) when NIP-11 does not allow live', async () => {
-    const sockets: FakeSocket[] = [];
+  it('a hand-written live:true does not subscribe when NIP-11 does not allow live (one-shot REQ)', async () => {
+    const sockets: FakeWS[] = [];
     const c = make(false, sockets);
     c.input = '猫 live:true';
     await c.search();
-    expect(sockets.length).toBe(0);
+    const { s, sub } = await opened(sockets);
+    expect(((s.reqs()[0] as unknown[])[2] as { search: string }).search).toBe('猫');
     expect(c.liveOn).toBe(false);
+    s.recv('EOSE', sub);
+    s.recv('CLOSED', sub, 'live updates require live:true');
     expect(c.status).toBe('ready');
     c.restartLive();
     c.resumeLive();
-    expect(sockets.length).toBe(0);
+    expect(s.reqs().length).toBe(1);
     c.dispose();
   });
 
-  it('an id first owned by the live list is not shown again by a later HTTP page', async () => {
-    const sockets: FakeSocket[] = [];
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      if (n === 1) return json(200, { hits: [hit(1)], next_cursor: 'c', generation: gen });
-      if (n === 2) return json(200, { hits: [hit(1)], next_cursor: null, generation: gen }); // gap check
-      return json(200, { hits: [hit(5), hit(6)], next_cursor: null, generation: gen });
-    };
+  it('an id first held back as a live post is not shown again by an older page', async () => {
+    const sockets: FakeWS[] = [];
     const c = make(true, sockets);
-    c.input = '猫';
+    c.limit = 1;
+    c.input = 'new 猫';
     await c.search();
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    const sub = (s.sent[0] as unknown[])[1];
+    const { s, sub } = await opened(sockets);
+    s.recv('EVENT', sub, ev(9));
     s.recv('EOSE', sub);
+    c.setAtTop(false);
     s.recv('EVENT', sub, ev(5));
-    await c.more();
-    expect(c.hits.map((h) => h.event.id)).toEqual([ev(1).id, ev(6).id]);
+    expect(c.fresh.map((e) => e.content)).toEqual(['c5']);
+    const more = c.more();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const page = (s.reqs()[1] as unknown[])[1];
+    // until is inclusive, so the page asks for one more and gets the shown post back too
+    expect(((s.reqs()[1] as unknown[])[2] as { limit: number }).limit).toBe(2);
+    s.recv('EVENT', page, ev(9));
+    s.recv('EVENT', page, ev(5));
+    s.recv('EOSE', page);
+    // a full page of known posts: one more step past that second, which comes back empty
+    await vi.waitFor(() => expect(s.reqs().length).toBe(3));
+    s.recv('EOSE', (s.reqs()[2] as unknown[])[1]);
+    await more;
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c9']);
     c.dispose();
   });
 
   it('a truncated live buffer is reported, not silent', async () => {
-    const sockets: FakeSocket[] = [];
+    const sockets: FakeWS[] = [];
     const c = make(true, sockets);
-    c.input = '猫';
+    c.input = 'new 猫';
     await c.search();
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    const sub = (s.sent[0] as unknown[])[1];
+    const { s, sub } = await opened(sockets);
     s.recv('EOSE', sub);
+    c.setAtTop(false);
     for (let i = 100; i < 100 + MAX_FRESH + 3; i++) s.recv('EVENT', sub, ev(i));
-    expect((c as unknown as { freshTruncated?: boolean }).freshTruncated).toBe(true);
+    expect(c.freshTruncated).toBe(true);
+    expect(c.gapUncertain).toBe(true);
     c.dispose();
+  });
+
+  it('a reconnect batch that fills the limit is reported as a possible gap', async () => {
+    // the first reconnect delay is drawn from 1–5 s per client: take the shortest
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+    const sockets: FakeWS[] = [];
+    const c = make(true, sockets);
+    c.limit = 2;
+    c.input = 'new 猫';
+    await c.search();
+    const { s, sub } = await opened(sockets);
+    s.recv('EVENT', sub, ev(1));
+    s.recv('EOSE', sub);
+    s.drop(1001);
+    await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 5000 });
+    const s2 = sockets[1] as FakeWS;
+    s2.open();
+    await vi.waitFor(() => expect(s2.reqs().length).toBe(1));
+    s2.recv('EVENT', sub, ev(2));
+    s2.recv('EVENT', sub, ev(3));
+    s2.recv('EOSE', sub);
+    expect(c.gapUncertain).toBe(true);
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c3', 'c2', 'c1']);
+    c.dispose();
+    random.mockRestore();
   });
 });
 
@@ -327,52 +320,45 @@ describe('7. export size is counted in UTF-8 bytes of the real output', () => {
   });
 });
 
-// ---- part 3: long Retry-After, unverified live gaps, CSS URLs ----
-describe('part 3.1 a long Retry-After is honoured by manual retries, WS REQs and other tabs', () => {
-  const long = () => {
-    let n = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      n += 1;
-      return n === 1
-        ? json(429, { code: 'rate_limited' }, { 'retry-after': '180' })
-        : json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-    };
-  };
-
-  it('a manual retry sends nothing before the 180 s the server asked for, and sends right after', async () => {
+// ---- part 3: long Retry-After and other tabs ----
+describe('part 3.1 a long pause is honoured by manual retries, WS REQs and other tabs', () => {
+  it('a manual retry sends nothing before the minute a rate-limited REQ asked for, and sends right after', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
-    long();
-    const c = make();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const { c, requests } = makeRelay((_f, id, n) =>
+      n === 0 ? [['CLOSED', id, 'rate-limited: retry later']] : answer(id, [ev(1)])
+    );
     c.input = '猫';
     await c.search();
     expect(c.error?.retry).toBe('manual');
-    expect(searches().length).toBe(1); // 180 s > the automatic limit: no automatic retry
-    await vi.advanceTimersByTimeAsync(120_001);
+    expect(requests.length).toBe(1); // a minute > the automatic limit: no automatic retry
+    await vi.advanceTimersByTimeAsync(30_000);
     void c.retry();
-    await vi.advanceTimersByTimeAsync(58_000); // t = 178.001 s
-    expect(searches().length).toBe(1);
-    await vi.advanceTimersByTimeAsync(2_500); // t > 180 s
-    expect(searches().length).toBe(2);
+    await vi.advanceTimersByTimeAsync(29_000); // t = 59 s
+    expect(requests.length).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000); // t > 60 s
+    expect(requests.length).toBe(2);
     c.dispose();
   });
 
-  it('the live REQ also waits for the original deadline', async () => {
+  it('the newest-order REQ also waits for the original deadline', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
-    const sockets: FakeSocket[] = [];
+    const sockets: FakeWS[] = [];
     const c = make(true, sockets);
-    c.input = '猫';
-    await c.search();
+    await c.parseNow('user');
+    c.input = 'new 猫';
+    await c.parseNow('user');
     c.gate.pause(180_000);
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
+    void c.search();
     await vi.advanceTimersByTimeAsync(179_000);
-    expect(s.sent.filter((m) => (m as unknown[])[0] === 'REQ').length).toBe(0);
+    expect(sockets.length).toBe(0);
     await vi.advanceTimersByTimeAsync(2_500);
-    expect(s.sent.filter((m) => (m as unknown[])[0] === 'REQ').length).toBe(1);
+    const s = sockets[0] as FakeWS;
+    s.open();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(s.reqs().length).toBe(1);
     c.dispose();
   });
 
@@ -384,85 +370,6 @@ describe('part 3.1 a long Retry-After is honoured by manual retries, WS REQs and
     expect(a.pausedFor()).toBeGreaterThan(170_000);
     a.close();
     b.close();
-  });
-});
-
-describe('part 3.2 an unverified live gap is reported, not hidden', () => {
-  const setup = (pages: (cursor: unknown, call: number) => { hits: number[]; next: string | null }) => {
-    const sockets: FakeSocket[] = [];
-    let overlap = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      if (searches().length === 1) return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-      overlap += 1;
-      const p = pages(body.cursor, overlap);
-      return json(200, { hits: p.hits.map(hit), next_cursor: p.next, generation: gen });
-    };
-    return sockets;
-  };
-  const start = async (sockets: FakeSocket[]) => {
-    const c = make(true, sockets);
-    c.input = '猫';
-    await c.search();
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    s.recv('EOSE', (s.sent[0] as unknown[])[1]);
-    return { c, s };
-  };
-  const flag = (c: Controller) => (c as unknown as { gapUnverified?: boolean }).gapUnverified;
-
-  it('the first overlap page repeats a known id and more results follow: unverified', async () => {
-    const sockets: FakeSocket[] = [];
-    setup((cursor) => (cursor ? { hits: [77], next: null } : { hits: [1], next: 'p2' }));
-    const { c } = await start(sockets);
-    await vi.waitFor(() => expect(searches().length).toBeGreaterThanOrEqual(2));
-    await vi.waitFor(() => expect(flag(c)).toBe(true));
-    expect(c.fresh).toEqual([]); // the post on page 2 is not claimed to be absent, nor fetched
-    c.dispose();
-  });
-
-  it('a page that covers every result closes the gap: no warning', async () => {
-    const sockets: FakeSocket[] = [];
-    setup(() => ({ hits: [1, 5], next: null }));
-    const { c } = await start(sockets);
-    await vi.waitFor(() => expect(c.fresh.length).toBe(1));
-    expect(flag(c)).toBeFalsy();
-    c.dispose();
-  });
-
-  it('after a reconnect, mixed known and unknown ids with results beyond page 2 are unverified', async () => {
-    const sockets: FakeSocket[] = [];
-    setup((cursor, call) =>
-      call <= 1 ? { hits: [1], next: null } : cursor ? { hits: [20], next: 'p3' } : { hits: [1, 10], next: 'p2' }
-    );
-    const { c, s } = await start(sockets);
-    await vi.waitFor(() => expect(c.liveState).toBe('live'));
-    s.onclose?.(1001);
-    await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 4000 });
-    const s2 = sockets[1] as FakeSocket;
-    s2.onopen?.();
-    await vi.waitFor(() => expect(s2.sent.length).toBeGreaterThan(0), { timeout: 3000 });
-    s2.recv('EOSE', (s2.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(flag(c)).toBe(true), { timeout: 3000 });
-    c.dispose();
-  });
-
-  it('coming back from a hidden tab goes through the same recovery overlap (limit 50, then two pages)', async () => {
-    const sockets: FakeSocket[] = [];
-    setup((cursor) => (cursor ? { hits: [30], next: null } : { hits: [1, 31], next: 'p2' }));
-    const { c } = await start(sockets);
-    await vi.waitFor(() => expect(c.liveState).toBe('live'));
-    const before = searches().length;
-    c.pauseLive();
-    c.resumeLive();
-    const s2 = sockets[1] as FakeSocket;
-    s2.onopen?.();
-    await vi.waitFor(() => expect(s2.sent.length).toBeGreaterThan(0), { timeout: 3000 });
-    expect(((s2.sent[0] as unknown[])[2] as { limit: number }).limit).toBe(50);
-    s2.recv('EOSE', (s2.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(searches().length).toBeGreaterThanOrEqual(before + 2), { timeout: 3000 });
-    c.dispose();
   });
 });
 
@@ -492,55 +399,5 @@ describe('part 4.1 a pause of exactly one day is received by other tabs', () => 
     await vi.waitFor(() => expect(b.delay('user')).toBe(5000));
     sender.close();
     b.close();
-  });
-});
-
-describe('part 4.2 the gap warning follows the last cursor, not relevance-ordered ids', () => {
-  const run = async (second: { hits: number[]; next: string | null }) => {
-    const sockets: FakeSocket[] = [];
-    let overlap = 0;
-    handler = (url, body) => {
-      if (url === '/api/query/parse') return parseOk(body.q as string);
-      if (searches().length === 1) return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-      overlap += 1;
-      // after the first overlap request: page 1 = known + new, page 2 = new ids only
-      if (overlap === 1) return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-      return body.cursor
-        ? json(200, { hits: second.hits.map(hit), next_cursor: second.next, generation: gen })
-        : json(200, { hits: [hit(1), hit(31)], next_cursor: 'p2', generation: gen });
-    };
-    const c = make(true, sockets);
-    c.input = '猫';
-    await c.search();
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    s.recv('EOSE', (s.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(c.liveState).toBe('live'));
-    await vi.waitFor(() => expect(searches().length).toBeGreaterThanOrEqual(2));
-    c.pauseLive();
-    c.resumeLive(); // the return from a hidden tab: a recovery with limit 50
-    const s2 = sockets[1] as FakeSocket;
-    s2.onopen?.();
-    await vi.waitFor(() => expect(s2.sent.length).toBeGreaterThan(0), { timeout: 3000 });
-    expect(((s2.sent[0] as unknown[])[2] as { limit: number }).limit).toBe(50);
-    s2.recv('EOSE', (s2.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(c.fresh.length).toBeGreaterThanOrEqual(2), { timeout: 3000 });
-    return c;
-  };
-
-  it('page 2 is all new and is the end of the results: complete, no warning of any kind', async () => {
-    const c = await run({ hits: [30], next: null });
-    expect(c.fresh.map((e) => e.id).sort()).toEqual([ev(30).id, ev(31).id].sort());
-    expect(c.gapUnverified).toBe(false);
-    expect(c.gapUncertain).toBe(false);
-    c.dispose();
-  });
-
-  it('page 2 is all new but results continue: "unverified", and no other warning hides it', async () => {
-    const c = await run({ hits: [30], next: 'p3' });
-    expect(c.gapUnverified).toBe(true);
-    expect(c.gapUncertain).toBe(false);
-    c.dispose();
   });
 });

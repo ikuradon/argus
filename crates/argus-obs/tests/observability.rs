@@ -389,3 +389,113 @@ fn opensearch_settings_parse_with_env_overrides() {
   }
   assert!(Config::parse(Some("[opensearch]\nuser = \"x\"\n"), |_| Ok(None)).is_err());
 }
+
+#[test]
+fn the_upstream_relay_comes_from_toml_or_the_environment() {
+  let defaults = Config::parse(None, |_| Ok(None)).unwrap();
+  assert_eq!(defaults.serve.upstream_url, None);
+  assert_eq!(defaults.serve.upstream_max_subscriptions, 64);
+  let text =
+    "[serve]\nupstream_url = \"ws://relay.example:7777/\"\nupstream_max_subscriptions = 20\n";
+  let cfg = Config::parse(Some(text), |_| Ok(None)).unwrap();
+  assert_eq!(
+    cfg.serve.upstream_url.as_deref(),
+    Some("ws://relay.example:7777/")
+  );
+  assert_eq!(cfg.serve.upstream_max_subscriptions, 20);
+  let env = |value: &'static str| {
+    move |name: &'static str| Ok((name == "ARGUS_UPSTREAM_URL").then(|| value.into()))
+  };
+  let cfg = Config::parse(Some(text), env("ws://other.example/")).unwrap();
+  assert_eq!(
+    cfg.serve.upstream_url.as_deref(),
+    Some("ws://other.example/")
+  );
+  // empty: no upstream relay (Argus stays read-only)
+  let cfg = Config::parse(Some(text), env("")).unwrap();
+  assert_eq!(cfg.serve.upstream_url, None);
+}
+
+#[test]
+fn nip05_deny_cidrs_come_from_toml_or_the_environment() {
+  assert!(
+    Config::parse(None, |_| Ok(None))
+      .unwrap()
+      .serve
+      .nip05_deny_cidrs
+      .is_empty()
+  );
+  let text = "[serve]\nnip05_deny_cidrs = [\"192.0.2.10/32\", \"198.51.100.0/24\"]\n";
+  let cfg = Config::parse(Some(text), |_| Ok(None)).unwrap();
+  assert_eq!(
+    cfg.serve.nip05_deny_cidrs,
+    ["192.0.2.10/32", "198.51.100.0/24"]
+  );
+  // The environment replaces the TOML list; spaces, commas and line breaks separate entries.
+  let cfg = Config::parse(Some(text), |name| {
+    Ok(
+      (name == "ARGUS_NIP05_DENY_CIDRS").then(|| " 203.0.113.7, 2001:db8::/32\n198.18.0.1 ".into()),
+    )
+  })
+  .unwrap();
+  assert_eq!(
+    cfg.serve.nip05_deny_cidrs,
+    ["203.0.113.7", "2001:db8::/32", "198.18.0.1"]
+  );
+  let cfg = Config::parse(Some(text), |name| {
+    Ok((name == "ARGUS_NIP05_DENY_CIDRS").then(String::new))
+  })
+  .unwrap();
+  assert!(cfg.serve.nip05_deny_cidrs.is_empty());
+  assert!(
+    Config::parse(
+      Some("[serve]\nnip05_deny_cidrs = \"1.2.3.4/32\"\n"),
+      |_| Ok(None)
+    )
+    .is_err()
+  );
+}
+
+#[test]
+fn weekly_meta_check_is_optional_and_must_fit_the_night_window() {
+  use argus_obs::{Weekday, WeeklyMetaCheck};
+  assert_eq!(
+    Config::parse(None, |_| Ok(None)).unwrap().weekly_meta_check,
+    None
+  );
+  let config = Config::parse(
+    Some("monthly_night_utc = [17, 20]\n[weekly_meta_check]\nweekday_utc = \"sun\"\n"),
+    |_| Ok(None),
+  )
+  .unwrap();
+  let weekly = config.weekly_meta_check.unwrap();
+  assert_eq!(
+    weekly,
+    WeeklyMetaCheck {
+      weekday_utc: Weekday::Sun,
+      start_delay_seconds: 300,
+      margin_seconds: 5400,
+    }
+  );
+  // 2026-12-20 is a Sunday: 17:05 UTC (Monday 02:05 JST) to 18:30 UTC.
+  let sunday = 20_807;
+  assert_eq!(
+    weekly.window(sunday, config.monthly_night_utc),
+    Some(sunday * 86_400 + 17 * 3600 + 300..sunday * 86_400 + 18 * 3600 + 1800)
+  );
+  for other in sunday + 1..sunday + 7 {
+    assert_eq!(weekly.window(other, config.monthly_night_utc), None);
+  }
+  for invalid in [
+    // No room left: the delay reaches the end of the window less the margin.
+    "[weekly_meta_check]\nweekday_utc = \"mon\"\nstart_delay_seconds = 5400\n",
+    "[weekly_meta_check]\nweekday_utc = \"mon\"\nmargin_seconds = 10800\n",
+    "[weekly_meta_check]\nweekday_utc = \"monday\"\n",
+    "[weekly_meta_check]\nweekday_utc = \"mon\"\nhour = 3\n",
+  ] {
+    assert!(
+      Config::parse(Some(invalid), |_| Ok(None)).is_err(),
+      "{invalid}"
+    );
+  }
+}

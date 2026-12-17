@@ -5,22 +5,22 @@
 
 | 経路 | S3 の契約 |
 | --- | --- |
-| `POST /api/search` | `{q,limit?,cursor?,sort?}`。limit は既定 20・1〜100。`sort` は `"newest"` または `"relevance"`（検索文の `sort:` と同じ。両方あって異なれば 400 `sort_conflict`）。応答 `{hits:[{event,score}],next_cursor,generation}`。 `event` は署名済みの元イベントの形。カーソルなしの初回は現行世代。順序と `score` は[検索バックエンド](#検索バックエンド)による。 |
-| `POST /api/query/parse` | `{q}` → `{grammar_version,ast,canonical,warnings}`。パースだけで相対日付を保持し、nip05 通信も索引アクセスも行わない。 |
+| `POST /api/search` | 本文は次の二つの形のどちらか。応答はどちらも `{hits:[{event,score}],next_cursor,generation}`。 `event` は署名済みの元イベントの形。カーソルなしの初回は現行世代。順序と `score` は[検索バックエンド](#検索バックエンド)による。続きのページは `next_cursor` を `cursor` に入れて同じ本文で求める。検索文の `offset:` は 422 `offset_requires_websocket`、`live:` は 422 `live_requires_websocket`。<br>**`{q,limit?,cursor?,sort?}`**（従来の形。変えない）: limit は既定 20・1〜100。`sort` は `"newest"` または `"relevance"`（検索文の `sort:` と同じ。両方あって異なれば 400 `sort_conflict`）。<br>**`{filter,cursor?}`**（v3 §5）: `filter` は NIP-01 のフィルタ 1 個（REQ に書くものと同じ JSON）。`search` が検索文（必須。無ければ 400 `search_required`）、`limit` がページの件数（既定 20・1〜100）。`ids`・`authors`・`kinds`・`since`・`until`・`#x` のタグ条件は REQ と同じく結果を絞る（一覧の上限も REQ と同じで、超えると 400 `filter_limit`。ただし HTTP の本文は 16 KiB までなので、`authors` はおよそ 240 件で 413 `body_too_large` になる。長い一覧は WS の REQ で送る）。フィルタの未知のキーは REQ と同じく無視する（`kind` のような書き誤りは条件にならない）。順序は検索文の `sort:` で決める。カーソルは検索文とこれらの条件の両方に結び付き（一覧の順序と重複は問わない）、別の条件や `{q}` の形で使うと 400 `invalid_cursor`。例: `{"filter":{"search":"猫 sort:relevance","kinds":[1],"since":1767193200,"limit":50}}`。 |
+| `POST /api/query/parse` | `{q}` → `{grammar_version,ast,canonical,warnings}`（`grammar_version` は 3）。パースだけで、nip05 通信も索引アクセスも行わない。 |
 | `/api/similar`・`/api/profiles` | S4 のためのパス。S3 は未提供（404）。mode の keyword 以外は明示の未対応エラー。 |
 | `GET /`、静的 asset | `argus-serve/src/web.rs` に S5 の組み込み配信を差せる境界。API と NIP-11 と WS の優先順位は [NIP-50 と NIP-11](s3-design.md#5-nip-50-と-nip-11)。 |
 
 API のエラーは固定の `code` と `message`、必要な場合だけ span。
-400（構文・カーソル不正・`sort` の矛盾）、408（ヘッダーまたは入力の期限超過）、413（body 過大）、415（JSON のメディア型または charset が不正）、422（未対応・費用超過・解決不能・単体の結果過大）、409（`cursor_expired` または再開できない世代）、429（レート制限、`Retry-After`）、503（混雑・現行 reader の一時不調、OpenSearch バックエンドの `search_unavailable`）。
-クエリ・応答・エラーとも `Cache-Control: no-store`。S5 は同一 origin から使用し、サーバだけがパースする。TypeScript は AST の組み立て直しを共有ベクトルで確認する。
+400（構文・カーソル不正・`sort` の矛盾・`since:`／`until:` が `YYYY-MM-DD` でない `invalid_date`。文法 v3 は相対日付を受け付けないので、HTTP と NIP-50 のクライアントは JST の日付を自分で計算して送る）、408（ヘッダーまたは入力の期限超過）、413（body 過大）、415（JSON のメディア型または charset が不正）、422（未対応・費用超過・解決不能・単体の結果過大）、409（`cursor_expired` または再開できない世代）、429（レート制限、`Retry-After`）、503（混雑・現行 reader の一時不調、OpenSearch バックエンドの `search_unavailable`）。
+クエリ・応答・エラーとも `Cache-Control: no-store`。WebUI は同一 origin から使用し、サーバだけがパースする（`/api/query/parse`）。WebUI の検索は v3 §5 から WS の REQ と COUNT だけで、`/api/search` を使わない（HTTP の検索は bot などのクライアント向け）。TypeScript は AST の組み立て直しを共有ベクトルで確認する。
 
 ### C24
 
 この節は tantivy バックエンド（`search_backend = "tantivy"`、既定）のカーソル。OpenSearch バックエンドのカーソルは[検索バックエンド](#検索バックエンド)。
 
-- 母集団は初回の G と初回評価時刻の検索結果。最初から失効していた文書を除き、同時点での BM25、相対日付、新しさと解決済み鍵で順位・母集団を固定する。続きも同じ G で再現する。
+- 母集団は初回の G と初回評価時刻の検索結果。最初から失効していた文書を除き、同時点での BM25、新しさと解決済み鍵で順位・母集団を固定する。続きも同じ G で再現する。
 - 起点は消費した元の順位の最後の `(score, id)` の直後。同点は ID 昇順。採点の後で、最新の採用世代に同じ入場が生きており、今も期限内の文書だけを返す。削除・失効による除外は元の順位を消費する。
-- opaque なカーソルに版、系列・世代、正規化した検索条件への認証済み結合、採点版、参照 JST 日付を決めた時刻、最後のスコアと ID、深さ、有効期限を結び付ける。改ざんや異なる問いへの流用を拒否する。
+- opaque なカーソルに版、系列・世代、正規化した検索条件への認証済み結合、採点版、初回評価の時刻（失効と新しさの基準）、最後のスコアと ID、深さ、有効期限を結び付ける。改ざんや異なる問いへの流用を拒否する。
 - nip05 の解決済み鍵を継続へ引き継ぎ、再解決しない。カーソルの base64url 表現は最大 2,048 bytes。デコード・復号の前に検査する。版と起動識別子を含む封筒に認証暗号を使い、封筒も認証の対象にする。
 - 鍵はプロセスの起動ごとに生成する。形式とサイズが有効でも起動識別子が異なる場合は再起動後と同じ 409 `cursor_expired`。同じ起動で形式不正、認証失敗、問い違いは 400 `invalid_cursor`。
 - 最初のページを確定した単調時計時刻から 120 秒、ちょうどで失効する。途中の応答確定でも検査し、時間切れでは 409 `cursor_expired`。継続で期限を伸ばさない。
@@ -90,7 +90,9 @@ NIP-11 の `limitation` に両方の全体・IP ごとの接続上限、購読�
 以前の `connections`、`connections_per_ip`、`http_reserved_connections`、
 `http_reserved_connections_per_ip` を使った設定は上の 4 項目に移行する。
 
-WS は受信フレームが 300 秒なければ Close 1001 で終了する。`[serve]` の
+WS は受信フレームが 300 秒なければ Close 1001 で終了する。ただし live 購読を持つ接続には、
+受信フレームが 120 秒ないと Ping を送る（ブラウザは Pong を返すので、受信するだけの購読は
+この終了にかからない。Pong も返さなければ 300 秒で終了する）。`[serve]` の
 `ws_max_lifetime`（正の整数秒、既定 3,600 秒）は Upgrade から満了までの上限。
 接続ごとの期限はその 90〜100% に分散し、Ping、Pong や購読操作でも延びない。
 満了時は書き出し中のフレームを既存の送信期限内で
@@ -124,9 +126,16 @@ nostr-tools では `oneose` の直後の `onclose` に理由が渡る。rx-nostr
 NIP-11 の `limitation.search_live_opt_in` と `search_live_access` で実効条件を確認できる。
 `[serve] live_access` は既定の `"anyone"` を受け付ける。将来用の `"authenticated"` は設定エラー。
 結果を返す HTTP 検索では明示した `live:true`／`live:false` を 422 `live_requires_websocket` で返す。
-`POST /api/query/parse` は [文法 v2](query-grammar.md) を検査し、両方の指定を受け付ける。
+`POST /api/query/parse` は [文法 v3](query-grammar.md) を検査し、両方の指定を受け付ける。
 
-live 購読の公開設定は全体 `max_total_subscriptions = 1024`、利用者 IP ごと
+#### ページと件数（v3 §4）
+
+- `offset:N`（[文法 v3](query-grammar.md#値と照合先)）は NIP-50 の REQ だけで使う。一度きりの検索で、先頭から N 件を飛ばした次のページを返す（`sort:newest` と `sort:relevance` のどちらでも）。N は 0〜999、REQ の `limit` は `1000 − N` までに切り詰めるので、どのページも先頭から 1,000 件の範囲に収まる。OpenSearch バックエンドは検索の `from` を使い、ページ同士は別の時点の検索になる。重複はクライアントがイベント ID で除く。`live:true` との組み合わせは `CLOSED`（`invalid: offset: is a page of the first results, not with live:true`）。新しい順の続きは従来どおり REQ の `until` で取る（上限なし）。
+- HTTP の `POST /api/search` に `offset:` を書くと、どちらの本文の形でも 422 `offset_requires_websocket`（HTTP は `next_cursor` でページを送る）。
+- NIP-45 `COUNT`: `["COUNT", <id>, <filter>...]` の各フィルタに `search` が必要（無ければ `CLOSED`（`unsupported: COUNT needs search`））。応答は `["COUNT", <id>, {"count": N, "approximate": true}]`。件数は上限の目安で、実際の結果より多いことがある。tantivy の索引では式の索引条件（語・kind・著者・期間など wire の条件を含む）に一致する文書数で、raw 本文・引用・タグを文書ごとに確かめる前の数。どちらの索引でも、期限切れ（NIP-40）・削除済みでまだ索引から消えていない投稿を含みうる。複数フィルタは和集合。受付・レート・初回の枠は一度きりの検索と共有し（初回の枠は応答を返すまで持つ）、誤りや混雑は検索と同じ理由の `CLOSED` で返す。`limit` と `offset:` は件数に影響しない。
+- NIP-11 の `supported_nips` は `[1, 11, 45, 50]`。
+
+live 購読の公開設定は全体 `max_total_subscriptions = 4096`（[v3-ui 設計](v3-ui-design.md#21-負荷試験と上限の提案)）、利用者 IP ごと
 `max_subscriptions_per_ip = 512`、1 接続 `max_subscriptions = 8`。
 分類後の初回処理・配信待機中も件数に含める。一度きりの検索は件数を消費しない。
 初回の保持数（全体 1,024、IP 512、WS 32）およびバイトの上限は両方に適用する。
@@ -144,10 +153,26 @@ live の件数だけが満杯なら、一度きりの検索は続けられる。
 
 `[serve]` の `live_park_max` は正の整数秒で、既定は 600 秒。購読が同じ位置で最初に待機した時刻から測る。WS の通信や購読操作、同じ世代の reader の開き直し、次世代で同じ位置の再試行が失敗することでは期限を延長しない。その位置を越えて照合と enqueue が進むと待機を解除する。
 
-公開の live 上限は 1,024。C10 のライブ照合は HTTP 16 並列と一度きりの初回検索を重ね、
+公開の live 上限は 4,096（以前は 1,024）。C10 のライブ照合は live 1,024 本で、HTTP 16 並列と一度きりの初回検索を重ね、
 採用から対象版の最後の enqueue までを各コミット 500 ms 以内とする（計画 §10.11）。
 
 API POST の Content-Type は単一の `application/json` とし、charset を添える場合は `utf-8` を 1 回だけ指定できる。重複や不正な引用符は 415。
+
+## 入口（v3 §6）
+
+`[serve] upstream_url`（環境変数 `ARGUS_UPSTREAM_URL`、空なら無効）に `ws://` の URL を設定すると、Argus の WS は検索以外を背後の relay へ中継する入口になる。設定しなければ従来どおり読み取り専用（`search` のない REQ は `CLOSED`、EVENT は `OK` false の `blocked: read-only`）。URL は `ws://` だけ（同じ内部ネットワークの relay を想定し、TLS は付けない）で、利用者名・パスワード・`#` は書けない。不正なら serve は起動しない。
+
+- 振り分け: REQ と COUNT は、すべてのフィルタに `search` があれば Argus が答える（NIP-50・NIP-45）。どのフィルタにも無ければ背後の relay へ送る。混ぜると `CLOSED`（`unsupported: search and filters without search in one request`）。EVENT・AUTH（NIP-42）・`NEG-*`（NIP-77）とその他の文は背後へ送る（NEG の ID は振り直さない）。CLOSE はその ID を持つ側（Argus と背後の両方にあれば両方）で効く。
+- 接続: クライアントの接続 1 本ごとに背後への接続を 1 本、背後へ送る最初の文が来たときに開く（検索だけのクライアントは背後に接続しない）。`X-Forwarded-For` にはクライアントのアドレス（`trusted_proxies` で決めたもの）だけを入れる。背後の relay はこの見出しを信用する設定にする（strfry なら `realIpHeader`）。strfry は送り元を問わずこの見出しを使うので、見出しを付けたまま背後の relay に届く経路は、見出しを自分で書き直す入口（Argus や前段の proxy）だけにする。背後の relay が TCP の送り元アドレスで特権を与える設定（strfry の特権読み取りの送り元の範囲など）に Argus のアドレスを入れない（入れると、Argus を通る誰でもその範囲から来たことになる）。複数のクライアントで 1 本の接続を共有しない（見出しが付けられず、購読や認証が利用者の間で混ざるため）。
+- 中継する文と背後からの文は文字列のまま渡し、索引にも保存にも入れず、内容をログに出さない。読むのは文の種類、購読 ID、各フィルタの `search` の有無、EVENT・AUTH の `id`（送れなかったときの `OK` のため）だけ。
+- 購読 ID は Argus と背後で一つの空間。背後へ送る REQ と COUNT の ID は Argus が振り直す（`r1`・`c2` など、接続ごとに使い回さない）。背後からの文の ID はクライアントの ID に戻して渡すので、閉じた・置き換えた購読の遅れて届いた文が、同じ ID の新しい購読の文と取り違えられることはない。REQ と COUNT は別々に数え、同じ ID の REQ と COUNT は並んで続く（relay と同じ）。背後の購読と同じ ID で検索の REQ、混在した REQ、CLOSE、新しい REQ が来ると、その購読はその場で終わる（背後へ `CLOSE` を送る。この `CLOSE` は混雑でも断らない。まだ背後へ書いていない REQ は、`CLOSE` を送る代わりに書かずに捨てるので、`CLOSE` が REQ を追い越して背後に購読が残ることはない）。COUNT（検索でも背後でも）、混在した COUNT、CLOSE は、同じ ID の答えを待つ背後の COUNT だけを終わらせる。すでにクライアントへの出力に並んでいた文も、送る直前に確かめて捨てる。検索の購読と同じ ID で検索でない REQ が来ると、検索の購読を黙って置き換える（REQ の置き換えと同じで `CLOSED` は出さない）。背後の購読は 1 接続 `upstream_max_subscriptions`（既定 64）まで、答えを待つ COUNT と開いた NEG もそれぞれ同じ数まで。超えると `CLOSED`（`error: too many subscriptions`、NEG は `NEG-ERR`）。背後の relay の 1 接続あたりの購読の上限がこれより小さければ、それに合わせる。背後の `CLOSED` で購読は数から外れる。COUNT は答え（`COUNT` か `CLOSED`）か、背後へ書いてから 30 秒で数から外れる（NIP-45 の無い relay は ID の無い `NOTICE` で答えることがあるため）。
+- NIP-42: 背後の relay の `AUTH`（challenge）はそのまま届き、クライアントの `AUTH` もそのまま背後へ送る。認証は背後の接続に結び付く（背後の接続が切れるとクライアントの接続も閉じるので、つなぎ直した接続で認証し直す）。AUTH イベントの `relay` タグはクライアントが接続した URL（入口）になるので、背後の relay がその URL を受け付ける必要がある。背後の relay が受け付ける URL が 1 つだけ（strfry の `relay.auth.serviceUrl`）なら、入口と relay 本体の二つの URL の両方では認証できない（relay 本体の URL を Argus 経由にしたときは一つにそろう）。
+- 背後の relay が止まっているとき: 接続（5 秒まで）に失敗すると、およそ 10 秒（5〜15 秒のゆらぎ）はどのクライアントも接続を試さない。その間、背後へ送る文は待ち行列で待ち、止まりが明けると接続し直して送る（relay の再起動なら、クライアントには遅い答えに見えるだけ）。失敗の後は、全体で 1 本の接続だけが背後を試し、つながってからほかの接続が続く。最初の文から 30 秒たってもつながらなければ、待っていた文に答える（REQ・COUNT は `CLOSED`、EVENT・AUTH は `OK` false、開いた NEG は `NEG-ERR`。どれも `error: relay unavailable`。`OK` を待つ EVENT・AUTH は 1 接続 256 件まで覚え、それを超えた分には答えない）。その後に来た文は、また最大 30 秒待つ。検索は影響を受けず、クライアントの接続も閉じない。
+- 背後の接続が切れたとき（つながった後）: 背後の relay が持っていたこのクライアントの購読・認証・答えを待つ EVENT は失われるので、1〜3 秒（ゆらぎ）おいてクライアントの接続を close code 1012（`relay connection lost`）で閉じる。relay に直接つないでいて切れたときと同じく、クライアントはつなぎ直して購読し直し、認証し直す（`CLOSED` だけを返すと、それで購読をやめるクライアントや、`CLOSED` に気づかないクライアントのライブの購読が黙って止まるため）。閉じるまでの間、背後へ送る文には `error: relay unavailable` で答える。閉じた接続の検索の購読も終わる（クライアントがつなぎ直して送り直す）。つなぎ直したときに背後の relay がまだ止まっていれば、上の「止まっているとき」と同じく最大 30 秒待つ。
+- 混雑と記憶: 背後への接続は全体で `upstream_max_connections`（既定 64。`ws_connections` 以下）本まで、一つのアドレス（IPv6 は /64）からは `upstream_max_connections_per_ip`（既定 8）本まで、同時に始める接続は 16 本まで。空きが無ければ `error: relay busy`。背後へ書く待ちの文は 1 接続 256 件・`max_message_length` の 4 倍（512 KiB 以上）まで（クライアントがつなぎ直して大きなフォローの一覧の REQ をまとめて送り直しても入る大きさ）。超えた文には `error: relay busy` で答える。終わらせた REQ は、背後へ書く前ならその場で文ごと捨てる。背後からの文は 1 つ `upstream_max_message_length`（既定 1,376,256 バイト、64 KiB〜3,968 KiB。クライアントへの出力に収まる大きさまで）までで、読み始めた文は 5 秒以内に読み終える。この値は背後の relay が送る最大の文（strfry なら `maxWebsocketPayloadSize`）以上にする。超える文が来たら背後の接続を切り、背後で待っていた購読・`OK`・NEG に `error: relay message too large` で答える（クライアントの接続は閉じない。つなぎ直しても同じ文が来るだけなので。次の文で開く背後の接続は認証されていないので、クライアントは新しい `AUTH` の challenge か `auth-required` の断りで認証し直す。このクライアントは大きな文で伸びた送信のバッファを持ったままなので、背後への接続の枠も閉じるまで持ち続ける）。背後からの文がクライアントへの出力で待てるのは 1 接続につき最大の文 1 つ分までで、検索の配信が使う全体の出力の枠は使わない（背後からの文をゆっくり読むクライアントがいても、ほかのクライアントの検索は切られない）。大きな文でクライアントへの送信のバッファ（コーデック）が伸びる分も、検索と共有する枠ではなく中継専用の枠（`upstream_max_connections` 本分）から取る。空くまで背後からの読み込みを止め（背後の relay から見ると遅い読み手になる）、30 秒空かなければ遅いクライアントとして接続を切る。背後の 1 接続は、読みかけの文とその ID を戻した写し、出力待ち、背後へ書く待ち行列、書きかけの文とそのバッファ、コーデックの伸びを合わせて、既定の大きさで最悪およそ 10 MiB（`max_message_length` が 64 KiB なら 7.5 MiB）を使いうるので、既定の上限で全体およそ 650 MiB（480 MiB）。設定は全体で 1 GiB を超えると起動しない。Argus 自身の答え（断りの `CLOSED` など）は検索の答えと同じ枠に入る。
+- 中継する文もクライアントの文として、接続ごと・IP ごとの文の数とバイト数の上限に数える。`limitation` の `max_limit`・`max_filters` などは検索の値で、背後へ送る文には背後の relay の上限が効く。
+- NIP-11: 説明文が入口のものになり、`limitation.max_subscriptions` は検索と背後の小さいほう、`restricted_writes` は載せない（書き込みの可否は背後の relay の方針）。`supported_nips` は `[1, 11, 45, 50]` のまま（背後の relay の NIP は載せない）。
+- 指標（内容は含まない）: `argus_serve_relay_connections_total{result=connected|failed|lost|too_large}`、`argus_serve_relay_messages_total{direction=to_upstream|from_upstream|dropped}`（`dropped` は閉じた・置き換えた購読に遅れて届いた文）、`argus_serve_relay_rejected_total{reason=unavailable|busy|subscriptions|mixed}`。
 
 ## WebUI の配信（S5）
 

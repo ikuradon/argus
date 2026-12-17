@@ -753,15 +753,7 @@ fn live_matches_equal_the_all_candidates_path() {
         let run = |compiled: &CompiledQuery| {
           let mut budget = Budget::new(Instant::now() + Duration::from_secs(60));
           compiled
-            .live_match_at(
-              &fixture.searcher,
-              address,
-              &event,
-              10,
-              NOW,
-              None,
-              &mut budget,
-            )
+            .live_match_at(&fixture.searcher, address, &event, 10, None, &mut budget)
             .unwrap()
         };
         assert_eq!(run(&narrowed), run(&oracle), "{query:?}");

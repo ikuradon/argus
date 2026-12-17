@@ -12,6 +12,7 @@ mod nip05;
 mod os;
 #[cfg(test)]
 mod quote_oracle;
+mod relay;
 mod resources;
 mod search;
 #[cfg(test)]
@@ -71,6 +72,26 @@ impl From<QueryError> for Failure {
       "unsupported_mode" => (422, "unsupported: search mode"),
       "syntax" => (400, "invalid: query syntax"),
       "positive_required" => (400, "invalid: positive query term required"),
+      "invalid_live_placement" => (
+        400,
+        "invalid: live: once per query, not negated, not alone as an OR branch",
+      ),
+      "invalid_sort_placement" => (
+        400,
+        "invalid: sort: once per query, not negated, not alone as an OR branch",
+      ),
+      "invalid_mode_placement" => (
+        400,
+        "invalid: mode: once per query, not negated, not alone as an OR branch",
+      ),
+      "invalid_offset_placement" => (
+        400,
+        "invalid: offset: once per query, not negated, not alone as an OR branch",
+      ),
+      "invalid_date" => (
+        400,
+        "invalid: since: and until: take a date as YYYY-MM-DD (JST)",
+      ),
       _ => (400, "invalid: query value or limit"),
     };
     Self::new(status, error.code, message).at(error.span)
@@ -85,6 +106,8 @@ struct Server {
   os: Option<Arc<os::OsBackend>>,
   live: live::LiveHub,
   resolver: nip05::Nip05Resolver,
+  /// The relay that receives everything but search (`upstream_url`, v3 §6).
+  upstream: Option<Arc<relay::Upstream>>,
   limits: Arc<resources::Limits>,
   metrics: Arc<metrics::Metrics>,
   cursor: cursor::CursorCodec,
@@ -106,6 +129,9 @@ struct Server {
   before_once_completion: std::sync::Mutex<Option<test_fixture::Gate>>,
   #[cfg(test)]
   ws_park_delay: std::sync::Mutex<Option<Duration>>,
+  /// Test override of (live Ping after, idle close after).
+  #[cfg(test)]
+  ws_idle: std::sync::Mutex<Option<(Duration, Duration)>>,
   #[cfg(test)]
   initial_worker_gates: std::sync::Mutex<std::collections::VecDeque<test_fixture::BlockingGate>>,
 }
@@ -132,6 +158,24 @@ pub fn run(
   // Do not wait for blocking work that may never end: the shutdown bound has already been applied.
   runtime.shutdown_timeout(Duration::from_secs(1));
   result
+}
+
+/// The metrics listener is never reachable through a public listener: it is on loopback, or on an
+/// address that neither the HTTP nor the WebSocket listener uses (the monitoring network). The
+/// wildcard address is refused for any of the three then, because it would also listen on every
+/// other network of the container.
+fn metrics_listener_separate(config: &ServeConfig) -> bool {
+  let metrics = config.metrics_listen;
+  let public = [config.listen, config.ws_listen];
+  let address_ok = metrics.ip().is_loopback()
+    || !metrics.ip().is_unspecified()
+      && public
+        .iter()
+        .all(|addr| addr.ip() != metrics.ip() && !addr.ip().is_unspecified());
+  address_ok
+    && public
+      .iter()
+      .all(|addr| *addr != metrics || addr.port() == 0)
 }
 
 /// The OpenSearch backend of `config`, and the backend info metric.
@@ -235,11 +279,9 @@ async fn run_server(
     "snapshot retention is too short for serve"
   );
   anyhow::ensure!(
-    config.metrics_listen.ip().is_loopback()
-      && [config.listen, config.ws_listen]
-        .iter()
-        .all(|addr| *addr != config.metrics_listen || addr.port() == 0),
-    "serve metrics must have a separate internal listener"
+    metrics_listener_separate(config),
+    "serve metrics must have a separate internal listener: loopback, or an address of its own \
+     (the monitoring network), never an address of the public listeners"
   );
   anyhow::ensure!(
     config.listen != config.ws_listen || config.listen.port() == 0,
@@ -249,6 +291,10 @@ async fn run_server(
     data_dir.join("snapshots"),
     retention,
   ));
+  let nip05_deny = nip05::deny_list(&config.nip05_deny_cidrs)?;
+  tracing::info!(entries = nip05_deny.len(), "NIP-05 deny list");
+  let upstream = relay::Upstream::from_config(config)?;
+  tracing::info!(entrance = upstream.is_some(), "upstream relay");
   let limits = resources::Limits::new(config.clone())?;
   let metrics = Arc::new(metrics::Metrics::new()?);
   let os = os_backend(config, opensearch, &metrics)?;
@@ -263,7 +309,8 @@ async fn run_server(
     os,
     limits,
     metrics,
-    resolver: nip05::Nip05Resolver::new(),
+    resolver: nip05::Nip05Resolver::new(nip05_deny),
+    upstream,
     cursor: cursor::CursorCodec::new()?,
     delivery: ws::DeliveryCache::default(),
     next_version: AtomicU64::new(1),
@@ -282,6 +329,8 @@ async fn run_server(
     before_once_completion: std::sync::Mutex::default(),
     #[cfg(test)]
     ws_park_delay: std::sync::Mutex::default(),
+    #[cfg(test)]
+    ws_idle: std::sync::Mutex::default(),
     #[cfg(test)]
     initial_worker_gates: std::sync::Mutex::default(),
   });
@@ -335,6 +384,55 @@ async fn run_server(
         result = drained => result,
         result = &mut serving => result,
       }
+    }
+  }
+}
+
+#[cfg(test)]
+mod listener_tests {
+  use super::*;
+
+  fn config(listen: &str, ws: &str, metrics: &str) -> ServeConfig {
+    ServeConfig {
+      listen: listen.parse().unwrap(),
+      ws_listen: ws.parse().unwrap(),
+      metrics_listen: metrics.parse().unwrap(),
+      ..ServeConfig::default()
+    }
+  }
+
+  #[test]
+  fn metrics_on_loopback_or_on_an_address_of_its_own() {
+    for (listen, ws, metrics) in [
+      ("10.88.0.3:8080", "10.88.0.3:8081", "127.0.0.1:9090"),
+      ("0.0.0.0:8080", "0.0.0.0:8081", "127.0.0.1:9090"),
+      ("10.88.0.3:8080", "10.88.0.3:8081", "10.88.3.3:9090"),
+      ("127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"),
+    ] {
+      assert!(
+        metrics_listener_separate(&config(listen, ws, metrics)),
+        "{listen} {ws} {metrics}"
+      );
+    }
+  }
+
+  #[test]
+  fn metrics_never_beside_a_public_listener() {
+    for (listen, ws, metrics) in [
+      // The wildcard listens on every interface, the public ones too.
+      ("10.88.0.3:8080", "10.88.0.3:8081", "0.0.0.0:9090"),
+      // The address of a public listener.
+      ("10.88.0.3:8080", "10.88.0.3:8081", "10.88.0.3:9090"),
+      ("10.88.0.3:8080", "10.88.3.3:8081", "10.88.3.3:9090"),
+      // A public listener on the wildcard also listens on the metrics address.
+      ("0.0.0.0:8080", "10.88.0.3:8081", "10.88.3.3:9090"),
+      // The same socket address as a public listener.
+      ("127.0.0.1:9090", "127.0.0.1:8081", "127.0.0.1:9090"),
+    ] {
+      assert!(
+        !metrics_listener_separate(&config(listen, ws, metrics)),
+        "{listen} {ws} {metrics}"
+      );
     }
   }
 }

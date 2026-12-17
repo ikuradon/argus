@@ -29,6 +29,7 @@ use tokio_tungstenite::{
   },
 };
 
+use crate::relay::Claim;
 use crate::{
   Failure, Result, Server,
   generation::{Snapshot, WORK},
@@ -50,12 +51,16 @@ const FRAME_STARTED: u8 = 0x80;
 const MAX_FRAMES: usize = 256;
 const MAX_TAG_VALUE_BYTES: usize = 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// A connection that holds a live subscription only receives: after this long without a frame
+/// from the client it gets a Ping, which every browser answers, so it is not closed as idle.
+/// Connections without a live subscription still close after `IDLE_TIMEOUT`.
+const LIVE_PING_AFTER: Duration = Duration::from_secs(120);
 const INITIAL_WAIT: Duration = Duration::from_secs(10);
 const LIVE_OPT_IN_REQUIRED: &str = "live updates require live:true";
 const LIVE_PARK_INTERRUPTED: &str = "live delivery interrupted; please reconnect";
 const LIFETIME_REACHED: &str = "connection lifetime reached";
 const SERVER_SHUTTING_DOWN: &str = "server shutting down";
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VERSION_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONTROL_FRAMES: usize = 8;
 const MAX_CONTROL_BYTES: usize = 1024;
@@ -474,9 +479,13 @@ struct Batch {
 
 enum Payload {
   Wire(RelayMessage),
+  /// A frame from the upstream relay (or Argus's answer about it), sent as it is unless its
+  /// upstream subscription was closed or replaced meanwhile.
+  Raw(String, Option<Arc<crate::relay::Ticket>>),
   Closed(Arc<Version>, &'static str),
   Batch(Batch),
   Flush(oneshot::Sender<()>),
+  Ping,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -511,22 +520,27 @@ struct Local {
   controls: AtomicUsize,
   frames: AtomicUsize,
   bytes: AtomicUsize,
+  /// Bytes of frames from the upstream relay (part of `bytes`), up to the relay allowance.
+  relayed: AtomicUsize,
 }
 
 struct Reservation {
   local: Arc<Local>,
+  control: bool,
   frames: usize,
   bytes: usize,
-  global: Option<OwnedSemaphorePermit>,
+  relayed: usize,
+  _global: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Reservation {
   fn drop(&mut self) {
-    if self.global.is_some() {
+    if self.control {
+      self.local.controls.fetch_sub(1, Ordering::AcqRel);
+    } else {
       self.local.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
       self.local.frames.fetch_sub(self.frames, Ordering::AcqRel);
-    } else {
-      self.local.controls.fetch_sub(1, Ordering::AcqRel);
+      self.local.relayed.fetch_sub(self.relayed, Ordering::AcqRel);
     }
   }
 }
@@ -565,17 +579,64 @@ impl ParkClose {
   }
 }
 
-struct Output {
+pub(crate) struct Output {
   queue: Mutex<VecDeque<Box<Queued>>>,
   expiring: AtomicBool,
   changed: Notify,
-  shutdown: watch::Sender<bool>,
+  /// Woken after each frame the writer has handed on (room in the output budget).
+  pub(crate) drained: Notify,
+  /// The established upstream relay connection of this client ended: the client connection is
+  /// closed so that the client reconnects and subscribes (and authenticates) again, as with a
+  /// relay of its own.
+  pub(crate) relay_lost: Notify,
+  pub(crate) shutdown: watch::Sender<bool>,
   park_close: Arc<ParkClose>,
   local: Arc<Local>,
-  server: Arc<Server>,
+  pub(crate) server: Arc<Server>,
 }
 
 impl Output {
+  /// Queues a frame from the upstream relay: `Ok(true)` queued, `Ok(false)` the connection is
+  /// closing (dropped), `Err` with the frame back while the output is full. Relayed frames take
+  /// only this connection's own allowance (one largest upstream message), never the budget
+  /// searches of other connections share: a client that reads them slowly only slows its own
+  /// relay link.
+  pub(crate) fn try_relayed(
+    &self,
+    text: String,
+    ticket: Option<Arc<crate::relay::Ticket>>,
+  ) -> std::result::Result<bool, String> {
+    if *self.shutdown.borrow() {
+      return Ok(false);
+    }
+    let mut queue = self.queue.lock().unwrap();
+    if self.expiring.load(Ordering::Acquire) {
+      return Ok(false);
+    }
+    let bytes = text.len() + std::mem::size_of::<Queued>();
+    if bytes > self.relayed_pending() {
+      // cannot happen (one upstream message and an id); never leave a dead upstream link behind
+      self.slow();
+      return Ok(false);
+    }
+    let Some(reserve) = self.reserve_relayed(bytes) else {
+      return Err(text);
+    };
+    queue.push_back(Box::new(Queued {
+      payload: Payload::Raw(text, ticket),
+      _reserve: reserve,
+      _version: None,
+    }));
+    self.changed.notify_one();
+    Ok(true)
+  }
+
+  /// Queues Argus's own answer to a relayed message (a refusal) like its other answers; a full
+  /// output drops the client as slow.
+  pub(crate) fn relayed(&self, text: String) {
+    self.queue(Payload::Raw(text, None), 1);
+  }
+
   fn queue(&self, payload: Payload, frames: usize) -> bool {
     match self.try_queue(payload, frames) {
       Enqueue::Queued | Enqueue::Stale => true,
@@ -609,6 +670,7 @@ impl Output {
     let bytes = match &payload {
       Payload::Batch(batch) => batch.admitted.capacity() * std::mem::size_of::<Admission>(),
       Payload::Wire(message) => message.to_json().len(),
+      Payload::Raw(text, _) => text.len(),
       _ => 256,
     } + std::mem::size_of::<Queued>();
     let version = if let Some(version) = version {
@@ -643,9 +705,11 @@ impl Output {
     increment(&self.local.controls, 1, MAX_CONTROL_FRAMES)?;
     Some(Reservation {
       local: Arc::clone(&self.local),
+      control: true,
       frames: 0,
       bytes: 0,
-      global: None,
+      relayed: 0,
+      _global: None,
     })
   }
 
@@ -684,6 +748,35 @@ impl Output {
     let permit = Arc::clone(&self.server.limits.ws_output)
       .try_acquire_many_owned(bytes.try_into().ok()?)
       .ok()?;
+    self.reserve_local(frames, bytes, 0, Some(permit))
+  }
+
+  fn relayed_pending(&self) -> usize {
+    self
+      .server
+      .upstream
+      .as_ref()
+      .map_or(0, |upstream| upstream.relayed_pending())
+  }
+
+  /// One frame from the upstream relay: this connection's relay allowance instead of the shared
+  /// output budget (at most `upstream_max_connections` connections hold one each).
+  fn reserve_relayed(&self, bytes: usize) -> Option<Reservation> {
+    increment(&self.local.relayed, bytes, self.relayed_pending())?;
+    let reserve = self.reserve_local(1, bytes, bytes, None);
+    if reserve.is_none() {
+      self.local.relayed.fetch_sub(bytes, Ordering::AcqRel);
+    }
+    reserve
+  }
+
+  fn reserve_local(
+    &self,
+    frames: usize,
+    bytes: usize,
+    relayed: usize,
+    global: Option<OwnedSemaphorePermit>,
+  ) -> Option<Reservation> {
     self
       .local
       .frames
@@ -704,13 +797,15 @@ impl Output {
     }
     Some(Reservation {
       local: Arc::clone(&self.local),
+      control: false,
       frames,
       bytes,
-      global: Some(permit),
+      relayed,
+      _global: global,
     })
   }
 
-  fn slow(&self) {
+  pub(crate) fn slow(&self) {
     if !self.shutdown.send_replace(true) {
       self.server.metrics.slow_client.inc();
     }
@@ -744,6 +839,16 @@ fn increment(counter: &AtomicUsize, amount: usize, limit: usize) -> Option<usize
 pub(crate) struct CodecBacking {
   _base: OwnedSemaphorePermit,
   extra: OwnedSemaphorePermit,
+  /// Growth for frames from the upstream relay, from the relay's own pool.
+  relayed: Option<OwnedSemaphorePermit>,
+}
+
+/// The codec memory beyond its base that one frame of `frame_bytes` may need.
+pub(crate) fn codec_growth(frame_bytes: usize) -> usize {
+  // Tungstenite reserves frame.len() at once. If the Vec grows, its previous capacity was smaller
+  // than the required length, so twice that length covers doubling as well as an already pending
+  // control.
+  (2 * (frame_bytes + CODEC_FRAME_OVERHEAD)).saturating_sub(WS_CODEC_BASE_BYTES)
 }
 
 impl CodecBacking {
@@ -755,19 +860,36 @@ impl CodecBacking {
       extra: Arc::clone(&limits.ws_backing)
         .try_acquire_many_owned(0)
         .map_err(|_| Failure::BUSY)?,
+      relayed: None,
     })
   }
 
-  fn reserve_growth(&self, frame_bytes: usize) -> Option<OwnedSemaphorePermit> {
-    // Tungstenite reserves frame.len() at once. If the Vec grows, its
-    // previous capacity was smaller than the required length, so twice
-    // that length covers doubling as well as an already pending control.
-    let target_extra =
-      (2 * (frame_bytes + CODEC_FRAME_OVERHEAD)).saturating_sub(WS_CODEC_BASE_BYTES);
-    let additional = target_extra.saturating_sub(self.extra.num_permits());
-    Arc::clone(self.extra.semaphore())
-      .try_acquire_many_owned(additional as u32)
+  fn held(&self) -> usize {
+    self.extra.num_permits() + self.relayed.as_ref().map_or(0, |p| p.num_permits())
+  }
+
+  /// The growth a frame needs beyond what the codec holds, from `pool`.
+  fn reserve_growth_in(
+    &self,
+    pool: &Arc<Semaphore>,
+    frame_bytes: usize,
+  ) -> Option<OwnedSemaphorePermit> {
+    let additional = codec_growth(frame_bytes).saturating_sub(self.held());
+    Arc::clone(pool)
+      .try_acquire_many_owned(u32::try_from(additional).ok()?)
       .ok()
+  }
+
+  fn reserve_growth(&self, frame_bytes: usize) -> Option<OwnedSemaphorePermit> {
+    self.reserve_growth_in(self.extra.semaphore(), frame_bytes)
+  }
+
+  /// Keeps growth taken for a relayed frame (from the relay's pool).
+  fn merge_relayed(&mut self, growth: OwnedSemaphorePermit) {
+    match &mut self.relayed {
+      Some(held) => held.merge(growth),
+      None => self.relayed = Some(growth),
+    }
   }
 }
 
@@ -778,17 +900,24 @@ fn sensitive(value: &str) -> Sensitive<String> {
 struct Session {
   output: Arc<Output>,
   versions: HashMap<String, Arc<Version>>,
+  /// NIP-45 COUNTs being answered, by id (a COUNT again with the same id replaces it).
+  counts: HashMap<String, tokio::task::AbortHandle>,
   initial: Arc<Semaphore>,
   initial_pending: Arc<Semaphore>,
   live_slots: Arc<Semaphore>,
   rate: CommandRate,
   connection: Connection,
+  /// The entrance's upstream side (`upstream_url`), else Argus is read-only.
+  relay: Option<crate::relay::Relay>,
 }
 
 impl Drop for Session {
   fn drop(&mut self) {
     for version in self.versions.values() {
       version.cancel(&self.output.server.live, false);
+    }
+    for count in self.counts.values() {
+      count.abort();
     }
     self.output.shutdown.send_replace(true);
   }
@@ -802,7 +931,77 @@ impl Session {
     }
   }
 
+  fn id_valid(&self, id: &str) -> bool {
+    let max = self.output.server.limits.config.max_subid_length;
+    !id.is_empty() && id.chars().count() <= max && !id.chars().any(char::is_control)
+  }
+
+  /// With an upstream relay: what is not a search goes there. True when the message is handled.
+  fn route(&mut self, wire: &str) -> bool {
+    use crate::relay::{Kind, MIXED, Route};
+    if self.relay.is_none() {
+      return false;
+    }
+    match crate::relay::classify(wire) {
+      Route::Local => false,
+      Route::Close(id) => {
+        // a search of the id (if any) is closed by the search path after this
+        if self.id_valid(&id)
+          && let Some(relay) = self.relay.as_mut()
+        {
+          relay.release(&id, &[Claim::Req, Claim::Count]);
+        }
+        false
+      }
+      Route::Mixed(id, claim) => {
+        if self.id_valid(&id) {
+          // refused, and like any REQ (COUNT) it ends the REQ (COUNT) of the id on either side
+          match claim {
+            Claim::Req => self.remove(&id),
+            Claim::Count => {
+              if let Some(count) = self.counts.remove(&id) {
+                count.abort();
+              }
+            }
+          }
+          if let Some(relay) = self.relay.as_mut() {
+            relay.release(&id, &[claim]);
+          }
+          self.output.server.metrics.relay_rejected("mixed");
+          self.output.closed(sensitive(&id), MIXED);
+        } else {
+          self.output.malformed();
+        }
+        true
+      }
+      Route::Relay(message) => {
+        if message.kind.id().is_some_and(|id| !self.id_valid(id)) {
+          self.output.malformed();
+          return true;
+        }
+        // the id leaves Argus's side: a search of that id is replaced (as a REQ replaces one)
+        match &message.kind {
+          Kind::Req(id) => self.remove(id),
+          Kind::Count(id) => {
+            if let Some(count) = self.counts.remove(id) {
+              count.abort();
+            }
+          }
+          _ => {}
+        }
+        let output = Arc::clone(&self.output);
+        if let Some(relay) = self.relay.as_mut() {
+          relay.send(&output, message);
+        }
+        true
+      }
+    }
+  }
+
   fn message(&mut self, wire: &str, received: Instant) {
+    if self.route(wire) {
+      return;
+    }
     let cfg = &self.output.server.limits.config;
     let bytes = wire.as_bytes();
     if preflight(bytes).is_err() {
@@ -834,6 +1033,9 @@ impl Session {
           self.output.malformed();
           return;
         }
+        if let Some(relay) = self.relay.as_mut() {
+          relay.release(id.expose(), &[Claim::Req]);
+        }
         self.request(id, filters, bytes.len(), received);
       }
       ClientMessage::Close(id) => self.remove(id.expose()),
@@ -847,7 +1049,16 @@ impl Session {
           1,
         );
       }
-      ClientMessage::Count(id, _) => self.output.closed(id, "unsupported: COUNT"),
+      ClientMessage::Count(id, filters) => {
+        if !filters.iter().all(wire_tags_valid) {
+          self.output.malformed();
+          return;
+        }
+        if let Some(relay) = self.relay.as_mut() {
+          relay.release(id.expose(), &[Claim::Count]);
+        }
+        self.count(id, filters, received);
+      }
       ClientMessage::NegOpen(id, _, _) | ClientMessage::NegMsg(id, _) => {
         self.output.queue(
           Payload::Wire(RelayMessage::NegErr(
@@ -861,9 +1072,89 @@ impl Session {
     }
   }
 
+  /// NIP-45 COUNT of search filters, answered once with an approximate count. It is admitted like
+  /// an initial search (request rate, the connection's and the server's initial capacity) and
+  /// holds no subscription.
+  fn count(&mut self, id: Sensitive<String>, filters: Vec<Filter>, received: Instant) {
+    let output = Arc::clone(&self.output);
+    let server = &output.server;
+    let cfg = &server.limits.config;
+    let ip = self.connection.ip();
+    let admit = || {
+      wire_list_size(&filters)
+        .filter(|_| filters.len() <= cfg.max_filters)
+        .ok_or(Failure::new(400, "filter_limit", "invalid: filter limit"))?;
+      if filters.iter().any(|filter| filter.search.is_none()) {
+        return Err(COUNT_SEARCH_REQUIRED);
+      }
+      let connection = Arc::clone(&self.initial_pending)
+        .try_acquire_owned()
+        .map_err(|_| INITIAL_CAPACITY)?;
+      server.limits.initial_request(ip, connection)
+    };
+    let pending = match admit() {
+      Ok(pending) => pending,
+      Err(error) => {
+        if error.code != COUNT_SEARCH_REQUIRED.code {
+          server.metrics.rejected(error.code);
+        }
+        output.closed(id, error.message);
+        return;
+      }
+    };
+    if let Some(old) = self.counts.remove(id.expose()) {
+      old.abort();
+    }
+    self.counts.retain(|_, task| !task.is_finished());
+    let key = id.expose().clone();
+    let initial = Arc::clone(&self.initial);
+    let task = tokio::spawn(async move {
+      // the initial-request charge is held until the answer is queued, as a REQ holds it to EOSE
+      let _pending = pending;
+      let result = async {
+        let limits = &output.server.limits;
+        let admission_end = received + INITIAL_WAIT;
+        limits.wait_request(ip, admission_end).await?;
+        let slots = tokio::time::timeout_at(admission_end.into(), async {
+          let connection = initial.acquire_owned().await.map_err(|_| Failure::BUSY)?;
+          let global = Arc::clone(&limits.ws_initial_queries)
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::BUSY)?;
+          Ok::<_, Failure>((connection, global))
+        })
+        .await
+        .map_err(|_| INITIAL_WAIT_EXCEEDED)??;
+        count_search(&output, filters, admission_end, slots).await
+      }
+      .await;
+      match result {
+        Ok(count) => {
+          output.queue(
+            Payload::Wire(RelayMessage::Count(
+              id,
+              argus_nostr::Count {
+                count,
+                approximate: Some(true),
+                limited: None,
+              },
+            )),
+            1,
+          );
+        }
+        Err(error) => output.closed(id, error.message),
+      }
+    });
+    self.counts.insert(key, task.abort_handle());
+  }
+
   fn remove(&mut self, id: &str) {
     if let Some(old) = self.versions.remove(id) {
       old.cancel(&self.output.server.live, false);
+    }
+    // a CLOSE also withdraws an unanswered COUNT of that id (it then gets no answer)
+    if let Some(count) = self.counts.remove(id) {
+      count.abort();
     }
   }
 
@@ -1055,7 +1346,7 @@ impl Session {
   }
 }
 
-fn wire_tags_valid(filter: &Filter) -> bool {
+pub(crate) fn wire_tags_valid(filter: &Filter) -> bool {
   filter.tags().all(|(name, values)| {
     values.iter().all(|value| {
       value.len() <= MAX_TAG_VALUE_BYTES
@@ -1064,7 +1355,7 @@ fn wire_tags_valid(filter: &Filter) -> bool {
   })
 }
 
-fn wire_list_size(filters: &[Filter]) -> Option<usize> {
+pub(crate) fn wire_list_size(filters: &[Filter]) -> Option<usize> {
   let mut total = 0;
   for filter in filters {
     let sizes = [
@@ -1083,6 +1374,111 @@ fn wire_list_size(filters: &[Filter]) -> Option<usize> {
     }
   }
   Some(total)
+}
+
+const COUNT_SEARCH_REQUIRED: Failure = Failure::new(
+  422,
+  "count_search_required",
+  "unsupported: COUNT needs search",
+);
+
+/// Counts what `filters` match: OpenSearch `_count` of the translated queries, or on the tantivy
+/// backend the documents of their candidate queries (a superset when a query checks raw text,
+/// quotes or tags per document). Expired, deleted and unpublished events may be counted.
+async fn count_search(
+  output: &Output,
+  filters: Vec<Filter>,
+  admission_end: Instant,
+  slots: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+) -> Result<u64> {
+  let server = &output.server;
+  let ((parsed, ids), end) = server
+    .limits
+    .background_queries
+    .run_initial(admission_end, None, move |budget| {
+      let mut parsed = Vec::with_capacity(filters.len());
+      let mut ids = BTreeSet::new();
+      for filter in filters {
+        budget.check()?;
+        let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
+        ids.extend(query.nip05.iter().cloned());
+        parsed.push((query, filter));
+      }
+      if ids.len() > 4 {
+        return Err(Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit"));
+      }
+      Ok((parsed, ids))
+    })
+    .await?;
+  let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
+    .await
+    .map_err(|_| Failure::EXPENSIVE)??;
+  let snapshot = server.generations.selected(end)?;
+  let now = server.generations.now();
+  if let Some(os) = &server.os {
+    use crate::os::within;
+    let _slots = slots;
+    let bound = os.bound(&snapshot, now);
+    let context = argus_os::Context { now, keys: &keys };
+    let mut translations = Vec::with_capacity(parsed.len());
+    for (query, wire) in &parsed {
+      let mut pushed = wire.clone();
+      pushed.search = None;
+      pushed.limit = None;
+      let translation = argus_os::translate(query, &pushed, &context, bound.p).map_err(
+        |argus_os::TranslateError::Invalid { span }| match span {
+          Some(span) => Failure::INVALID.at(span),
+          None => Failure::INVALID,
+        },
+      )?;
+      within(end, os.check_leaves(&translation.leaves)).await??;
+      translations.push(translation);
+    }
+    return within(end, async {
+      os.count(&translations)
+        .await
+        .map_err(|error| os.os_failure(&error))
+    })
+    .await?;
+  }
+  let manager = Arc::clone(&server.generations);
+  let (count, _) = server
+    .limits
+    .background_queries
+    .run_initial(admission_end, Some(end), move |budget| {
+      let _slots = slots;
+      let context = QueryContext { now, keys: &keys };
+      let mut compiled = Vec::with_capacity(parsed.len());
+      for (query, wire) in parsed {
+        budget.check()?;
+        compiled.push(FilterQuery::new(&manager.fields, &query, wire, &context)?.compiled);
+      }
+      crate::search::count_candidates(&compiled, &snapshot.searcher)
+    })
+    .await?;
+  Ok(count)
+}
+
+const OFFSET_WITH_LIVE: Failure = Failure::new(
+  400,
+  "invalid_offset_live",
+  "invalid: offset: is a page of the first results, not with live:true",
+);
+
+/// Results to skip and to return for one filter: `limit` (capped by `max_limit`) shrinks so that
+/// `offset:` pages never reach past [`argus_query::MAX_DEPTH`] results.
+fn page_of(
+  query: &argus_query::ParsedQuery,
+  wire: &Filter,
+  options: &argus_proto::ServeConfig,
+) -> (usize, usize) {
+  let offset = usize::from(query.offset.unwrap_or_default());
+  let limit = wire
+    .limit
+    .unwrap_or(options.default_limit)
+    .min(options.max_limit)
+    .min(usize::from(argus_query::MAX_DEPTH) - offset);
+  (offset, limit)
 }
 
 struct InitialSearch<'a> {
@@ -1143,6 +1539,9 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         budget.check()?;
         let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
         let is_live = query.live.unwrap_or_default();
+        if is_live && query.offset.unwrap_or_default() > 0 {
+          return Err(OFFSET_WITH_LIVE);
+        }
         if live
           .replace(is_live)
           .is_some_and(|previous| previous != is_live)
@@ -1212,10 +1611,7 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
       let mut filters = Vec::new();
       let mut initial = Vec::new();
       for (query, wire) in parsed {
-        let limit = wire
-          .limit
-          .unwrap_or(options.default_limit)
-          .min(options.max_limit);
+        let (offset, limit) = page_of(&query, &wire, &options);
         budget.check()?;
         let filter = FilterQuery::new(&manager.fields, &query, wire, &context)?;
         budget.check()?;
@@ -1224,13 +1620,14 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
           &manager.fields,
           &snapshot.searcher,
           &context,
-          limit,
+          offset + limit,
           true,
           budget,
         )?;
         initial.extend(
           hits
             .into_iter()
+            .skip(offset)
             .filter_map(|hit| dedup.insert(hit.admission.id).then_some(hit.admission)),
         );
         if intent == SearchIntent::Live {
@@ -1296,18 +1693,11 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
   }
   let position = bound.p.unwrap_or(snapshot.max_seq);
   let options = server.limits.config.clone();
-  let context = argus_os::Context {
-    now,
-    evaluated: now,
-    keys: &keys,
-  };
+  let context = argus_os::Context { now, keys: &keys };
   let mut searches = Vec::with_capacity(parsed.len());
   let mut leaves = Vec::new();
   for (query, wire) in &parsed {
-    let limit = wire
-      .limit
-      .unwrap_or(options.default_limit)
-      .min(options.max_limit);
+    let (offset, limit) = page_of(query, wire, &options);
     let mut pushed = wire.clone();
     pushed.search = None;
     pushed.limit = None;
@@ -1324,11 +1714,11 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
     } else {
       argus_os::Sort::Newest
     };
-    searches.push((translation, sort, Arc::new(pushed), limit));
+    searches.push((translation, sort, Arc::new(pushed), offset, limit));
   }
   let mut dedup = HashSet::new();
   let mut results = Vec::new();
-  for (translation, sort, wire, limit) in &searches {
+  for (translation, sort, wire, offset, limit) in &searches {
     if *limit == 0 {
       continue;
     }
@@ -1337,9 +1727,16 @@ async fn os_initial_search(request: OsInitial<'_>) -> Result<InitialOutcome> {
     let accepted = loop {
       let after = hits.last().map(|hit: &argus_os::SearchHit| hit.key);
       let page = within(end, async {
-        os.page(translation, *sort, page_size(*limit), after.as_ref(), None)
-          .await
-          .map_err(|error| os.os_failure(&error))
+        os.page(
+          translation,
+          *sort,
+          page_size(*limit),
+          after.as_ref(),
+          None,
+          *offset,
+        )
+        .await
+        .map_err(|error| os.os_failure(&error))
       })
       .await??;
       hits.extend(page.hits);
@@ -1426,6 +1823,7 @@ enum ReadEnd {
   Shutdown,
   LivePark,
   Overload,
+  RelayLost,
 }
 
 fn lifetime_for_sample(max_seconds: u32, sample: u64) -> Duration {
@@ -1481,28 +1879,71 @@ pub(crate) async fn serve(
     queue: Mutex::default(),
     expiring: AtomicBool::new(false),
     changed: Notify::new(),
+    drained: Notify::new(),
+    relay_lost: Notify::new(),
     shutdown,
     server,
     local: Arc::new(Local {
       controls: AtomicUsize::new(0),
       frames: AtomicUsize::new(0),
       bytes: AtomicUsize::new(0),
+      relayed: AtomicUsize::new(0),
     }),
   });
   let mut session = Session {
     output: Arc::clone(&output),
     versions: HashMap::new(),
+    counts: HashMap::new(),
     initial: Arc::new(Semaphore::new(4)),
     initial_pending: Arc::new(Semaphore::new(INITIAL_REQUESTS_PER_WS)),
     live_slots: Arc::new(Semaphore::new(
       output.server.limits.config.max_subscriptions,
     )),
     rate: CommandRate::new(),
+    relay: output
+      .server
+      .upstream
+      .as_ref()
+      .map(|upstream| crate::relay::Relay::new(Arc::clone(upstream), connection.ip())),
     connection,
   };
   let read = async {
+    #[cfg(test)]
+    let (live_ping_after, idle_timeout) = output
+      .server
+      .ws_idle
+      .lock()
+      .unwrap()
+      .unwrap_or((LIVE_PING_AFTER, IDLE_TIMEOUT));
+    #[cfg(not(test))]
+    let (live_ping_after, idle_timeout) = (LIVE_PING_AFTER, IDLE_TIMEOUT);
     let code = loop {
-      let Ok(message) = timeout(IDLE_TIMEOUT, reader.next()).await else {
+      let idle_from = Instant::now();
+      let mut pinged = false;
+      let message = loop {
+        let wait = if pinged {
+          idle_timeout
+        } else {
+          live_ping_after
+        };
+        match tokio::time::timeout_at((idle_from + wait).into(), reader.next()).await {
+          Ok(message) => break Some(message),
+          Err(_) if pinged => break None,
+          Err(_) => {
+            pinged = true;
+            let live = session.live_slots.available_permits()
+              < output.server.limits.config.max_subscriptions
+              || session
+                .relay
+                .as_ref()
+                .is_some_and(crate::relay::Relay::holds_subscriptions);
+            if live {
+              let _ = output.try_queue(Payload::Ping, 1);
+            }
+          }
+        }
+      };
+      let Some(message) = message else {
         output.server.metrics.rejected("ws_idle");
         break CloseCode::Away;
       };
@@ -1571,6 +2012,7 @@ pub(crate) async fn serve(
         _ = &mut writer => ReadEnd::Disconnected,
         end = read => end,
         _ = output.park_close.wait() => ReadEnd::LivePark,
+        () = output.relay_lost.notified() => ReadEnd::RelayLost,
     };
     if matches!(end, ReadEnd::Lifetime) {
       output.server.metrics.ws_lifetime_closed.inc();
@@ -1580,7 +2022,11 @@ pub(crate) async fn serve(
     }
     if matches!(
       end,
-      ReadEnd::Lifetime | ReadEnd::Shutdown | ReadEnd::Overload | ReadEnd::LivePark
+      ReadEnd::Lifetime
+        | ReadEnd::Shutdown
+        | ReadEnd::Overload
+        | ReadEnd::LivePark
+        | ReadEnd::RelayLost
     ) {
       session.expire();
       // A writer that has started flushing an EVENT keeps its own
@@ -1598,13 +2044,15 @@ pub(crate) async fn serve(
     | ReadEnd::Lifetime
     | ReadEnd::Shutdown
     | ReadEnd::Overload
-    | ReadEnd::LivePark => {
+    | ReadEnd::LivePark
+    | ReadEnd::RelayLost => {
       // A subscription CLOSED would stop clients from replaying their REQ.
       let (code, reason) = match end {
         ReadEnd::Close(code) => (code, ""),
         ReadEnd::Lifetime => (CloseCode::Away, LIFETIME_REACHED),
         ReadEnd::Shutdown => (CloseCode::Away, SERVER_SHUTTING_DOWN),
         ReadEnd::LivePark => (CloseCode::Away, LIVE_PARK_INTERRUPTED),
+        ReadEnd::RelayLost => (CloseCode::Restart, crate::relay::LOST),
         _ => (CloseCode::Away, ""),
       };
       let sent = timeout(
@@ -1632,8 +2080,34 @@ async fn write_frames(
   backing: &mut CodecBacking,
 ) {
   while let Some(frame) = output.next().await {
-    let result = match frame.payload {
+    let Queued {
+      payload,
+      _reserve,
+      _version,
+    } = *frame;
+    let result = match payload {
       Payload::Batch(batch) => write_batch(&mut sink, &output, batch, backing).await,
+      // closed or replaced by the client after it was queued
+      Payload::Raw(_, Some(ticket)) if !ticket.alive() => true,
+      // relayed frames grow the codec from the relay's own pool (they can be far larger than
+      // search results)
+      Payload::Raw(text, _) => match output
+        .server
+        .upstream
+        .as_ref()
+        .and_then(|upstream| backing.reserve_growth_in(&upstream.codec, text.len()))
+      {
+        Some(growth) => {
+          send_text(&mut sink, text, |publish| {
+            // Hold the increase only if the frame reaches the codec.
+            backing.merge_relayed(growth);
+            publish()
+          })
+          .await
+        }
+        // no codec memory left for a frame this large
+        None => false,
+      },
       Payload::Closed(version, reason) => {
         send_text(
           &mut sink,
@@ -1643,6 +2117,9 @@ async fn write_frames(
         .await
       }
       Payload::Wire(message) => send_text(&mut sink, message.to_json(), |publish| publish()).await,
+      Payload::Ping => timeout(WORK, sink.send(Message::Ping(Default::default())))
+        .await
+        .is_ok_and(|result| result.is_ok()),
       Payload::Flush(flushed) => {
         let result = timeout(WORK, sink.flush())
           .await
@@ -1653,6 +2130,8 @@ async fn write_frames(
         result
       }
     };
+    drop((_reserve, _version));
+    output.drained.notify_waiters();
     if !result {
       output.slow();
       break;
@@ -1845,7 +2324,7 @@ async fn send_text(
   .is_ok_and(|result| result.is_ok())
 }
 
-struct ReadDeadline<T> {
+pub(crate) struct ReadDeadline<T> {
   inner: T,
   timer: Option<Pin<Box<Sleep>>>,
   framing: Framing,
@@ -1859,6 +2338,26 @@ impl<T> ReadDeadline<T> {
       framing: Framing::default(),
     }
   }
+
+  /// For a client connection (the entrance's upstream): the HTTP answer to the handshake comes
+  /// first and is under the same deadline once it has begun.
+  pub(crate) fn client(inner: T) -> Self {
+    Self {
+      framing: Framing {
+        http: Some(0),
+        ..Framing::default()
+      },
+      ..Self::new(inner)
+    }
+  }
+
+  /// The reader paused on purpose (the client's output was full): a frame begun before gets a new
+  /// deadline from now.
+  pub(crate) fn resume(&mut self) {
+    if self.timer.is_some() {
+      self.timer = Some(Box::pin(tokio::time::sleep(WORK)));
+    }
+  }
 }
 
 /// Tracks transport progress for the deadline only. Tungstenite verifies the
@@ -1869,12 +2368,29 @@ struct Framing {
   header_len: usize,
   remaining: Option<u64>,
   fragmented: bool,
+  /// A client: bytes of the HTTP answer's final CRLF CRLF seen so far (None once it ended).
+  http: Option<u8>,
 }
 
 impl Framing {
   fn receive(&mut self, mut input: &[u8], timer: &mut Option<Pin<Box<Sleep>>>) {
     while !input.is_empty() {
       timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(WORK)));
+      if let Some(matched) = self.http.as_mut() {
+        let byte = input[0];
+        input = &input[1..];
+        *matched = match (*matched, byte) {
+          (0 | 2, b'\r') => *matched + 1,
+          (1 | 3, b'\n') => *matched + 1,
+          (_, b'\r') => 1,
+          _ => 0,
+        };
+        if *matched == 4 {
+          self.http = None;
+          *timer = None;
+        }
+        continue;
+      }
       if self.remaining.is_none() {
         self.header[self.header_len] = input[0];
         self.header_len += 1;
@@ -2085,11 +2601,14 @@ mod limits_tests {
       queue: Mutex::default(),
       expiring: AtomicBool::new(false),
       changed: Notify::new(),
+      drained: Notify::new(),
+      relay_lost: Notify::new(),
       shutdown,
       local: Arc::new(Local {
         controls: AtomicUsize::new(0),
         frames: AtomicUsize::new(0),
         bytes: AtomicUsize::new(0),
+        relayed: AtomicUsize::new(0),
       }),
     };
     for id in 0..MAX_CONTROL_FRAMES {
@@ -2101,5 +2620,129 @@ mod limits_tests {
     assert_eq!(output.queue.lock().unwrap().len(), MAX_CONTROL_FRAMES);
     output.expire();
     assert_eq!(output.local.controls.load(Ordering::Acquire), 0);
+  }
+
+  /// Frames from the upstream relay wait in the client's own allowance only: a client that reads
+  /// them slowly never takes the output budget the searches of other clients share.
+  #[tokio::test]
+  async fn relayed_frames_take_the_connections_allowance_not_the_shared_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::test_fixture::test_server_with(
+      root.path(),
+      argus_proto::ServeConfig {
+        upstream_url: Some("ws://127.0.0.1:9/".into()),
+        ..argus_proto::ServeConfig::default()
+      },
+    );
+    let shared = server.limits.ws_output.available_permits();
+    let output = Output {
+      park_close: Arc::new(ParkClose {
+        delay: Duration::ZERO,
+        deadline: watch::channel(None).0,
+      }),
+      server: Arc::clone(&server),
+      queue: Mutex::default(),
+      expiring: AtomicBool::new(false),
+      changed: Notify::new(),
+      drained: Notify::new(),
+      relay_lost: Notify::new(),
+      shutdown: watch::channel(false).0,
+      local: Arc::new(Local {
+        controls: AtomicUsize::new(0),
+        frames: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+        relayed: AtomicUsize::new(0),
+      }),
+    };
+    let frame = "x".repeat(100 * 1024);
+    let mut queued = 0;
+    while output.try_relayed(frame.clone(), None) == Ok(true) {
+      queued += 1;
+    }
+    assert_eq!(
+      queued,
+      output.relayed_pending() / (100 * 1024 + std::mem::size_of::<Queued>())
+    );
+    assert_eq!(server.limits.ws_output.available_permits(), shared);
+    assert!(output.local.relayed.load(Ordering::Acquire) <= output.relayed_pending());
+    // a full relay allowance leaves room for the connection's own search answers
+    assert!(output.reserve(1, 1024).is_some());
+    assert!(!*output.shutdown.borrow());
+    output.expire();
+    assert_eq!(output.local.relayed.load(Ordering::Acquire), 0);
+    assert_eq!(output.local.bytes.load(Ordering::Acquire), 0);
+  }
+
+  /// A relayed frame queued before the client closed or replaced its upstream subscription is
+  /// dropped by the writer.
+  #[tokio::test]
+  async fn relayed_frames_of_a_retired_subscription_are_not_written() {
+    use crate::relay::Ticket;
+
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::test_fixture::test_server_with(
+      root.path(),
+      argus_proto::ServeConfig {
+        upstream_url: Some("ws://127.0.0.1:9/".into()),
+        ..argus_proto::ServeConfig::default()
+      },
+    );
+    let output = Arc::new(Output {
+      park_close: Arc::new(ParkClose {
+        delay: Duration::ZERO,
+        deadline: watch::channel(None).0,
+      }),
+      server: Arc::clone(&server),
+      queue: Mutex::default(),
+      expiring: AtomicBool::new(false),
+      changed: Notify::new(),
+      drained: Notify::new(),
+      relay_lost: Notify::new(),
+      shutdown: watch::channel(false).0,
+      local: Arc::new(Local {
+        controls: AtomicUsize::new(0),
+        frames: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+        relayed: AtomicUsize::new(0),
+      }),
+    });
+    let (kept, retired) = (Ticket::new(), Ticket::new());
+    for (text, ticket) in [
+      ("[\"EVENT\",\"a\",{}]", Some(Arc::clone(&kept))),
+      ("[\"EVENT\",\"b\",{}]", Some(Arc::clone(&retired))),
+      ("[\"NOTICE\",\"c\"]", None),
+    ] {
+      assert_eq!(output.try_relayed(text.into(), ticket), Ok(true));
+    }
+    retired.retire();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let sink = futures_util::sink::unfold(
+      Arc::clone(&written),
+      |written, message: Message| async move {
+        written
+          .lock()
+          .unwrap()
+          .push(message.into_text().unwrap().to_string());
+        Ok::<_, Error>(written)
+      },
+    );
+    let mut backing = CodecBacking::admit(&server.limits).unwrap();
+    let writer = {
+      let output = Arc::clone(&output);
+      tokio::spawn(async move { write_frames(Box::pin(sink), output, &mut backing).await })
+    };
+    timeout(WORK, async {
+      while written.lock().unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .unwrap();
+    output.expire();
+    writer.await.unwrap();
+    assert_eq!(
+      *written.lock().unwrap(),
+      ["[\"EVENT\",\"a\",{}]", "[\"NOTICE\",\"c\"]"]
+    );
   }
 }

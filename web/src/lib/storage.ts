@@ -5,7 +5,7 @@ export interface Saved {
   id: string;
   name: string;
   q: string;
-  /** Grammar version the expression was written for; anything but 2 is confirmed before use. */
+  /** Grammar version the expression was written for; 1 (or missing) is confirmed before use. */
   g: number;
   createdAt: number;
 }
@@ -17,11 +17,18 @@ export interface Prefs {
   shortcuts: boolean;
   /** Read author names (kind 0) over the page's WebSocket. */
   names: boolean;
+  /** Newest order keeps receiving new posts after the first results (false: stop at EOSE). */
+  live: boolean;
   /** Load avatars, banners and image previews from the authors' image hosts. */
   images: boolean;
 }
 
-export const GRAMMAR = 2;
+/**
+ * Grammar the client writes (saved searches carry it). 3 dropped the relative date words, which
+ * the client now resolves itself (lib/dates.ts), so a saved grammar-2 expression still runs as
+ * written; only grammar 1 (`live:` read as a word) asks first.
+ */
+export const GRAMMAR = 3;
 /** 1,024 bytes of expression can need up to 3x as percent-encoded text (+ "#q="): a valid share link must round-trip. */
 export const MAX_HASH = 3200;
 export const MAX_SAVED = 100;
@@ -35,6 +42,7 @@ export const DEFAULT_PREFS: Prefs = {
   hiddenPause: true,
   shortcuts: true,
   names: true,
+  live: true,
   images: true
 };
 
@@ -124,6 +132,7 @@ export class Persist {
         hiddenPause: o.hiddenPause !== false,
         shortcuts: o.shortcuts !== false,
         names: o.names !== false,
+        live: o.live !== false,
         images: o.images !== false
       };
     } catch {

@@ -1,41 +1,38 @@
-// Substitute the receiver and the private Traefik scrape target of the production host.
-// See README.md for the local Serve bridge and ingest textfile directory.
+// Substitute the receiver and the site label. Alloy runs on the host network: the three Argus
+// metrics listeners are on the internal monitoring network of deploy/compose.yaml, which the host
+// reaches through the bridge gateway. Match the addresses to ARGUS_*_METRICS_IP in .env (the
+// defaults are below). See README.md and docs/production.md.
 prometheus.scrape "argus_serve" {
   job_name        = "argus-serve"
-  targets         = [{ "__address__" = "127.0.0.1:19190", "site" = "production" }]
+  targets         = [{ "__address__" = "10.88.3.3:9090", "site" = "example" }]
   scrape_interval = "30s"
   scrape_timeout  = "5s"
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
-prometheus.exporter.unix "argus_ingest" {
-  disable_collectors = ["*"]
-  enable_collectors  = ["textfile"]
-  textfile {
-    directory = "/run/argus-metrics"
-  }
-}
-
+// ingest.prom as the writer last published it, its age (argus_ingest_metrics_file_mtime_seconds)
+// and the weekly check (argus_maintenance_*).
 prometheus.scrape "argus_ingest" {
   job_name        = "argus-ingest"
-  targets         = prometheus.exporter.unix.argus_ingest.targets
+  targets         = [{ "__address__" = "10.88.3.4:9091", "site" = "example" }]
   scrape_interval = "30s"
+  scrape_timeout  = "5s"
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
-// Omit this if the existing shared Traefik scrape exports router metrics.
+// Omit this if the existing shared Traefik scrape exports router metrics. Otherwise scrape the
+// Traefik metrics entry point on a network the host reaches, never through a published port.
 prometheus.scrape "argus_edge" {
   job_name        = "argus-edge"
-  targets         = [{ "__address__" = "127.0.0.1:19191", "site" = "production" }]
+  targets         = [{ "__address__" = "<traefik-metrics-address>:8082", "site" = "example" }]
   scrape_interval = "30s"
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
-// Only when `argus-mirror` runs (docs/runbook-opensearch.md). It listens on an internal network
-// only: relay it to host loopback as for serve (README.md), and set the same site label as above.
+// Only when `argus-mirror` runs (docs/runbook-opensearch.md).
 prometheus.scrape "argus_mirror" {
   job_name        = "argus-mirror"
-  targets         = [{ "__address__" = "127.0.0.1:19192" }]
+  targets         = [{ "__address__" = "10.88.3.5:19191", "site" = "example" }]
   scrape_interval = "30s"
   scrape_timeout  = "5s"
   forward_to      = [prometheus.remote_write.central.receiver]

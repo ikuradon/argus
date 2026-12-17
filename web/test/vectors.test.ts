@@ -22,7 +22,7 @@ const vectors = JSON.parse(readFileSync(new URL('../../tests/query-vectors.json'
 
 describe('shared query vectors (T1, T2)', () => {
   it('uses the grammar version this UI expects', () => {
-    expect(vectors.grammar_version).toBe(2);
+    expect(vectors.grammar_version).toBe(3);
   });
 
   it.each(vectors.valid.map((v) => [v.q, v] as const))('serialize(ast) is the canonical text: %s', (_q, v) => {
@@ -65,8 +65,10 @@ describe('shared query vectors (T1, T2)', () => {
     }
     expect(new Set(vectors.invalid.map((v) => v.code))).toEqual(
       new Set([
+        'invalid_date',
         'invalid_live_placement',
         'invalid_live_value',
+        'invalid_offset_placement',
         'invalid_mode_placement',
         'invalid_sort_placement',
         'invalid_value',
@@ -98,6 +100,13 @@ describe('live generation (T5)', () => {
     expect(serialize(withLive(withLive(base, true), false) as Expr)).toBe('猫');
     expect(hasLive(withLive(base, true))).toBe(true);
     expect(hasLive(withLive(base, false))).toBe(false);
+  });
+  it('reads and moves a modifier written inside an OR branch (it applies to the whole query)', () => {
+    const branch = ast('foo OR bar live:true');
+    expect(hasLive(branch)).toBe(true);
+    expect(serialize(withLive(branch, true) as Expr)).toBe('(foo OR bar) live:true');
+    expect(serialize(withLive(branch, false) as Expr)).toBe('foo OR bar');
+    expect(forHttp(branch)).toBe('foo OR bar');
   });
   it('never duplicates live and flattens nested ones', () => {
     expect(serialize(withLive(ast('(foo (bar live:true))'), true) as Expr)).toBe('foo bar live:true');

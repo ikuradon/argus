@@ -2,8 +2,8 @@ use argus_nostr::Pointer;
 use url::Host;
 
 use crate::{
-  Author, Expr, ExprKind, MAX_BYTES, MAX_SCALARS, Media, Mode, Nip05, ParsedQuery, Predicate,
-  QueryError, Reference, Sort, Span,
+  Author, Expr, ExprKind, MAX_BYTES, MAX_DEPTH as MAX_RESULT_DEPTH, MAX_SCALARS, Media, Mode,
+  Nip05, ParsedQuery, Predicate, QueryError, Reference, Sort, Span,
 };
 
 const MAX_OPERATORS: usize = 5;
@@ -18,6 +18,7 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
   let mut modes = 0;
   let mut live = None;
   let mut sort = None;
+  let mut offset = None;
   visit(&ast, true, &mut |predicate, span, mode_allowed| {
     if let Some(warning) = predicate.warning()
       && !warnings.contains(&warning)
@@ -52,6 +53,14 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
         span,
       });
     }
+    if let Predicate::Offset(value) = predicate
+      && (!mode_allowed || offset.replace(*value).is_some())
+    {
+      return Err(QueryError {
+        code: "invalid_offset_placement",
+        span,
+      });
+    }
     if let Predicate::Live(value) = predicate
       && (!mode_allowed || live.replace(*value).is_some())
     {
@@ -83,29 +92,50 @@ pub fn parse(input: &str) -> Result<ParsedQuery> {
     nip05,
     live,
     sort,
+    offset,
   })
 }
 
+/// Calls `visitor` for every predicate with whether a query modifier (`live:`, `sort:`, `mode:`)
+/// may stand there. Modifiers apply to the whole query wherever they are written, so they are
+/// allowed at the root and as a term of any AND, also one inside an OR branch (`a OR b live:true`).
+/// They are refused as an OR branch of their own (`a OR live:true`, also a branch of modifiers
+/// only such as `a OR (live:true sort:newest)`) and under a negation.
 fn visit(
   expr: &Expr,
-  direct: bool,
+  allowed: bool,
   visitor: &mut impl FnMut(&Predicate, Span, bool) -> Result<()>,
 ) -> Result<()> {
   match &expr.kind {
     ExprKind::And { children } => {
       for child in children {
-        visit(child, direct, visitor)?;
+        visit(child, allowed, visitor)?;
       }
     }
     ExprKind::Or { children } => {
       for child in children {
-        visit(child, false, visitor)?;
+        // a branch made only of modifiers (`a OR (live:true sort:newest)`) is one of its own
+        let term_of_and = matches!(&child.kind, ExprKind::And { children }
+          if children.iter().any(|term| !is_modifier(term)));
+        visit(child, allowed && term_of_and, visitor)?;
       }
     }
     ExprKind::Not { child } => visit(child, false, visitor)?,
-    ExprKind::Predicate { predicate } => visitor(predicate, expr.span, direct)?,
+    ExprKind::Predicate { predicate } => visitor(predicate, expr.span, allowed)?,
   }
   Ok(())
+}
+
+fn is_modifier(expr: &Expr) -> bool {
+  matches!(
+    &expr.kind,
+    ExprKind::Predicate {
+      predicate: Predicate::Live(_)
+        | Predicate::Sort(_)
+        | Predicate::Mode(_)
+        | Predicate::Offset(_)
+    }
+  )
 }
 
 fn positive(expr: &Expr, polarity: bool) -> Option<bool> {
@@ -305,7 +335,10 @@ impl<'a> Parser<'a> {
       let first = self.bare()?;
       if let Some((key, _)) = first.split_once(':').filter(|(key, _)| known_key(key)) {
         self.pos = start + key.len() + 1;
-        self.count_operator(self.span_since(start))?;
+        // a page of any expression can be asked for: `offset:` is not an operator
+        if key != "offset" {
+          self.count_operator(self.span_since(start))?;
+        }
         if key == "live" {
           self.live_value()?
         } else {
@@ -460,12 +493,14 @@ fn known_key(key: &str) -> bool {
       | "domain"
       | "mode"
       | "sort"
+      | "offset"
       | "live"
   )
 }
 
 fn field(key: &str, value: String) -> std::result::Result<Predicate, &'static str> {
   const INVALID: &str = "invalid_value";
+  const INVALID_DATE: &str = "invalid_date";
   Ok(match key {
     "from" => Predicate::From(author(&value).ok_or(INVALID)?),
     "to" | "mention" => Predicate::Mention(reference(&value, true).ok_or(INVALID)?),
@@ -474,8 +509,9 @@ fn field(key: &str, value: String) -> std::result::Result<Predicate, &'static st
       Predicate::Kind(value.parse().map_err(|_| INVALID)?)
     }
     "t" => Predicate::Tag(value),
-    "since" => Predicate::Since(value.parse().map_err(|_| INVALID)?),
-    "until" => Predicate::Until(value.parse().map_err(|_| INVALID)?),
+    // grammar 3: a JST day only; relative words (`今日`, `N日前`, ...) are a client's to resolve
+    "since" => Predicate::Since(value.parse().map_err(|_| INVALID_DATE)?),
+    "until" => Predicate::Until(value.parse().map_err(|_| INVALID_DATE)?),
     "has" => Predicate::Has(match value.as_str() {
       "image" => Media::Image,
       "video" => Media::Video,
@@ -494,6 +530,12 @@ fn field(key: &str, value: String) -> std::result::Result<Predicate, &'static st
       "hybrid" | "semantic" => return Err("unsupported_mode"),
       _ => return Err(INVALID),
     }),
+    "offset" if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) => {
+      match value.parse::<u16>() {
+        Ok(n) if n < MAX_RESULT_DEPTH => Predicate::Offset(n),
+        _ => return Err(INVALID),
+      }
+    }
     "sort" => Predicate::Sort(match value.as_str() {
       "newest" => Sort::Newest,
       "relevance" => Sort::Relevance,

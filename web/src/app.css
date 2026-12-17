@@ -571,6 +571,10 @@ ul.chips.nested {
 main {
   padding: 20px 16px 64px;
 }
+/* the skip link focuses the region itself; no ring around the whole page */
+main:focus {
+  outline: none;
+}
 .panel {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -673,6 +677,9 @@ main {
 .group-title .state {
   font-weight: 400;
   margin-left: 6px;
+}
+.group-title .total {
+  font-weight: 400;
 }
 ol.results {
   list-style: none;
@@ -973,6 +980,18 @@ ol.results > li {
   display: flex;
   justify-content: center;
   margin: 8px 0;
+}
+/* "新着 N 件" floats over the list while the reader is scrolled down; the list itself does not move */
+.fresh {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 20;
+}
+.fresh button {
+  border-radius: 999px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.2);
 }
 .more button {
   min-width: 200px;

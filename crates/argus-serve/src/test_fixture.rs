@@ -28,7 +28,7 @@ pub(crate) fn test_server(root: &Path) -> Arc<Server> {
   test_server_with(root, ServeConfig::default())
 }
 
-fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
+pub(crate) fn test_server_with(root: &Path, config: ServeConfig) -> Arc<Server> {
   test_server_os(root, config, None)
 }
 
@@ -42,6 +42,7 @@ fn test_server_os(
     root.into(),
     Duration::from_secs(600),
   ));
+  let upstream = crate::relay::Upstream::from_config(&config).unwrap();
   let limits = Limits::new(config).unwrap();
   let metrics = Arc::new(Metrics::new().unwrap());
   let os =
@@ -55,7 +56,8 @@ fn test_server_os(
     ),
     generations,
     os,
-    resolver: Nip05Resolver::new(),
+    resolver: Nip05Resolver::new(Vec::new()),
+    upstream,
     limits,
     metrics,
     cursor: CursorCodec::new().unwrap(),
@@ -69,6 +71,7 @@ fn test_server_os(
     before_ws_event_handoff: Mutex::default(),
     before_once_completion: Mutex::default(),
     ws_park_delay: Mutex::default(),
+    ws_idle: Mutex::default(),
     initial_worker_gates: Mutex::default(),
   })
 }
@@ -231,7 +234,7 @@ async fn initial_fifo_catches_up_without_another_publish_and_discards_the_old_ad
     .unwrap();
     assert_eq!(
       recv(&mut ws).await,
-      json!(["CLOSED", "sentinel", "unsupported: COUNT"])
+      json!(["CLOSED", "sentinel", "unsupported: COUNT needs search"])
     );
     drop(ws);
     for task in [refreshing, matching] {
@@ -653,7 +656,7 @@ async fn live_retries_an_uncommitted_interval_after_the_reader_lease_ends() {
   let reply = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
   assert_eq!(
     reply.to_text().unwrap(),
-    r#"["CLOSED","sentinel","unsupported: COUNT"]"#
+    r#"["CLOSED","sentinel","unsupported: COUNT needs search"]"#
   );
   accept.abort();
   refresh.abort();
@@ -705,7 +708,7 @@ async fn replacing_a_subscription_holds_its_initial_slot_until_the_worker_exits(
   let sentinel = timeout(WORK, ws.next()).await.unwrap().unwrap().unwrap();
   assert_eq!(
     sentinel.to_text().unwrap(),
-    r#"["CLOSED","sentinel","unsupported: COUNT"]"#
+    r#"["CLOSED","sentinel","unsupported: COUNT needs search"]"#
   );
   assert!(
     timeout(Duration::from_millis(100), ws.next())
@@ -1014,13 +1017,20 @@ async fn gate_wire(ws: &mut GateClient, input: serde_json::Value) -> serde_json:
 
 async fn gate_recv(ws: &mut GateClient) -> serde_json::Value {
   use futures_util::StreamExt;
+  use tokio_tungstenite::tungstenite::Message;
 
-  let reply = tokio::time::timeout(crate::generation::WORK, ws.next())
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-  serde_json::from_str(reply.to_text().unwrap()).unwrap()
+  loop {
+    let reply = tokio::time::timeout(crate::generation::WORK, ws.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    // a slow run can leave a live client quiet long enough for serve's keepalive Ping
+    if matches!(reply, Message::Ping(_) | Message::Pong(_)) {
+      continue;
+    }
+    return serde_json::from_str(reply.to_text().unwrap()).unwrap();
+  }
 }
 
 #[tokio::test]
@@ -1291,7 +1301,7 @@ async fn s3r_c10_matches_different_versions_without_compiling() {
   let fixture = GateFixture::new(ServeConfig::default()).await;
   let mut ws = fixture.ws("192.0.2.1").await.unwrap();
   let mut other = fixture.ws("192.0.2.2").await.unwrap();
-  for (socket, word) in [(&mut ws, "alpha since:今日"), (&mut other, "beta")] {
+  for (socket, word) in [(&mut ws, "alpha since:2026-01-01"), (&mut other, "beta")] {
     assert_eq!(
       gate_wire(
         socket,
@@ -1318,10 +1328,6 @@ async fn s3r_c10_matches_different_versions_without_compiling() {
   assert_eq!(metric(&after, compile), Some(before));
   assert_eq!(metric(&after, live), Some(0.0));
   assert_eq!(metric(&after, registration), Some(2.0));
-  assert_eq!(
-    metric(&after, "argus_serve_live_date_rebuilds_total"),
-    Some(1.0)
-  );
 }
 
 #[tokio::test]
@@ -1375,7 +1381,7 @@ async fn limits_reader_fd_recovers() {
   for ws in &mut sockets {
     assert_eq!(
       gate_wire(ws, json!(["COUNT", "ok", {}])).await,
-      json!(["CLOSED", "ok", "unsupported: COUNT"])
+      json!(["CLOSED", "ok", "unsupported: COUNT needs search"])
     );
   }
 
@@ -1385,7 +1391,7 @@ async fn limits_reader_fd_recovers() {
     assert_eq!(gate_recv(ws).await, json!(["EVENT", "live", second]));
     assert_eq!(
       gate_wire(ws, json!(["COUNT", "after", {}])).await,
-      json!(["CLOSED", "after", "unsupported: COUNT"])
+      json!(["CLOSED", "after", "unsupported: COUNT needs search"])
     );
   }
   let after = fixture.scrape().await;
@@ -1773,6 +1779,71 @@ async fn s3r_ws_admission_leaves_http_capacity_for_the_same_client_ip() {
 }
 
 #[tokio::test]
+async fn ws_live_connections_get_a_ping_instead_of_the_idle_close() {
+  use futures_util::StreamExt;
+  use serde_json::json;
+  use tokio::time::{sleep, timeout};
+  use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+  let fixture = GateFixture::new(ServeConfig::default()).await;
+  *fixture.app.ws_idle.lock().unwrap() =
+    Some((Duration::from_millis(300), Duration::from_millis(1500)));
+
+  // a live subscription that keeps reading answers the Ping (tungstenite, like a browser): open
+  let mut live = fixture.ws("192.0.2.1").await.unwrap();
+  assert_eq!(
+    gate_wire(
+      &mut live,
+      json!(["REQ","a",{"search":"sample live:true","limit":0}])
+    )
+    .await,
+    json!(["EOSE", "a"])
+  );
+  let mut pings = 0;
+  let open = timeout(Duration::from_secs(4), async {
+    loop {
+      match live.next().await {
+        Some(Ok(Message::Ping(_))) => pings += 1,
+        other => return other,
+      }
+    }
+  })
+  .await;
+  assert!(
+    open.is_err(),
+    "a live connection that answers Pings stays open: {open:?}"
+  );
+  assert!(pings >= 2, "one Ping per quiet period: {pings}");
+
+  // no subscription: no Ping, the idle close as before
+  let mut quiet = fixture.ws("192.0.2.2").await.unwrap();
+  let started = std::time::Instant::now();
+  match timeout(Duration::from_secs(4), quiet.next()).await.unwrap() {
+    Some(Ok(Message::Close(Some(frame)))) => assert_eq!(frame.code, CloseCode::Away),
+    other => panic!("expected the idle close, got {other:?}"),
+  }
+  assert!(started.elapsed() >= Duration::from_millis(1400));
+
+  // a live connection whose client never answers is still closed as idle
+  let mut silent = fixture.ws("192.0.2.3").await.unwrap();
+  assert_eq!(
+    gate_wire(
+      &mut silent,
+      json!(["REQ","b",{"search":"sample live:true","limit":0}])
+    )
+    .await,
+    json!(["EOSE", "b"])
+  );
+  sleep(Duration::from_millis(2500)).await;
+  assert!(matches!(silent.next().await, Some(Ok(Message::Ping(_)))));
+  match silent.next().await {
+    Some(Ok(Message::Close(Some(frame)))) => assert_eq!(frame.code, CloseCode::Away),
+    other => panic!("expected the idle close after an unanswered Ping, got {other:?}"),
+  }
+  drop(live);
+}
+
+#[tokio::test]
 async fn s3r_ws_lifetime_closes_active_subscriptions_despite_ping() {
   use futures_util::{SinkExt, StreamExt};
   use hyper::body::Bytes;
@@ -2053,7 +2124,7 @@ async fn ws_input_is_charged_per_client_before_decoding_on_either_socket() {
       .unwrap();
     assert_eq!(
       reply.to_text().unwrap(),
-      r#"["CLOSED","probe","unsupported: COUNT"]"#
+      r#"["CLOSED","probe","unsupported: COUNT needs search"]"#
     );
   }
   b.send(Message::text("X".repeat(16_384))).await.unwrap();
@@ -2564,7 +2635,7 @@ async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication()
   for socket in &mut sockets {
     assert_eq!(
       gate_wire(socket, json!(["COUNT", "still-open", {}])).await,
-      json!(["CLOSED", "still-open", "unsupported: COUNT"])
+      json!(["CLOSED", "still-open", "unsupported: COUNT needs search"])
     );
   }
   let memory = &fixture.app.limits.subscription_memory;
@@ -2596,7 +2667,7 @@ async fn s3r_o1_shared_read_error_retries_and_waits_for_a_repaired_publication()
     .unwrap();
   assert_eq!(
     gate_wire(&mut churn, json!(["COUNT", "cancelled", {}])).await,
-    json!(["CLOSED", "cancelled", "unsupported: COUNT"])
+    json!(["CLOSED", "cancelled", "unsupported: COUNT needs search"])
   );
   assert!(memory.available_permits() < stable_memory);
   fixture.publish(3, [(damaged.clone(), 4), (good.clone(), 8)]);
@@ -2682,7 +2753,7 @@ async fn s3r_o1_park_deadline_survives_activity_reopen_and_adoption() {
   o1_reopen_same_batch(&fixture, 2).await;
   assert_eq!(
     gate_wire(&mut live, json!(["COUNT", "during-reopen", {}])).await,
-    json!(["CLOSED", "during-reopen", "unsupported: COUNT"])
+    json!(["CLOSED", "during-reopen", "unsupported: COUNT needs search"])
   );
 
   sleep_until((parked_at + Duration::from_millis(1400)).into()).await;
@@ -2716,7 +2787,10 @@ async fn s3r_o1_park_deadline_survives_activity_reopen_and_adoption() {
             break Instant::now();
           }
           let reply: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
-          assert_eq!(reply, json!(["CLOSED", "activity", "unsupported: COUNT"]));
+          assert_eq!(
+            reply,
+            json!(["CLOSED", "activity", "unsupported: COUNT needs search"])
+          );
           activity += 1;
           sleep(Duration::from_millis(100)).await;
         }
@@ -2961,7 +3035,7 @@ async fn s3r_live_recovery_crosses_positions_and_preserves_versions() {
   );
   assert_eq!(
     gate_wire(&mut light, json!(["COUNT", "end", {}])).await,
-    json!(["CLOSED", "end", "unsupported: COUNT"])
+    json!(["CLOSED", "end", "unsupported: COUNT needs search"])
   );
   assert_eq!(gate_recv(&mut slow).await, json!(["EVENT", "slow", first]));
   assert_eq!(gate_recv(&mut slow).await, json!(["EVENT", "slow", marker]));
@@ -3073,7 +3147,7 @@ async fn assert_individual_interruptions_across_adoptions(lease_first: bool) {
   }
   assert_eq!(
     gate_wire(&mut light, json!(["COUNT", "end", {}])).await,
-    json!(["CLOSED", "end", "unsupported: COUNT"])
+    json!(["CLOSED", "end", "unsupported: COUNT needs search"])
   );
 }
 
@@ -3284,7 +3358,7 @@ async fn limits_codec_small_replies_leave_capacity_for_large_events() {
     let mut ws = fixture.ws(&format!("192.0.2.{client}")).await.unwrap();
     assert_eq!(
       gate_wire(&mut ws, json!(["COUNT", "ready", {}])).await,
-      json!(["CLOSED", "ready", "unsupported: COUNT"])
+      json!(["CLOSED", "ready", "unsupported: COUNT needs search"])
     );
     connections.push(ws);
   }
@@ -3307,7 +3381,7 @@ async fn limits_codec_small_replies_leave_capacity_for_large_events() {
   for ws in &mut connections[1..] {
     assert_eq!(
       gate_wire(ws, json!(["COUNT", "alive", {}])).await,
-      json!(["CLOSED", "alive", "unsupported: COUNT"])
+      json!(["CLOSED", "alive", "unsupported: COUNT needs search"])
     );
   }
 }
@@ -3340,7 +3414,7 @@ async fn limits_codec_upgrade_and_control_survive_growth_exhaustion() {
   fixture.registered(0).await;
   assert_eq!(
     gate_wire(&mut ws, json!(["COUNT", "alive", {}])).await,
-    json!(["CLOSED", "alive", "unsupported: COUNT"])
+    json!(["CLOSED", "alive", "unsupported: COUNT needs search"])
   );
 }
 
@@ -3362,7 +3436,7 @@ async fn limits_codec_base_reservation_precedes_upgrade() {
   let mut ws = fixture.ws("192.0.2.1").await.unwrap();
   assert_eq!(
     gate_wire(&mut ws, json!(["COUNT", "alive", {}])).await,
-    json!(["CLOSED", "alive", "unsupported: COUNT"])
+    json!(["CLOSED", "alive", "unsupported: COUNT needs search"])
   );
 }
 
@@ -3402,7 +3476,7 @@ async fn limits_codec_drops_unused_growth_after_close() {
   release.send(()).unwrap();
   assert_eq!(
     gate_wire(&mut ws, json!(["COUNT", "alive", {}])).await,
-    json!(["CLOSED", "alive", "unsupported: COUNT"])
+    json!(["CLOSED", "alive", "unsupported: COUNT needs search"])
   );
   assert_eq!(fixture.app.limits.ws_backing_bytes(), before);
 }
@@ -3919,7 +3993,7 @@ fn s3r_initial_blocking_queue_unhealthy_closes_only_the_queued_req() {
       assert_eq!(fixture.app.limits.initial_count(), 0);
       assert_eq!(
         gate_wire(&mut socket, json!(["COUNT", "probe", {}])).await,
-        json!(["CLOSED", "probe", "unsupported: COUNT"])
+        json!(["CLOSED", "probe", "unsupported: COUNT needs search"])
       );
     });
 }
@@ -4106,7 +4180,7 @@ async fn s3r_close_after_eose_cancels_once_completion() {
   assert_eq!(gate_recv(&mut socket).await, json!(["EOSE", "id"]));
   assert_eq!(
     gate_wire(&mut socket, json!(["COUNT", "probe", {}])).await,
-    json!(["CLOSED", "probe", "unsupported: COUNT"])
+    json!(["CLOSED", "probe", "unsupported: COUNT needs search"])
   );
 }
 
@@ -5090,4 +5164,949 @@ async fn s3r_shutdown_beyond_the_bound_reports_a_fixed_reason_and_an_error() {
   assert_eq!(fixture.app.drain.active(), 1);
   drop(release);
   let _ = request.await;
+}
+
+/// The ids a one-shot REQ returns before its EOSE (and the CLOSED that ends it).
+async fn once_ids(ws: &mut GateClient, sub: &str, search: &str, limit: u64) -> Vec<String> {
+  use serde_json::json;
+
+  let mut ids = Vec::new();
+  let mut reply = gate_wire(ws, json!(["REQ", sub, {"search": search, "limit": limit}])).await;
+  while reply[0] == "EVENT" {
+    ids.push(reply[2]["id"].as_str().unwrap().to_owned());
+    reply = gate_recv(ws).await;
+  }
+  assert_eq!(reply, json!(["EOSE", sub]), "{search}");
+  assert_eq!(
+    gate_recv(ws).await,
+    json!(["CLOSED", sub, "live updates require live:true"])
+  );
+  ids
+}
+
+#[tokio::test]
+async fn v3_http_takes_a_nip01_filter_and_binds_its_cursor_to_it() {
+  use serde_json::json;
+
+  let fixture = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  // five kind 1 and two kind 1111 events with the same word, newest first by created_at
+  let mut events: Vec<_> = (0..5)
+    .map(|n| (event(&format!("filtered note {n}"), 1, now - n, &[]), 2 + n))
+    .collect();
+  events.push((event("filtered reply", 1111, now - 10, &[]), 7));
+  events.push((event("filtered reply two", 1111, now - 11, &[]), 8));
+  fixture.publish(2, events.clone());
+  wait_for_batch(&fixture.app.generations, 2).await;
+  let post = |body: serde_json::Value| {
+    http_page_headers(
+      fixture.addr,
+      body,
+      &[
+        ("Content-Type", "application/json"),
+        ("X-Forwarded-For", "192.0.2.1"),
+      ],
+    )
+  };
+  let kinds = |reply: &serde_json::Value| -> Vec<u64> {
+    reply["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|hit| hit["event"]["kind"].as_u64().unwrap())
+      .collect()
+  };
+  // the wire conditions narrow the results like in a REQ; limit is the page size
+  let filter = json!({"search": "filtered", "kinds": [1], "limit": 2});
+  let (status, first) = post(json!({"filter": filter})).await;
+  assert_eq!(status, 200, "{first}");
+  assert_eq!(kinds(&first), [1, 1]);
+  let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+  let (status, second) = post(json!({"filter": filter, "cursor": cursor})).await;
+  assert_eq!(status, 200, "{second}");
+  assert_eq!(kinds(&second), [1, 1]);
+  let cursor2 = second["next_cursor"].as_str().unwrap().to_owned();
+  let (_, third) = post(json!({"filter": filter, "cursor": cursor2})).await;
+  assert_eq!(kinds(&third), [1]);
+  assert_eq!(third["next_cursor"], json!(null));
+  let (_, reactions) = post(json!({"filter": {"search": "filtered", "kinds": [1111]}})).await;
+  assert_eq!(kinds(&reactions), [1111, 1111]);
+  let (_, since) = post(json!({"filter": {"search": "filtered", "since": now - 1}})).await;
+  assert_eq!(kinds(&since), [1, 1]);
+  // the same conditions with the lists in another order or repeated
+  let (status, again) = post(json!({
+    "filter": {"search": "filtered", "kinds": [1, 1], "limit": 2},
+    "cursor": cursor
+  }))
+  .await;
+  assert_eq!(status, 200, "{again}");
+  assert_eq!(again["hits"], second["hits"]);
+  let wide = json!({"search": "filtered", "kinds": [1111, 1], "limit": 1});
+  let (_, first_wide) = post(json!({"filter": wide})).await;
+  let cursor_wide = first_wide["next_cursor"].as_str().unwrap().to_owned();
+  let (status, reply) = post(json!({
+    "filter": {"search": "filtered", "kinds": [1, 1111, 1], "limit": 1},
+    "cursor": cursor_wide
+  }))
+  .await;
+  assert_eq!(status, 200, "{reply}");
+  // a cursor belongs to its query and its conditions
+  for other in [
+    json!({"filter": {"search": "filtered", "kinds": [1111], "limit": 2}, "cursor": cursor}),
+    json!({"q": "filtered", "limit": 2, "cursor": cursor}),
+  ] {
+    let (status, reply) = post(other).await;
+    assert_eq!(
+      (status, &reply["code"]),
+      (400, &json!("invalid_cursor")),
+      "{reply}"
+    );
+  }
+  for (body, code) in [
+    (json!({"filter": {"kinds": [1]}}), "search_required"),
+    (
+      json!({"filter": {"search": "filtered"}, "q": "filtered"}),
+      "invalid_request",
+    ),
+    (
+      json!({"filter": {"search": "filtered", "limit": 101}}),
+      "invalid_request",
+    ),
+    (
+      json!({"filter": {"search": "filtered offset:2"}}),
+      "offset_requires_websocket",
+    ),
+    (
+      json!({"filter": {"search": "filtered live:true"}}),
+      "live_requires_websocket",
+    ),
+  ] {
+    let (status, reply) = post(body.clone()).await;
+    assert_eq!(reply["code"], json!(code), "{body} -> {status} {reply}");
+  }
+}
+
+#[tokio::test]
+async fn v3_offset_pages_a_req_and_count_answers_search_filters() {
+  use serde_json::json;
+
+  let fixture = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let events: Vec<_> = (0..5)
+    .map(|n| (event(&format!("paged sample {n}"), 1, now - n, &[]), 2 + n))
+    .collect();
+  fixture.publish(2, events.clone());
+  wait_for_batch(&fixture.app.generations, 2).await;
+  let mut ws = fixture.ws("192.0.2.1").await.unwrap();
+  let all = once_ids(&mut ws, "all", "paged", 5).await;
+  assert_eq!(all.len(), 5);
+  assert_eq!(
+    once_ids(&mut ws, "page", "paged offset:2", 2).await,
+    all[2..4]
+  );
+  assert_eq!(
+    once_ids(&mut ws, "tail", "paged offset:4", 20).await,
+    all[4..]
+  );
+  // the depth cap shrinks the page: nothing beyond MAX_DEPTH results is ever read
+  assert!(
+    once_ids(&mut ws, "deep", "paged offset:999", 100)
+      .await
+      .is_empty()
+  );
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "live", {"search": "paged offset:2 live:true", "limit": 2}])
+    )
+    .await,
+    json!([
+      "CLOSED",
+      "live",
+      "invalid: offset: is a page of the first results, not with live:true"
+    ])
+  );
+  // NIP-45 COUNT: approximate, the union of the filters, no subscription held
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"search": "paged"}])).await,
+    json!(["COUNT", "c", {"count": 5, "approximate": true}])
+  );
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["COUNT", "u", {"search": "paged", "kinds": [1]}, {"search": "paged sample"}])
+    )
+    .await,
+    json!(["COUNT", "u", {"count": 5, "approximate": true}])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "none", {"search": "absentword"}])).await,
+    json!(["COUNT", "none", {"count": 0, "approximate": true}])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "bad", {"search": "-paged"}])).await,
+    json!(["CLOSED", "bad", "invalid: positive query term required"])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "plain", {"kinds": [1]}])).await,
+    json!(["CLOSED", "plain", "unsupported: COUNT needs search"])
+  );
+  // HTTP pages with next_cursor
+  let (status, reply) = http_page_headers(
+    fixture.addr,
+    json!({"q": "paged offset:2", "limit": 2}),
+    &[
+      ("Content-Type", "application/json"),
+      ("X-Forwarded-For", "192.0.2.1"),
+    ],
+  )
+  .await;
+  assert_eq!(
+    (status, &reply["code"]),
+    (422, &json!("offset_requires_websocket")),
+    "{reply}"
+  );
+}
+
+/// A stand-in for the upstream relay of the entrance (v3 §6): it sends an AUTH challenge on
+/// connect, answers REQ with one EVENT and EOSE, EVENT and AUTH with OK, COUNT with 7, records
+/// every message and the `X-Forwarded-For` of each connection, and can push frames to every
+/// connection or drop them all.
+struct FakeRelay {
+  url: String,
+  received: Arc<Mutex<Vec<(usize, String)>>>,
+  forwarded: Arc<Mutex<Vec<String>>>,
+  push: tokio::sync::broadcast::Sender<Option<String>>,
+  task: tokio::task::AbortHandle,
+}
+
+impl Drop for FakeRelay {
+  fn drop(&mut self) {
+    self.task.abort();
+  }
+}
+
+impl FakeRelay {
+  async fn start() -> Self {
+    Self::listen(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+  }
+
+  fn listen(listener: tokio::net::TcpListener) -> Self {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{
+      Message,
+      handshake::server::{Request, Response},
+    };
+
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let forwarded = Arc::new(Mutex::new(Vec::new()));
+    let (push, _) = tokio::sync::broadcast::channel(16);
+    let (log, headers, pushes) = (Arc::clone(&received), Arc::clone(&forwarded), push.clone());
+    let task = tokio::spawn(async move {
+      let mut number = 0;
+      loop {
+        let (tcp, _) = listener.accept().await.unwrap();
+        number += 1;
+        let connection = number;
+        let (log, headers, mut pushed) = (Arc::clone(&log), Arc::clone(&headers), pushes.subscribe());
+        tokio::spawn(async move {
+          let callback = |request: &Request, response: Response| {
+            let xff = request
+              .headers()
+              .get("X-Forwarded-For")
+              .map(|v| v.to_str().unwrap().to_owned())
+              .unwrap_or_default();
+            headers.lock().unwrap().push(xff);
+            Ok(response)
+          };
+          let mut ws = tokio_tungstenite::accept_hdr_async(tcp, callback)
+            .await
+            .unwrap();
+          let _ = ws
+            .send(Message::text(r#"["AUTH","challenge-1"]"#))
+            .await;
+          loop {
+            tokio::select! {
+              frame = pushed.recv() => match frame {
+                Ok(Some(text)) => {
+                  let _ = ws.send(Message::text(text)).await;
+                }
+                // drop the connection
+                _ => return,
+              },
+              message = ws.next() => {
+                let Some(Ok(Message::Text(text))) = message else { return };
+                log.lock().unwrap().push((connection, text.to_string()));
+                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                let answers = match value[0].as_str().unwrap() {
+                  "REQ" => vec![
+                    serde_json::json!(["EVENT", value[1], {"id": "ee", "kind": 1, "content": "relayed"}]),
+                    serde_json::json!(["EOSE", value[1]]),
+                  ],
+                  "EVENT" | "AUTH" => vec![serde_json::json!(["OK", value[1]["id"], true, ""])],
+                  "COUNT" => vec![serde_json::json!(["COUNT", value[1], {"count": 7}])],
+                  _ => vec![],
+                };
+                for answer in answers {
+                  let _ = ws.send(Message::text(answer.to_string())).await;
+                }
+              }
+            }
+          }
+        });
+      }
+    })
+    .abort_handle();
+    Self {
+      url,
+      received,
+      forwarded,
+      push,
+      task,
+    }
+  }
+
+  fn messages(&self) -> Vec<(usize, String)> {
+    self.received.lock().unwrap().clone()
+  }
+
+  /// Waits until the relay has received `n` messages in all.
+  async fn wait_messages(&self, n: usize) -> Vec<(usize, String)> {
+    tokio::time::timeout(crate::generation::WORK, async {
+      loop {
+        let messages = self.messages();
+        if messages.len() >= n {
+          return messages;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .unwrap()
+  }
+}
+
+async fn entrance(upstream: &str, max: usize) -> GateFixture {
+  entrance_with(ServeConfig {
+    upstream_url: Some(upstream.into()),
+    upstream_max_subscriptions: max,
+    ..ServeConfig::default()
+  })
+  .await
+}
+
+async fn entrance_with(config: ServeConfig) -> GateFixture {
+  let fixture = GateFixture::new(config).await;
+  let now = unix_now();
+  fixture.publish(2, [(event("entrance sample", 1, now, &[]), 2)]);
+  wait_for_batch(&fixture.app.generations, 2).await;
+  fixture
+}
+
+#[tokio::test]
+async fn v3_entrance_answers_search_and_relays_the_rest_per_client() {
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance(&relay.url, 64).await;
+  let mut ws = fixture.ws("192.0.2.9").await.unwrap();
+  // search stays with Argus: no upstream connection yet
+  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+  assert!(relay.forwarded.lock().unwrap().is_empty());
+  // a REQ without search opens the client's own upstream connection
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1], "limit": 1}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!(["EVENT", "p", {"id": "ee", "kind": 1, "content": "relayed"}])
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  assert_eq!(*relay.forwarded.lock().unwrap(), ["192.0.2.9"]);
+  // writes, NIP-42 AUTH and COUNT without search pass through
+  assert_eq!(
+    gate_wire(&mut ws, json!(["EVENT", {"id": "e1", "kind": 1}])).await,
+    json!(["OK", "e1", true, ""])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["AUTH", {"id": "a1", "kind": 22242}])).await,
+    json!(["OK", "a1", true, ""])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"kinds": [4]}])).await,
+    json!(["COUNT", "c", {"count": 7}])
+  );
+  // COUNT with search is Argus's
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"search": "entrance"}])).await,
+    json!(["COUNT", "c", {"count": 1, "approximate": true}])
+  );
+  // a mix is refused
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "m", {"search": "entrance"}, {"kinds": [1]}])
+    )
+    .await,
+    json!([
+      "CLOSED",
+      "m",
+      "unsupported: search and filters without search in one request"
+    ])
+  );
+  // a search REQ with the id of an upstream subscription takes it over: the upstream one is
+  // closed and its late frames are dropped
+  assert_eq!(once_ids(&mut ws, "p", "entrance", 5).await.len(), 1);
+  // upstream, the subscription has Argus's own id
+  let messages = relay.wait_messages(5).await;
+  assert_eq!(messages[0].1, r#"["REQ","r1",{"kinds":[1],"limit":1}]"#);
+  assert_eq!(messages[3].1, r#"["COUNT","c2",{"kinds":[4]}]"#);
+  assert_eq!(messages[4].1, r#"["CLOSE","r1"]"#);
+  relay
+    .push
+    .send(Some(json!(["EVENT", "r1", {"id": "late"}]).to_string()))
+    .unwrap();
+  relay
+    .push
+    .send(Some(json!(["NOTICE", "marker"]).to_string()))
+    .unwrap();
+  assert_eq!(gate_recv(&mut ws).await, json!(["NOTICE", "marker"]));
+  // CLOSE of an upstream subscription goes upstream
+  gate_wire(&mut ws, json!(["REQ", "q", {"kinds": [0]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "q"]));
+  use futures_util::SinkExt;
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    json!(["CLOSE", "q"]).to_string(),
+  ))
+  .await
+  .unwrap();
+  let messages = relay.wait_messages(7).await;
+  assert_eq!(messages[6].1, r#"["CLOSE","r3"]"#);
+  // a mixed request is refused and, like any REQ, ends what the id held upstream
+  gate_wire(&mut ws, json!(["REQ", "q", {"kinds": [0]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "q"]));
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "q", {"search": "x"}, {"kinds": [1]}])
+    )
+    .await[0],
+    "CLOSED"
+  );
+  let messages = relay.wait_messages(9).await;
+  assert_eq!(messages[8].1, r#"["CLOSE","r4"]"#);
+  // one connection for this client, nothing about search ever reached the relay
+  let messages = relay.messages();
+  assert!(messages.iter().all(|(connection, _)| *connection == 1));
+  assert!(messages.iter().all(|(_, text)| !text.contains("search")));
+  // another client gets its own connection with its own address
+  let mut other = fixture.ws("192.0.2.10").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut other, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut other).await;
+  assert_eq!(gate_recv(&mut other).await, json!(["EOSE", "p"]));
+  assert_eq!(
+    *relay.forwarded.lock().unwrap(),
+    ["192.0.2.9", "192.0.2.10"]
+  );
+  // a live search whose id then goes upstream is replaced quietly (no CLOSED from Argus)
+  assert_eq!(
+    gate_wire(
+      &mut other,
+      json!(["REQ", "x", {"search": "entrance live:true", "limit": 1}])
+    )
+    .await[0],
+    "EVENT"
+  );
+  assert_eq!(gate_recv(&mut other).await, json!(["EOSE", "x"]));
+  assert_eq!(
+    gate_wire(&mut other, json!(["REQ", "x", {"kinds": [1]}])).await[0],
+    "EVENT"
+  );
+  assert_eq!(gate_recv(&mut other).await, json!(["EOSE", "x"]));
+  relay
+    .push
+    .send(Some(json!(["NOTICE", "marker"]).to_string()))
+    .unwrap();
+  assert_eq!(gate_recv(&mut other).await, json!(["NOTICE", "marker"]));
+  // and a live post for that search is not delivered any more
+  fixture.publish(3, [(event("entrance later", 1, unix_now(), &[]), 3)]);
+  wait_for_batch(&fixture.app.generations, 3).await;
+  relay
+    .push
+    .send(Some(json!(["NOTICE", "marker2"]).to_string()))
+    .unwrap();
+  assert_eq!(gate_recv(&mut other).await, json!(["NOTICE", "marker2"]));
+}
+
+#[tokio::test]
+async fn v3_entrance_keeps_search_when_the_relay_is_down_or_lost() {
+  use serde_json::json;
+
+  // nothing listens there
+  let closed = {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("ws://{}/", listener.local_addr().unwrap())
+  };
+  let fixture = entrance(&closed, 64).await;
+  let mut ws = fixture.ws("192.0.2.11").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["CLOSED", "p", "error: relay unavailable"])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["EVENT", {"id": "e1", "kind": 1}])).await,
+    json!(["OK", "e1", false, "error: relay unavailable"])
+  );
+  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+  drop(ws);
+  drop(fixture);
+
+  // a relay that drops the connection: the client connection is closed (1012) after a short
+  // delay, as a relay of its own would drop it, so the client reconnects and subscribes again
+  let relay = FakeRelay::start().await;
+  let fixture = entrance(&relay.url, 64).await;
+  let mut ws = fixture.ws("192.0.2.12").await.unwrap();
+  gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1]}])).await;
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  relay.push.send(None).unwrap();
+  let started = Instant::now();
+  let close = tokio::time::timeout(Duration::from_secs(5), async {
+    use futures_util::StreamExt;
+    loop {
+      match ws.next().await {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame))) => return frame,
+        Some(Ok(_)) => {}
+        other => panic!("no close frame: {other:?}"),
+      }
+    }
+  })
+  .await
+  .unwrap()
+  .unwrap();
+  assert_eq!(u16::from(close.code), 1012);
+  assert_eq!(close.reason.as_str(), "relay connection lost");
+  // the delay is 1 to 3 s (jittered)
+  assert!(started.elapsed() >= Duration::from_millis(900));
+  let mut ws = fixture.ws("192.0.2.12").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  assert_eq!(
+    *relay.forwarded.lock().unwrap(),
+    ["192.0.2.12", "192.0.2.12"]
+  );
+}
+
+#[tokio::test]
+async fn v3_entrance_caps_upstream_subscriptions_per_connection() {
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance(&relay.url, 2).await;
+  // NIP-11: one subscription figure for both sides; writes are the relay's to restrict
+  let (_, _, body) = raw_http(
+    fixture.addr,
+    "GET",
+    "/",
+    &[("Accept", "application/nostr+json")],
+  )
+  .await;
+  let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+  assert_eq!(info["limitation"]["max_subscriptions"], 2);
+  assert!(info["limitation"].get("restricted_writes").is_none());
+  assert!(
+    info["description"]
+      .as_str()
+      .unwrap()
+      .starts_with("Nostr relay entrance.")
+  );
+  let mut ws = fixture.ws("192.0.2.13").await.unwrap();
+  gate_wire(&mut ws, json!(["REQ", "a", {"kinds": [1]}])).await;
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "a"]));
+  gate_wire(&mut ws, json!(["REQ", "b", {"kinds": [1]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "b"]));
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "c", {"kinds": [1]}])).await,
+    json!(["CLOSED", "c", "error: too many subscriptions"])
+  );
+  // replacing a held id is not a new subscription
+  gate_wire(&mut ws, json!(["REQ", "a", {"kinds": [0]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "a"]));
+  use futures_util::SinkExt;
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    json!(["CLOSE", "b"]).to_string(),
+  ))
+  .await
+  .unwrap();
+  gate_wire(&mut ws, json!(["REQ", "c", {"kinds": [1]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "c"]));
+  // a COUNT (search or not) leaves an upstream REQ of the same id open, as on a relay of its own
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"search": "entrance"}])).await,
+    json!(["COUNT", "c", {"count": 1, "approximate": true}])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"kinds": [4]}])).await,
+    json!(["COUNT", "c", {"count": 7}])
+  );
+  // upstream: REQ r1, REQ r2, CLOSE r1, REQ r3, CLOSE r2, REQ r4 (c), COUNT c5
+  let messages = relay.wait_messages(7).await;
+  assert_eq!(messages[5].1, r#"["REQ","r4",{"kinds":[1]}]"#);
+  assert_eq!(messages[6].1, r#"["COUNT","c5",{"kinds":[4]}]"#);
+  assert!(messages.iter().all(|(_, text)| text != r#"["CLOSE","r4"]"#));
+  relay
+    .push
+    .send(Some(json!(["EVENT", "r4", {"id": "still"}]).to_string()))
+    .unwrap();
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!(["EVENT", "c", {"id": "still"}])
+  );
+}
+
+/// While the relay restarts, messages for it wait (up to a hold) instead of being refused, so a
+/// client that reconnected after a 1012 keeps its subscriptions.
+#[tokio::test]
+async fn v3_entrance_holds_messages_while_the_relay_restarts() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+
+  let addr = {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+  };
+  let fixture = entrance(&format!("ws://{addr}/"), 64).await;
+  let mut ws = fixture.ws("192.0.2.14").await.unwrap();
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    json!(["REQ", "p", {"kinds": [1]}]).to_string(),
+  ))
+  .await
+  .unwrap();
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  let relay = FakeRelay::listen(tokio::net::TcpListener::bind(addr).await.unwrap());
+  assert_eq!(gate_recv(&mut ws).await, json!(["AUTH", "challenge-1"]));
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  assert_eq!(relay.messages().len(), 1);
+}
+
+/// Negentropy passes through, a relay message as large as the relay sends (up to
+/// `upstream_max_message_length`) reaches the client, and a larger one answers what the client held
+/// there without closing the client.
+#[tokio::test]
+async fn v3_entrance_passes_large_messages_and_survives_an_oversized_one() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance(&relay.url, 64).await;
+  let mut ws = fixture.ws("192.0.2.15").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    json!(["NEG-OPEN", "n", {"kinds": [1]}, "61"]).to_string(),
+  ))
+  .await
+  .unwrap();
+  let messages = relay.wait_messages(2).await;
+  assert_eq!(messages[1].1, r#"["NEG-OPEN","n",{"kinds":[1]},"61"]"#);
+  // an event of about 800 KB, as a relay with raised limits stores
+  let large = "x".repeat(800_000);
+  relay
+    .push
+    .send(Some(json!(["EVENT", "r1", {"content": large}]).to_string()))
+    .unwrap();
+  assert_eq!(
+    gate_recv(&mut ws).await[2]["content"]
+      .as_str()
+      .unwrap()
+      .len(),
+    800_000
+  );
+  drop(ws);
+  drop(fixture);
+
+  let fixture = entrance_with(ServeConfig {
+    upstream_url: Some(relay.url.clone()),
+    upstream_max_message_length: 64 * 1024,
+    ..ServeConfig::default()
+  })
+  .await;
+  let mut ws = fixture.ws("192.0.2.15").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut ws).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "p"]));
+  relay
+    .push
+    .send(Some(
+      json!(["EVENT", "r1", {"content": "x".repeat(100_000)}]).to_string(),
+    ))
+    .unwrap();
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!(["CLOSED", "p", "error: relay message too large"])
+  );
+  assert_eq!(once_ids(&mut ws, "s", "entrance", 5).await.len(), 1);
+}
+
+/// A client that replays its follow-list REQs (tens of KiB each) while the relay restarts gets
+/// them all through.
+#[tokio::test]
+async fn v3_entrance_queues_large_requests_while_the_relay_restarts() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+
+  let addr = {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+  };
+  let fixture = entrance_with(ServeConfig {
+    upstream_url: Some(format!("ws://{addr}/")),
+    max_message_length: 64 * 1024,
+    ..ServeConfig::default()
+  })
+  .await;
+  let mut ws = fixture.ws("192.0.2.18").await.unwrap();
+  let authors: Vec<String> = (0..450).map(|n| format!("{n:064x}")).collect();
+  for n in 0..4 {
+    ws.send(tokio_tungstenite::tungstenite::Message::text(
+      json!(["REQ", format!("s{n}"), {"authors": authors, "kinds": [1]}]).to_string(),
+    ))
+    .await
+    .unwrap();
+  }
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  let relay = FakeRelay::listen(tokio::net::TcpListener::bind(addr).await.unwrap());
+  let mut ended = Vec::new();
+  while ended.len() < 4 {
+    let frame = gate_recv(&mut ws).await;
+    assert_ne!(frame[0], "CLOSED", "{frame}");
+    if frame[0] == "EOSE" {
+      ended.push(frame[1].as_str().unwrap().to_owned());
+    }
+  }
+  ended.sort();
+  assert_eq!(ended, ["s0", "s1", "s2", "s3"]);
+  assert_eq!(relay.messages().len(), 4);
+}
+
+/// One address holds at most `upstream_max_connections_per_ip` upstream connections.
+#[tokio::test]
+async fn v3_entrance_shares_upstream_connections_per_address() {
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance_with(ServeConfig {
+    upstream_url: Some(relay.url.clone()),
+    upstream_max_connections_per_ip: 1,
+    ..ServeConfig::default()
+  })
+  .await;
+  let mut first = fixture.ws("192.0.2.16").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut first, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  let mut second = fixture.ws("192.0.2.16").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut second, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["CLOSED", "p", "error: relay busy"])
+  );
+  let mut other = fixture.ws("198.51.100.7").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut other, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  // the share comes back with the connection
+  drop(first);
+  tokio::time::timeout(crate::generation::WORK, async {
+    loop {
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      if gate_wire(&mut second, json!(["REQ", "q", {"kinds": [1]}])).await
+        == json!(["AUTH", "challenge-1"])
+      {
+        break;
+      }
+    }
+  })
+  .await
+  .unwrap();
+}
+
+/// A CLOSE or replacing REQ never overtakes the REQ it ends on the way upstream: a REQ still
+/// queued is skipped instead, so nothing stays open on the relay that Argus forgot.
+#[tokio::test]
+async fn v3_entrance_never_closes_before_the_request_upstream() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance(&relay.url, 64).await;
+  let mut ws = fixture.ws("192.0.2.17").await.unwrap();
+  // all queued behind the connect of the first
+  for message in [
+    json!(["REQ", "a", {"kinds": [1]}]),
+    json!(["REQ", "c", {"kinds": [1]}]),
+    json!(["REQ", "c", {"kinds": [2]}]),
+    json!(["CLOSE", "c"]),
+    json!(["REQ", "d", {"kinds": [1]}]),
+    json!(["CLOSE", "d"]),
+    json!(["REQ", "z", {"kinds": [1]}]),
+  ] {
+    ws.send(tokio_tungstenite::tungstenite::Message::text(
+      message.to_string(),
+    ))
+    .await
+    .unwrap();
+  }
+  while gate_recv(&mut ws).await != json!(["EOSE", "z"]) {}
+  // then once more without a backlog
+  gate_wire(&mut ws, json!(["REQ", "e", {"kinds": [1]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "e"]));
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    json!(["CLOSE", "e"]).to_string(),
+  ))
+  .await
+  .unwrap();
+  gate_wire(&mut ws, json!(["REQ", "y", {"kinds": [1]}])).await;
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "y"]));
+  let messages = relay.messages();
+  let mut open = std::collections::HashSet::new();
+  for (_, text) in &messages {
+    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+    let id = value[1].as_str().unwrap().to_owned();
+    match value[0].as_str().unwrap() {
+      "REQ" => assert!(open.insert(id), "{messages:?}"),
+      "CLOSE" => assert!(open.remove(&id), "CLOSE before its REQ: {messages:?}"),
+      _ => {}
+    }
+  }
+  // a, z and y stay open upstream, nothing else
+  assert_eq!(open.len(), 3, "{messages:?}");
+}
+
+/// After a failed connect, one connect at a time tries the relay again for every waiting client
+///.
+#[tokio::test]
+async fn v3_entrance_probes_a_failed_relay_with_one_connect() {
+  use futures_util::SinkExt;
+  use serde_json::json;
+
+  // a relay that takes the TCP connection and drops it (the handshake fails)
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let accepts = Arc::new(Mutex::new(Vec::new()));
+  let seen = Arc::clone(&accepts);
+  let task = tokio::spawn(async move {
+    loop {
+      let (tcp, _) = listener.accept().await.unwrap();
+      seen.lock().unwrap().push(Instant::now());
+      drop(tcp);
+    }
+  });
+  let fixture = entrance(&format!("ws://{addr}/"), 64).await;
+  let mut clients = Vec::new();
+  for n in 0..6 {
+    let mut ws = fixture.ws(&format!("192.0.2.{}", 30 + n)).await.unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::text(
+      json!(["REQ", "p", {"kinds": [1]}]).to_string(),
+    ))
+    .await
+    .unwrap();
+    clients.push(ws);
+  }
+  // every client is answered once the hold runs out
+  for ws in &mut clients {
+    assert_eq!(
+      gate_recv(ws).await,
+      json!(["CLOSED", "p", "error: relay unavailable"])
+    );
+  }
+  task.abort();
+  let accepts = accepts.lock().unwrap().clone();
+  let first = accepts[0];
+  // the first round may race; after it, one connect per pause, not one per client
+  let later = accepts
+    .iter()
+    .filter(|at| at.duration_since(first) > Duration::from_millis(300))
+    .count();
+  assert!(later <= 6, "{} connects after the first round", later);
+  assert!(accepts.len() <= 6 + later);
+}
+
+/// After an oversized message the client keeps its upstream slot (and the relay codec memory it
+/// took) until it closes, so the relay's codec pool never runs short for other clients.
+#[tokio::test]
+async fn v3_entrance_keeps_the_slot_of_a_client_after_an_oversized_message() {
+  use serde_json::json;
+
+  let relay = FakeRelay::start().await;
+  let fixture = entrance_with(ServeConfig {
+    upstream_url: Some(relay.url.clone()),
+    upstream_max_connections: 1,
+    upstream_max_connections_per_ip: 1,
+    upstream_max_message_length: 64 * 1024,
+    ..ServeConfig::default()
+  })
+  .await;
+  let mut first = fixture.ws("192.0.2.40").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut first, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut first).await;
+  assert_eq!(gate_recv(&mut first).await, json!(["EOSE", "p"]));
+  relay
+    .push
+    .send(Some(
+      json!(["EVENT", "r1", {"content": "x".repeat(100_000)}]).to_string(),
+    ))
+    .unwrap();
+  assert_eq!(
+    gate_recv(&mut first).await,
+    json!(["CLOSED", "p", "error: relay message too large"])
+  );
+  let mut other = fixture.ws("198.51.100.40").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut other, json!(["REQ", "q", {"kinds": [1]}])).await,
+    json!(["CLOSED", "q", "error: relay busy"])
+  );
+  // the client itself opens its next upstream connection on that slot
+  assert_eq!(
+    gate_wire(&mut first, json!(["REQ", "p", {"kinds": [1]}])).await,
+    json!(["AUTH", "challenge-1"])
+  );
+  gate_recv(&mut first).await;
+  assert_eq!(gate_recv(&mut first).await, json!(["EOSE", "p"]));
+  // and gives it back when it closes
+  drop(first);
+  tokio::time::timeout(crate::generation::WORK, async {
+    loop {
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      if gate_wire(&mut other, json!(["REQ", "q", {"kinds": [1]}])).await
+        == json!(["AUTH", "challenge-1"])
+      {
+        break;
+      }
+    }
+  })
+  .await
+  .unwrap();
 }

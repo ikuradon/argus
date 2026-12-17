@@ -1,11 +1,12 @@
 mod config;
 mod metrics;
+pub mod metrics_http;
 pub mod shutdown;
 
 pub use argus_nostr::{Content, Npub, Pubkey, SearchTerm, Sensitive};
 pub use config::{
   Config, ConfigError, DEFAULT_HISTORY_EVENTS_PER_SECOND, DEFAULT_REQUESTS_PER_SECOND,
-  MAX_BOOTSTRAP_REQUESTS_PER_SECOND, SourceConfig, SourceTransport,
+  MAX_BOOTSTRAP_REQUESTS_PER_SECOND, SourceConfig, SourceTransport, Weekday, WeeklyMetaCheck,
 };
 pub use metrics::{BackupFailure, IngestResult, MalformedStage, Metrics};
 

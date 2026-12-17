@@ -55,6 +55,11 @@ pub struct ServeConfig {
   pub ws_listen: std::net::SocketAddr,
   pub metrics_listen: std::net::SocketAddr,
   pub trusted_proxies: Vec<String>,
+  /// Addresses a NIP-05 lookup must never connect to, on top of the reserved and private ranges
+  /// it always refuses: CIDR prefixes or single addresses, for example the host's own public
+  /// address and the organisation's own public ranges. Env: `ARGUS_NIP05_DENY_CIDRS` (separated
+  /// by spaces or commas; empty clears the list).
+  pub nip05_deny_cidrs: Vec<String>,
   pub requests_per_minute: u32,
   pub request_burst: u32,
   pub http_connections: usize,
@@ -87,6 +92,23 @@ pub struct ServeConfig {
   /// With `opensearch`: live REQs are also refused while the mirror trails serve by more than
   /// this many sequence numbers.
   pub mirror_lag_limit_seq: u64,
+  /// The relay that receives everything except search (v3 §6): a `ws://` URL. A REQ or COUNT
+  /// whose filters all carry `search` stays with Argus; every other message goes there over one
+  /// connection per client, with the client's address in `X-Forwarded-For`. None: Argus is
+  /// read-only. Env: `ARGUS_UPSTREAM_URL` (empty clears).
+  pub upstream_url: Option<String>,
+  /// Subscriptions (and, separately, COUNTs) one client connection may hold on the upstream relay.
+  pub upstream_max_subscriptions: usize,
+  /// Upstream connections open at once over all clients (at most `ws_connections`; each may
+  /// hold about 7 MiB in buffers and queues in the worst case
+  /// with the default message sizes).
+  pub upstream_max_connections: usize,
+  /// Upstream connections of one client address (an IPv6 /64) at once.
+  pub upstream_max_connections_per_ip: usize,
+  /// The largest message accepted from the upstream relay: at least the relay's own largest
+  /// outgoing message (strfry: `maxWebsocketPayloadSize`), or every relay subscription of a client
+  /// that meets a larger one is closed.
+  pub upstream_max_message_length: usize,
 }
 
 impl Default for ServeConfig {
@@ -96,6 +118,7 @@ impl Default for ServeConfig {
       ws_listen: ([127, 0, 0, 1], 8081).into(),
       metrics_listen: ([127, 0, 0, 1], 9090).into(),
       trusted_proxies: Vec::new(),
+      nip05_deny_cidrs: Vec::new(),
       requests_per_minute: 120,
       request_burst: 30,
       http_connections: 64,
@@ -120,6 +143,11 @@ impl Default for ServeConfig {
       search_backend: SearchBackend::Tantivy,
       mirror_lag_limit_seconds: 60,
       mirror_lag_limit_seq: 10_000,
+      upstream_url: None,
+      upstream_max_subscriptions: 64,
+      upstream_max_connections: 64,
+      upstream_max_connections_per_ip: 8,
+      upstream_max_message_length: 1_376_256,
     }
   }
 }

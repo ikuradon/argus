@@ -17,7 +17,6 @@
   import {
     browserStore,
     DEFAULT_PREFS,
-    GRAMMAR,
     hashFor,
     Persist,
     readHash,
@@ -43,7 +42,7 @@
   };
   $effect(() => {
     if (!prefs.names) return;
-    const events = [...c.hits.map((h) => h.event), ...c.shownFresh];
+    const events = c.hits.map((h) => h.event);
     let learned = false;
     for (const e of events) learned = profiles.learn(e) || learned;
     // bumped outside this effect's tracking, so the effect never reads what it writes
@@ -81,18 +80,46 @@
   $effect(() => {
     c.limit = prefs.limit;
   });
+  $effect(() => {
+    c.keepLive = prefs.live;
+  });
+  // timeline: at the top, new posts go straight into the list; scrolled down, they wait behind a button
+  $effect(() => {
+    const onScroll = () => c.setAtTop(window.scrollY < 64);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  });
+  function showFresh() {
+    c.showFresh();
+    window.scrollTo({ top: 0 });
+  }
+  async function setLive(on: boolean) {
+    prefs.live = on;
+    savePrefs();
+    await c.setLive(on);
+  }
 
   onMount(() => {
     prefs = persist.loadPrefs();
     const loaded = persist.loadSaved();
     saved = loaded.items;
     if (loaded.dropped) message = `保存データの ${loaded.dropped} 件は壊れていたため除外しました。`;
-    const q = readHash(location.hash);
-    if (q !== null) {
-      c.setInput(q);
-      message = '共有リンクの式を入力欄に入れました。検索ボタンで実行します。';
-    } else if (location.hash.startsWith('#q=')) message = '共有リンクの式を読み込めませんでした。';
-    void c.init();
+    // A shared link runs its search once the server's limits are known (the hash never reaches the server).
+    const ready = c.init();
+    const runShared = () => {
+      // nothing the user did meanwhile (typing, a search, a saved search) is overwritten or run
+      const input = c.inputVersion;
+      const version = c.currentVersion;
+      void ready.then(() => {
+        if (c.inputVersion === input && c.currentVersion === version) void c.search();
+      });
+    };
+    if (fromHash()) runShared();
+    const onHash = () => {
+      // a link pasted into this tab's address bar; our own replaceState never fires hashchange
+      if (fromHash(true)) runShared();
+    };
+    window.addEventListener('hashchange', onHash);
     const onVisibility = () => {
       if (document.hidden) {
         if (prefs.hiddenPause) hiddenTimer = setTimeout(() => c.pauseLive(), 60_000);
@@ -109,6 +136,7 @@
     };
     window.addEventListener('pagehide', onHide);
     return () => {
+      window.removeEventListener('hashchange', onHash);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onHide);
       c.dispose();
@@ -173,7 +201,7 @@
   }
 
   function useSaved(s: SavedItem) {
-    if (s.g !== GRAMMAR) {
+    if (s.g < 2) {
       pending = s;
       return;
     }
@@ -194,12 +222,38 @@
         : '入力欄に入れました。検索ボタンで実行するとリアルタイムが有効になります。';
   }
 
-  function share() {
+  /** Puts the expression of a `#q=` link into the box; true when there is one to run. */
+  function fromHash(pasted = false): boolean {
+    const q = readHash(location.hash);
+    if (q !== null) {
+      c.setInput(q);
+      if (pasted) message = '';
+      return q.trim() !== '';
+    }
+    if (location.hash.startsWith('#q=')) message = '共有リンクの式を読み込めませんでした。';
+    return false;
+  }
+
+  // Every search that runs writes its expression into the hash, so the address bar is always the share link.
+  $effect(() => {
+    void c.executions; // every execution, also of the same text: a link pasted or a fragment followed meanwhile is replaced
+    const q = c.executedQuery;
+    if (!q) return;
+    const hash = hashFor(q);
+    if (location.hash !== hash) history.replaceState(history.state, '', hash);
+  });
+
+  async function share() {
     const q = c.executedQuery || c.input;
     if (!q) return;
-    history.replaceState(null, '', hashFor(q));
-    message =
-      'アドレスバーの URL に検索式を入れました。URL はブラウザの履歴・画面共有・コピーに残ります。URL としてサーバには送られませんが、入力した式は解析のために POST の本文で送られます。';
+    const url = `${location.origin}${location.pathname}${hashFor(q)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      message = '共有リンクをコピーしました。';
+    } catch {
+      history.replaceState(history.state, '', hashFor(q));
+      message = 'アドレスバーの URL が共有リンクです。';
+    }
   }
 
   async function exportAs(kind: 'json' | 'csv', all: boolean) {
@@ -236,7 +290,7 @@
       e.preventDefault();
       inputEl.focus();
     } else if (e.key === '?') showHelp = true;
-    else if (e.key === 'l') void c.setLive(!c.liveOn);
+    else if (e.key === 'l' && c.liveAllowed) void setLive(!c.keepLive);
     else if (e.key === 'j' || e.key === 'k') {
       const items = Array.from(document.querySelectorAll<HTMLElement>('[data-testid=result-item]'));
       const at = items.indexOf(document.activeElement as HTMLElement);
@@ -255,7 +309,15 @@
     stopped: '停止',
     failed: '停止（エラー）'
   };
-  const liveHint = $derived(!c.limitation ? '' : !c.liveAllowed ? 'このサーバではリアルタイムを使えません。' : '');
+  const liveHint = $derived(
+    !c.limitation
+      ? ''
+      : !c.liveAllowed
+        ? 'このサーバではリアルタイムを使えません。'
+        : c.executedQuery && !c.timeline
+          ? '関連度順では新着を受け取りません。'
+          : ''
+  );
   // ---- countdown of a server-requested pause (display only; sending is decided by RateGate) ----
   let nowMs = $state(Date.now());
   let startedLeft = $state(0);
@@ -284,7 +346,7 @@
   );
   const countText = $derived(
     c.status === 'ready'
-      ? `${c.hits.length} 件を表示${c.nextCursor ? '（続きあり）' : ''}`
+      ? `${c.hits.length} 件を表示${c.hasMore ? '（続きあり）' : ''}`
       : c.status === 'loading'
         ? '検索中'
         : ''
@@ -292,7 +354,17 @@
 </script>
 
 <svelte:window onkeydown={onKey} />
-<a class="skip" href="#main">本文へ移動</a>
+<a
+  class="skip"
+  href="#main"
+  onclick={(e) => {
+    // the address bar is the share link: move focus without replacing the fragment
+    e.preventDefault();
+    document.getElementById('main')?.focus();
+  }}
+>
+  本文へ移動
+</a>
 
 <header class="top">
   <div class="wrap">
@@ -402,15 +474,11 @@
           type="checkbox"
           role="switch"
           data-testid="live-switch"
-          checked={c.liveOn}
-          disabled={!c.liveAllowed || (!c.executedQuery && !c.parse.ast)}
-          onchange={async (e) => {
-            const box = e.currentTarget;
-            await c.setLive(box.checked);
-            box.checked = c.liveOn;
-          }}
+          checked={c.keepLive}
+          disabled={!c.liveAllowed}
+          onchange={(e) => void setLive(e.currentTarget.checked)}
         />
-        リアルタイム
+        新着を受け取る
       </label>
       <span class="live-state" data-testid="live-state" data-state={c.liveState}>
         {#if c.liveOn}{stateText[c.liveState]}{/if}{#if liveHint && !c.liveOn}
@@ -419,7 +487,7 @@
     </div>
     {#if c.liveNote}<p class="errtext" role="alert">
         {c.liveNote}
-        {#if c.liveState === 'stopped' || c.liveState === 'failed'}<button
+        {#if c.liveOn && (c.liveState === 'stopped' || c.liveState === 'failed')}<button
             type="button"
             class="link"
             onclick={() => c.restartLive()}
@@ -441,7 +509,7 @@
   </div>
 </header>
 
-<main id="main" class="wrap">
+<main id="main" class="wrap" tabindex="-1">
   <h1 class="sr">Argus 検索</h1>
   <div class="sr" role="status" aria-live="polite" data-testid="count">{countText}</div>
   {#if message}<div class="banner" role="status" data-testid="message">{message}</div>{/if}
@@ -522,7 +590,9 @@
   {#if c.hits.length > 0}
     <div class="results-head">
       <h2 class="group-title">
-        結果 {c.hits.length} 件<span class="state">{c.nextCursor ? '続きあり' : ''}</span>
+        結果 {c.hits.length} 件{#if c.shownTotal}<span class="total" data-testid="total">
+            （{c.shownTotal.approximate ? '約 ' : ''}{c.shownTotal.count.toLocaleString('ja-JP')} 件中）
+          </span>{/if}<span class="state">{c.hasMore ? '続きあり' : ''}</span>
       </h2>
       <span class="spacer"></span>
       <button type="button" class="small ghost" data-testid="export-json" onclick={() => void exportAs('json', false)}>
@@ -531,14 +601,25 @@
       <button type="button" class="small ghost" data-testid="export-csv" onclick={() => void exportAs('csv', false)}>
         <Icon name="download" size={14} /> CSV
       </button>
-      {#if c.nextCursor}
+      {#if c.hasMore}
         <button type="button" class="small ghost" onclick={() => void exportAs('csv', true)}>
           残りも読み込んで CSV
         </button>
       {/if}
     </div>
   {/if}
-  <Results {c} showScore={prefs.score} images={prefs.images} {terms} {who} {now} onopen={(e) => (detail = e)} />
+  <!-- REQ results carry no score (v3 §5): the stored preference and the score line stay for S4,
+       which brings scores back; until then every score is null and nothing shows -->
+  <Results
+    {c}
+    showScore={prefs.score}
+    images={prefs.images}
+    {terms}
+    {who}
+    {now}
+    onopen={(e) => (detail = e)}
+    onfresh={showFresh}
+  />
 </main>
 
 {#if showAdvanced && advanced}<Advanced
@@ -577,13 +658,13 @@
     </p>
     <p>
       <code>from:</code> 投稿者 ・ <code>to:</code> 宛先 ・ <code>reply:</code> ・ <code>kind:</code> ・ <code>t:</code>
-      タグ ・ <code>since: until:</code>（今日・昨日・N日前・今週・先週・YYYY-MM-DD、JST）・
+      タグ ・ <code>since: until:</code>（YYYY-MM-DD、JST。今日・昨日・N日前・今週・先週は検索のときに日付へ直します）・
       <code>has:image|video|url</code>
-      ・ <code>site:</code> ・ <code>live:true</code>（リアルタイム）
+      ・ <code>site:</code> ・ <code>sort:relevance</code>（関連度順）
     </p>
     <h3>キー</h3>
     <p>
-      <kbd>/</kbd> 検索欄 ・ <kbd>j</kbd> <kbd>k</kbd> 結果の移動 ・ <kbd>l</kbd> リアルタイム ・ <kbd>?</kbd>
+      <kbd>/</kbd> 検索欄 ・ <kbd>j</kbd> <kbd>k</kbd> 結果の移動 ・ <kbd>l</kbd> 新着を受け取る ・ <kbd>?</kbd>
       このヘルプ ・ <kbd>Esc</kbd> 閉じる
     </p>
     <h3>設定</h3>
@@ -593,9 +674,6 @@
         <select bind:value={prefs.limit} onchange={savePrefs}>
           <option value={20}>20</option><option value={50}>50</option><option value={100}>100</option>
         </select>
-      </label>
-      <label class="switch">
-        <input type="checkbox" bind:checked={prefs.score} onchange={savePrefs} /> スコアを表示
       </label>
       <label class="switch">
         <input type="checkbox" bind:checked={prefs.bom} onchange={savePrefs} /> CSV に BOM を付ける
@@ -616,7 +694,8 @@
       </label>
     </div>
     <p class="state">
-      共有リンクの検索式は URL の # の後ろに入ります。URL
+      検索するたびに、検索式が URL の # の後ろに入ります（アドレスバーの URL
+      がそのまま共有リンクです。開くと検索を実行します）。URL
       としてはサーバに送られませんが、ブラウザの履歴・画面共有・コピーには残ります。 また、入力した式は解析のために（URL
       ではなく POST の本文で）サーバに送られます。
     </p>
@@ -626,8 +705,11 @@
         persist.clearAll();
         saved = [];
         // the images choice survives: clearing must not start loading remote images again
+        const live = c.keepLive;
         prefs = { ...DEFAULT_PREFS, images: prefs.images };
         if (!prefs.images) savePrefs();
+        // the switch is back to its default: the shown search follows it as if it was flipped
+        if (live !== prefs.live) void c.setLive(prefs.live);
         message = '保存データを削除しました。';
       }}
     >

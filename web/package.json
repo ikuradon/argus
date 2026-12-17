@@ -15,6 +15,9 @@
     "lint": "oxlint --deny-warnings . && eslint --max-warnings 0 .",
     "brand": "node scripts/brand.mjs"
   },
+  "dependencies": {
+    "rx-nostr": "3.7.8"
+  },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@eslint/js": "^10.0.1",

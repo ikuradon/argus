@@ -110,6 +110,15 @@ pub fn run(
     )?;
   }
   tracing::info!(phase = "writer_ready", generation = writer.payload().batch);
+  // A weekly step that stopped ingest ends here; then the schedule for the next one.
+  argus_panoptes::weekly_check::ready(root, argus_panoptes::weekly_check_now())?;
+  let mut weekly = match config.weekly_meta_check.filter(|_| !once) {
+    Some(schedule) => Some((
+      schedule,
+      argus_panoptes::weekly_check::load_or_init(root, runtime.now())?,
+    )),
+    None => None,
+  };
   let mut next_spool = 0;
   let mut live_only_batches = 0;
   let mut maintenance_due = Instant::now();
@@ -147,6 +156,19 @@ pub fn run(
     }
     ensure!(!runtime.startup_failed(), "relay startup staging blocked");
     let now = runtime.now();
+    if let Some((schedule, state)) = weekly.as_mut()
+      && argus_panoptes::weekly_check::due(now, config.monthly_night_utc, schedule, state)
+    {
+      // D46: the check needs a stopped store. Stop the normal way at the top of the loop, then the
+      // binary starts itself again and checks before it opens the store.
+      argus_panoptes::weekly_check::request(root, state, now)?;
+      tracing::info!(
+        phase = "weekly_check_requested",
+        generation = writer.payload().batch
+      );
+      shutdown::request_restart();
+      continue;
+    }
     if runtime.writer_held() {
       thread::sleep(IDLE);
       continue;

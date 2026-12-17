@@ -223,13 +223,12 @@ try {
         ([key]) =>
           key.startsWith('argus_serve_live_stage_seconds_total{') ||
           key.startsWith('argus_serve_live_cache_total{') ||
-          key.startsWith('argus_serve_query_compiler_calls_total{') ||
-          key === 'argus_serve_live_date_rebuilds_total'
+          key.startsWith('argus_serve_query_compiler_calls_total{')
       )
       .map(([key, value]) => [key, Number(value) - Number(before[key])])
   );
   if (
-    Object.keys(report.stages).length !== 11 ||
+    Object.keys(report.stages).length !== 10 ||
     Object.values(report.stages).some((value) => !Number.isFinite(value) || value < 0)
   ) {
     throw new Error('missing_stage_sample');

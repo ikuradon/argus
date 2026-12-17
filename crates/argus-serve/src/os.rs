@@ -248,8 +248,13 @@ impl OsBackend {
     size: usize,
     after: Option<&argus_os::SortKey>,
     pit: Option<&Pit>,
+    from: usize,
   ) -> std::result::Result<Page, OsError> {
-    let body = argus_os::search_body(translation, sort, size, after, pit);
+    let mut body = argus_os::search_body(translation, sort, size, after, pit);
+    // `offset:` (bounded by MAX_DEPTH): the first page skips; later pages continue with search_after
+    if from > 0 && after.is_none() {
+      body["from"] = from.into();
+    }
     let index = pit.is_none().then_some(argus_os::mapping::EVENTS_ALIAS);
     let response = self.client.search(index, &body).await?;
     Ok(Page {
@@ -257,6 +262,23 @@ impl OsBackend {
       hits: response.hits,
       pit_id: response.pit_id,
     })
+  }
+
+  /// NIP-45 COUNT: documents of the event alias any of `translations` matches. OpenSearch counts
+  /// what the index holds; hits the selected generation would drop on recheck (expired, deleted,
+  /// not yet published) are included, so the answer is approximate.
+  pub async fn count(
+    &self,
+    translations: &[argus_os::Translation],
+  ) -> std::result::Result<u64, OsError> {
+    let query = serde_json::json!({"bool": {
+      "should": translations.iter().map(|t| t.query.clone()).collect::<Vec<_>>(),
+      "minimum_should_match": 1,
+    }});
+    self
+      .client
+      .count(argus_os::mapping::EVENTS_ALIAS, &query)
+      .await
   }
 
   pub fn dropped(&self, count: usize) {

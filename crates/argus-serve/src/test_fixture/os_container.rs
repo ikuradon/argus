@@ -1788,3 +1788,162 @@ async fn os_live_step_latency() {
     "a live step above 500 ms"
   );
 }
+
+/// A live REQ whose modifier sits in an OR branch (`a OR b live:true`, the form a client types)
+/// is accepted, with limit 0 and with a limit, and delivers posts of either branch
+/// (it was CLOSED `invalid: query value or limit`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_live_or_with_the_modifier_in_a_branch() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  let cases = [
+    ("a", "ラーメン OR うどん live:true", 0),
+    ("b", "ラーメン OR うどん live:true", 20),
+    ("c", "cat OR dog sort:newest live:true", 0),
+  ];
+  for (sub, q, limit) in cases {
+    ws.send(Message::text(
+      json!(["REQ", sub, {"search": q, "limit": limit}]).to_string(),
+    ))
+    .await
+    .unwrap();
+  }
+  let replies = collect(&mut ws, LONG, |seen| {
+    cases.iter().all(|(sub, _, _)| ended(seen.get(*sub)))
+  })
+  .await;
+  for (sub, q, _) in cases {
+    assert_eq!(replies[sub], vec![json!(["EOSE", sub])], "{q}");
+  }
+  let events = vec![
+    (event("今日はラーメン", 1, 1_700_000_001, &[]), 2),
+    (event("うどんを食べた", 1, 1_700_000_002, &[]), 3),
+    (event("そばにした", 1, 1_700_000_003, &[]), 4),
+    (event("a dog walks", 1, 1_700_000_004, &[]), 5),
+  ];
+  fixture.publish(2, &events).await;
+  fixture.delivered(2).await;
+  let live = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  let got = |sub: &str| -> BTreeSet<EventId> { ids(&live[sub]).into_iter().collect() };
+  let want =
+    |which: &[usize]| -> BTreeSet<EventId> { which.iter().map(|&i| events[i].0.id).collect() };
+  assert_eq!(got("a"), want(&[0, 1]));
+  assert_eq!(got("b"), want(&[0, 1]));
+  assert_eq!(got("c"), want(&[3]));
+}
+
+/// v3 phase 4: `offset:` skips that many results of the order (from/size on the first page, then
+/// search_after), and NIP-45 COUNT is OpenSearch's `_count` of the translated filters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_offset_pages_and_count() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let events: Vec<_> = (0..6u64)
+    .map(|n| {
+      let text = format!("ページ送り page {}", "x".repeat(n as usize + 1));
+      (event(&text, 1, 1_700_000_100 + n, &[]), 2 + n)
+    })
+    .collect();
+  fixture.mirrored(2, &events).await;
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  let mut page = async |sub: &str, q: &str, limit: u64| -> Vec<EventId> {
+    ws.send(Message::text(
+      json!(["REQ", sub, {"search": q, "limit": limit}]).to_string(),
+    ))
+    .await
+    .unwrap();
+    // a one-shot REQ ends with EOSE and then CLOSED: wait for both, the ids are reused
+    let replies = collect(&mut ws, LONG, |seen| {
+      seen
+        .get(sub)
+        .is_some_and(|m| m.iter().any(|m| m[0] == "CLOSED"))
+    })
+    .await;
+    ids(&replies[sub])
+  };
+  for order in ["sort:newest", "sort:relevance"] {
+    let all = page("all", &format!("page {order}"), 6).await;
+    assert_eq!(all.len(), 6, "{order}");
+    assert_eq!(
+      page("p2", &format!("page {order} offset:2"), 2).await,
+      all[2..4],
+      "{order}"
+    );
+    assert_eq!(
+      page("p5", &format!("page {order} offset:5"), 20).await,
+      all[5..],
+      "{order}"
+    );
+  }
+  for (sub, filters, want) in [
+    ("all", json!([{"search": "page"}]), 6),
+    ("kind", json!([{"search": "page", "kinds": [0]}]), 0),
+    (
+      "union",
+      json!([{"search": "page", "since": 1_700_000_104}, {"search": "ページ送り"}]),
+      6,
+    ),
+    (
+      "since",
+      json!([{"search": "page", "since": 1_700_000_104}]),
+      2,
+    ),
+  ] {
+    let mut frame = vec![json!("COUNT"), json!(sub)];
+    frame.extend(filters.as_array().unwrap().iter().cloned());
+    ws.send(Message::text(json!(frame).to_string()))
+      .await
+      .unwrap();
+    let reply = collect(&mut ws, LONG, |seen| seen.contains_key(sub)).await;
+    assert_eq!(
+      reply[sub],
+      vec![json!(["COUNT", sub, {"count": want, "approximate": true}])],
+      "{sub}"
+    );
+  }
+  // HTTP takes a NIP-01 filter (v3 §5): the wire conditions are pushed down and rechecked, and
+  // the cursor is bound to them
+  for sort in ["sort:newest", "sort:relevance"] {
+    let filter = json!({"search": format!("page {sort}"), "since": 1_700_000_102, "limit": 2});
+    let (status, first) = os_page(fixture.gate.addr, json!({"filter": filter})).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["hits"].as_array().unwrap().len(), 2, "{sort}");
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let (status, second) = os_page(
+      fixture.gate.addr,
+      json!({"filter": filter, "cursor": cursor}),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    let mut seen: Vec<u64> = [&first, &second]
+      .iter()
+      .flat_map(|page| page["hits"].as_array().unwrap().clone())
+      .map(|hit| hit["event"]["created_at"].as_u64().unwrap())
+      .collect();
+    seen.sort_unstable();
+    assert_eq!(
+      seen,
+      [1_700_000_102, 1_700_000_103, 1_700_000_104, 1_700_000_105],
+      "{sort}"
+    );
+    let (status, other) = os_page(
+      fixture.gate.addr,
+      json!({"filter": {"search": format!("page {sort}"), "limit": 2}, "cursor": cursor}),
+    )
+    .await;
+    assert_eq!(
+      (status, &other["code"]),
+      (400, &json!("invalid_cursor")),
+      "{other}"
+    );
+  }
+  let (_, none) = os_page(
+    fixture.gate.addr,
+    json!({"filter": {"search": "page", "kinds": [0]}}),
+  )
+  .await;
+  assert_eq!(none["hits"], json!([]), "{none}");
+}

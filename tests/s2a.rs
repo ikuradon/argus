@@ -3127,3 +3127,180 @@ fn meta_migrate_keeps_the_lock_through_its_check() {
     );
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The weekly stopped-store check run by ingest itself (D46): a graceful
+// stop, a fresh process image, the check before the open, then the normal start.
+// ---------------------------------------------------------------------------------------------
+
+impl Env {
+  /// Schedule the weekly check in a window that is open now, after the store was created without
+  /// one. Waits for the next hour when this one has less than a minute left.
+  fn schedule_weekly_check_now(&self) {
+    let unix = || {
+      SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+    };
+    if 3600 - unix() % 3600 < 60 {
+      thread::sleep(Duration::from_secs(3600 - unix() % 3600 + 1));
+    }
+    let now = unix();
+    let day = now / 86_400;
+    let hour = now % 86_400 / 3600;
+    let weekday = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][((day + 4) % 7) as usize];
+    let mut config = fs::OpenOptions::new()
+      .append(true)
+      .open(&self.config)
+      .unwrap();
+    write!(
+      config,
+      "monthly_night_utc = [{hour}, {}]\n[weekly_meta_check]\nweekday_utc = \"{weekday}\"\n\
+       start_delay_seconds = 0\nmargin_seconds = 0\n",
+      hour + 1
+    )
+    .unwrap();
+  }
+
+  fn weekly_state(&self) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(self.data.join("weekly-check.json")).unwrap()).unwrap()
+  }
+}
+
+fn metrics_address(logs: &[serde_json::Value]) -> std::net::SocketAddr {
+  logs
+    .iter()
+    .rev()
+    .find(|line| line["fields"]["message"] == "ingest metrics listening")
+    .and_then(|line| line["fields"]["bound"].as_str())
+    .expect("the metrics listener logged its address")
+    .parse()
+    .unwrap()
+}
+
+fn scrape(address: std::net::SocketAddr) -> String {
+  use std::io::Read;
+  let mut stream = std::net::TcpStream::connect(address).unwrap();
+  write!(stream, "GET /metrics HTTP/1.0\r\n\r\n").unwrap();
+  let mut response = String::new();
+  stream.read_to_string(&mut response).unwrap();
+  response
+}
+
+#[test]
+fn the_weekly_check_stops_ingest_checks_the_stopped_store_and_starts_it_again() {
+  let env = Env::new("");
+  env.cleanly_closed(3);
+  env.schedule_weekly_check_now();
+  let mut ingest = env.spawn(
+    "weekly",
+    &["ingest", "--metrics-listen", "127.0.0.1:0"],
+    &[],
+  );
+  wait_until(|| phases(&ingest.logs(), "writer_ready").len() == 2);
+  let logs = ingest.logs();
+  // The running ingest stopped the normal way, then the new process checked before it opened.
+  let order = [
+    "weekly_check_requested",
+    "shutdown_started",
+    "meta_close_finished",
+    "shutdown_finished",
+    "weekly_check_restart",
+    "weekly_check_started",
+    "meta_check_started",
+    "meta_check_finished",
+    "weekly_check_finished",
+    "meta_validate_skipped",
+  ];
+  // Each phase after the previous one (the first start also logged some of them).
+  let mut from = position(&logs, "writer_ready");
+  for name in order {
+    from += 1
+      + logs[from + 1..]
+        .iter()
+        .position(|line| line["fields"]["phase"] == name)
+        .unwrap_or_else(|| panic!("{name} after index {from} in {logs:?}"));
+  }
+  assert_eq!(phases(&logs, "meta_check_finished")[0]["result"], "success");
+  assert_eq!(
+    phases(&logs, "weekly_check_finished")[0]["result"],
+    "success"
+  );
+  // The check passed on the file the stop closed: the start after it is the fast one.
+  let skipped = phases(&logs, "meta_validate_skipped");
+  assert_eq!(skipped.len(), 2, "{logs:?}");
+  assert_eq!(skipped[1]["reason"], CLEAN_CLOSE);
+  // `writer_ready` is logged just before the step is marked over.
+  wait_until(|| env.weekly_state()["in_progress"] == false);
+  let state = env.weekly_state();
+  assert_eq!(state["runs"], 1);
+  assert_eq!(state["failures"], 0);
+  assert_eq!(state["last_result"], true);
+  assert_eq!(state["in_progress"], false);
+  assert_eq!(state["requested"], false);
+
+  // Once per window: still inside it, it does not stop again.
+  thread::sleep(Duration::from_secs(2));
+  assert_eq!(phases(&ingest.logs(), "weekly_check_requested").len(), 1);
+  let response = scrape(metrics_address(&ingest.logs()));
+  assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+  for line in [
+    "argus_maintenance_meta_check_runs_total 1",
+    "argus_maintenance_meta_check_last_result 1",
+    "argus_maintenance_meta_check_in_progress 0",
+    "argus_ingest_safe_mode 0",
+  ] {
+    assert!(
+      response.contains(&format!("\n{line}\n")),
+      "{line}: {response}"
+    );
+  }
+  assert!(response.contains("\nargus_ingest_metrics_file_mtime_seconds "));
+
+  // A stop signal ends the process: no restart.
+  ingest.signal(libc::SIGTERM);
+  assert_eq!(ingest.wait_exit(Duration::from_secs(30)).code(), Some(0));
+  assert_eq!(phases(&ingest.logs(), "weekly_check_restart").len(), 1);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_weekly_check_cut_short_is_a_failure_and_the_next_start_takes_the_full_path() {
+  let env = Env::new("");
+  env.cleanly_closed(3);
+  env.schedule_weekly_check_now();
+  let (gate, _never) = env.gate_vars("meta_check_copied");
+  let mut ingest = env.spawn("cut", &["ingest"], &[("ARGUS_TEST_GATE", &gate)]);
+  wait_until(|| ingest.phase("meta_check_copied").is_some());
+  // The check of the stopped store is running in the new process; a kill ends it.
+  ingest.child.0.kill().unwrap();
+  ingest.child.0.wait().unwrap();
+  let state = env.weekly_state();
+  assert_eq!(state["checking"], true);
+  assert_eq!(state["in_progress"], true);
+
+  let mut again = env.spawn("again", &["ingest"], &[]);
+  wait_until(|| again.phase("writer_ready").is_some());
+  let logs = again.logs();
+  let finished = phases(&logs, "weekly_check_finished");
+  assert_eq!(finished.len(), 1, "{logs:?}");
+  assert_eq!(finished[0]["result"], "failed");
+  assert_eq!(finished[0]["reason"], "interrupted");
+  // Not repeated: no new check, and the failed marker of the cut check sends the open to the copy.
+  assert!(phases(&logs, "meta_check_started").is_empty());
+  assert_eq!(
+    phases(&logs, "meta_validate_fallback")[0]["reason"],
+    "check_failed"
+  );
+  wait_until(|| env.weekly_state()["in_progress"] == false);
+  let state = env.weekly_state();
+  assert_eq!(state["runs"], 1);
+  assert_eq!(state["failures"], 1);
+  assert_eq!(state["last_result"], false);
+  assert_eq!(state["in_progress"], false);
+  thread::sleep(Duration::from_secs(2));
+  assert!(phases(&again.logs(), "weekly_check_requested").is_empty());
+  again.signal(libc::SIGTERM);
+  assert_eq!(again.wait_exit(Duration::from_secs(30)).code(), Some(0));
+}

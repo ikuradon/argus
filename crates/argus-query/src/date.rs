@@ -1,98 +1,80 @@
 use std::fmt;
 
-use serde::Serialize;
-use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
+use serde::{Serialize, Serializer};
+use time::{Date, Month, UtcOffset};
 
 const JST_SECONDS: i32 = 9 * 60 * 60;
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum RelativeDate {
-  Iso { year: u16, month: u8, day: u8 },
-  DaysAgo(u16),
-  ThisWeek,
-  LastWeek,
+/// A `since:` / `until:` value: one JST calendar day, `YYYY-MM-DD`. Grammar 3 has no relative
+/// words (`今日`, `N日前`, ...): a client turns them into a day before it sends the query, so the
+/// meaning of a query never depends on when it is evaluated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Day {
+  pub year: u16,
+  pub month: u8,
+  pub day: u8,
 }
 
-impl RelativeDate {
-  pub fn bounds(self, now: u64) -> Option<(i64, i64)> {
+impl Day {
+  /// The first and the last second of the day in JST (unix seconds, inclusive).
+  pub fn bounds(self) -> Option<(i64, i64)> {
     let jst = UtcOffset::from_whole_seconds(JST_SECONDS).ok()?;
-    let (first, days) = match self {
-      Self::Iso { year, month, day } => (
-        Date::from_calendar_date(year.into(), Month::try_from(month).ok()?, day).ok()?,
-        1,
-      ),
-      _ => {
-        let current = OffsetDateTime::from_unix_timestamp(i64::try_from(now).ok()?)
-          .ok()?
-          .checked_to_offset(jst)?
-          .date();
-        let monday = i64::from(current.weekday().number_days_from_monday());
-        let (offset, length) = match self {
-          Self::DaysAgo(count) => (i64::from(count), 1),
-          Self::ThisWeek => (monday, 7),
-          Self::LastWeek => (monday + 7, 7),
-          Self::Iso { .. } => unreachable!(),
-        };
-        (current.checked_sub(Duration::days(offset))?, length)
-      }
-    };
-    let start = first.midnight().assume_offset(jst).unix_timestamp();
-    let end = start.checked_add(days * 86_400 - 1)?;
-    Some((start, end))
+    let date = Date::from_calendar_date(
+      self.year.into(),
+      Month::try_from(self.month).ok()?,
+      self.day,
+    )
+    .ok()?;
+    let start = date.midnight().assume_offset(jst).unix_timestamp();
+    Some((start, start.checked_add(86_399)?))
   }
 }
 
-impl fmt::Display for RelativeDate {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Iso { year, month, day } => write!(f, "{year:04}-{month:02}-{day:02}"),
-      Self::DaysAgo(0) => f.write_str("今日"),
-      Self::DaysAgo(1) => f.write_str("昨日"),
-      Self::DaysAgo(n) => write!(f, "{n}日前"),
-      Self::ThisWeek => f.write_str("今週"),
-      Self::LastWeek => f.write_str("先週"),
+/// The AST keeps the grammar-2 shape: `{"type":"iso","value":{"year":…,"month":…,"day":…}}`.
+impl Serialize for Day {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+    enum Wire {
+      Iso { year: u16, month: u8, day: u8 },
     }
+    Wire::Iso {
+      year: self.year,
+      month: self.month,
+      day: self.day,
+    }
+    .serialize(serializer)
   }
 }
 
-impl std::str::FromStr for RelativeDate {
+impl fmt::Display for Day {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+  }
+}
+
+impl std::str::FromStr for Day {
   type Err = ();
 
   fn from_str(value: &str) -> Result<Self, ()> {
-    match value {
-      "今日" => Ok(Self::DaysAgo(0)),
-      "昨日" => Ok(Self::DaysAgo(1)),
-      "今週" => Ok(Self::ThisWeek),
-      "先週" => Ok(Self::LastWeek),
-      _ => {
-        if let Some(days) = value.strip_suffix("日前") {
-          if days.is_empty() || !days.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(());
-          }
-          let n: u16 = days.parse().map_err(|_| ())?;
-          return (n <= 3_650).then_some(Self::DaysAgo(n)).ok_or(());
-        }
-        let bytes = value.as_bytes();
-        if bytes.len() != 10
-          || bytes[4] != b'-'
-          || bytes[7] != b'-'
-          || !bytes
-            .iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-        {
-          return Err(());
-        }
-        let iso = Self::Iso {
-          year: value[..4].parse().map_err(|_| ())?,
-          month: value[5..7].parse().map_err(|_| ())?,
-          day: value[8..].parse().map_err(|_| ())?,
-        };
-        iso.bounds(0).ok_or(())?;
-        Ok(iso)
-      }
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+      || bytes[4] != b'-'
+      || bytes[7] != b'-'
+      || !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+      return Err(());
     }
+    let day = Self {
+      year: value[..4].parse().map_err(|_| ())?,
+      month: value[5..7].parse().map_err(|_| ())?,
+      day: value[8..].parse().map_err(|_| ())?,
+    };
+    day.bounds().ok_or(())?;
+    Ok(day)
   }
 }
 
@@ -101,32 +83,22 @@ mod tests {
   use super::*;
 
   #[test]
-  fn jst_midnight_monday_and_leap_day_are_inclusive() {
-    let today = RelativeDate::DaysAgo(0);
-    let sunday = "2024-03-03"
-      .parse::<RelativeDate>()
-      .unwrap()
-      .bounds(0)
-      .unwrap();
-    let sunday_end = sunday.1 as u64;
-    assert_eq!(today.bounds(sunday_end), Some(sunday));
-    let monday = today.bounds(sunday_end + 1).unwrap();
-    assert_eq!(monday.0 as u64, sunday_end + 1);
-    assert_eq!(monday.1 - monday.0, 86_399);
+  fn jst_days_are_inclusive_and_leap_days_exist() {
+    let leap = "2024-02-29".parse::<Day>().unwrap().bounds().unwrap();
+    // 2024-02-29 00:00 JST = 2024-02-28 15:00 UTC
+    assert_eq!(leap.0, 1_709_132_400);
+    assert_eq!(leap.1 - leap.0, 86_399);
+    let next = "2024-03-01".parse::<Day>().unwrap().bounds().unwrap();
+    assert_eq!(next.0, leap.1 + 1);
+    assert!("2023-02-29".parse::<Day>().is_err());
+    assert!("2024-13-01".parse::<Day>().is_err());
+    assert!("2024-1-01".parse::<Day>().is_err());
+    for removed in ["今日", "昨日", "3日前", "今週", "先週"] {
+      assert!(removed.parse::<Day>().is_err(), "{removed}");
+    }
     assert_eq!(
-      RelativeDate::ThisWeek.bounds(sunday_end + 1).unwrap().0,
-      monday.0
+      serde_json::to_value("2024-02-29".parse::<Day>().unwrap()).unwrap(),
+      serde_json::json!({"type": "iso", "value": {"year": 2024, "month": 2, "day": 29}})
     );
-    assert_eq!(
-      RelativeDate::LastWeek.bounds(sunday_end + 1).unwrap().1,
-      sunday.1
-    );
-    assert_eq!(
-      RelativeDate::DaysAgo(3).bounds(sunday_end),
-      "2024-02-29".parse::<RelativeDate>().unwrap().bounds(0)
-    );
-    assert!(RelativeDate::DaysAgo(0).bounds(u64::MAX).is_none());
-    assert!("3650日前".parse::<RelativeDate>().is_ok());
-    assert!("3651日前".parse::<RelativeDate>().is_err());
   }
 }

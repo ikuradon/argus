@@ -469,6 +469,30 @@ impl Client {
     items.iter().map(bulk_item).collect()
   }
 
+  /// `_count` of the documents `query` matches in `index`. Failed shards are [`Error::Incomplete`].
+  pub async fn count(&self, index: &str, query: &Value) -> Result<u64, Error> {
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_count"),
+        Some(Body::Json(serde_json::json!({ "query": query }))),
+      )
+      .await?;
+    // `_count` has no `timed_out`; a failed shard would undercount
+    if response
+      .pointer("/_shards/failed")
+      .and_then(Value::as_u64)
+      .unwrap_or(0)
+      > 0
+    {
+      return Err(Error::Incomplete);
+    }
+    response
+      .get("count")
+      .and_then(Value::as_u64)
+      .ok_or(Error::Decode)
+  }
+
   /// `_search` with `allow_partial_search_results=false`. `index` is None for a PIT body.
   /// `timed_out` or failed shards are [`Error::Incomplete`].
   pub async fn search(&self, index: Option<&str>, body: &Value) -> Result<SearchResponse, Error> {

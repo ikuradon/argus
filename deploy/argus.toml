@@ -14,6 +14,13 @@ shutdown_seconds = 45
 # request (kind 5) is limited only by this value.
 absolute_input_bytes = 1310720
 
+# The weekly stopped-store check (D46): ingest stops itself at the start of the night window on
+# this UTC weekday (Sunday 17:05 UTC = Monday 02:05 JST), checks the stopped store and starts again.
+[weekly_meta_check]
+weekday_utc = "sun"
+start_delay_seconds = 300
+margin_seconds = 5400
+
 [size_limits]
 content_bytes = 65536
 event_bytes = 262144
@@ -22,7 +29,12 @@ event_bytes = 262144
 # Example addresses: match ARGUS_SERVE_BACKEND_IP and the fixed Traefik IP on the site backend bridge (ARGUS_BACKEND_NETWORK).
 listen = "10.88.0.3:8080"
 ws_listen = "10.88.0.3:8081"
-metrics_listen = "127.0.0.1:9090"
+# The monitoring network only: match ARGUS_SERVE_METRICS_IP (deploy/compose.yaml).
+metrics_listen = "10.88.3.3:9090"
+# NIP-05 never connects to these, on top of the reserved and private ranges it always refuses:
+# every public address of the host itself and the organisation's own public prefixes. Compose sets
+# ARGUS_NIP05_DENY_CIDRS from .env, which replaces this list.
+nip05_deny_cidrs = []
 trusted_proxies = ["10.88.0.2/32"]
 requests_per_minute = 120
 request_burst = 30
@@ -30,7 +42,7 @@ http_connections = 512
 http_connections_per_ip = 64
 ws_connections = 4096
 ws_connections_per_ip = 64
-max_total_subscriptions = 1024
+max_total_subscriptions = 4096
 max_subscriptions_per_ip = 512
 socket_buffer_bytes = 65536
 # Bounded graceful serve stop (below the 30 s stop_grace_period).

@@ -52,8 +52,8 @@ groups:
       - alert: ArgusIngestStopped
         expr: |
           (
-            (time() - node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom"} > 180)
-            or absent(node_textfile_mtime_seconds{job="argus-ingest",file="/run/argus-metrics/ingest.prom"})
+            (time() - argus_ingest_metrics_file_mtime_seconds{job="argus-ingest"} > 180)
+            or absent(argus_ingest_metrics_file_mtime_seconds{job="argus-ingest"})
             or (up{job="argus-ingest"} == 0)
           )
           unless on() (
@@ -62,7 +62,7 @@ groups:
           )
         for: 2m
         annotations:
-          summary: Argus ingest has stopped updating metrics or the collector is unavailable
+          summary: Argus ingest has stopped updating metrics or its metrics endpoint is unreachable
       - alert: ArgusPublic5xx
         expr: |
           sum(increase(traefik_router_requests_total{router=~"argus-(http|ws)@file",code=~"5.."}[5m])) >= 5
@@ -118,13 +118,12 @@ groups:
         annotations:
           summary: The weekly Argus stopped-store metadata check failed or ingest did not restart; see the runbook before the next upgrade
       - alert: ArgusMaintenanceMetaCheckMissed
-        # Stale, or the series is absent: the timer never ran, or a reboot cleared /run and the boot
-        # restore (argus-meta-check-metrics.service) did not bring it back.
+        # Stale, or the series is absent: ingest is not scraped (ArgusIngestStopped tells), or it has
+        # no weekly_meta_check schedule (argus.toml) and so no weekly-check.json.
         expr: |
           (time() - argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest"} > 691200)
           or absent(argus_maintenance_meta_check_last_success_timestamp_seconds{job="argus-ingest"})
-        # A day of grace: an install that has not run its first step yet, or a boot restore that is a
-        # little late, is not a missed week.
+        # A day of grace: a short outage of the scrape is not a missed week.
         for: 1d
         annotations:
           summary: No weekly Argus stopped-store metadata check has succeeded for over eight days, or its metric is missing
@@ -142,8 +141,9 @@ groups:
         annotations:
           summary: The newest complete Argus metadata export is older than 36 hours
       - alert: ArgusR2MetaExportStale
-        # Written by the host job that copies the exports to R2 (deploy/maintenance/r2-meta-export.sh)
-        # after a run that succeeded, into /run: absent when it never did, or not since a reboot.
+        # Written by the job that copies the exports to R2 (deploy/maintenance/r2-meta-export.sh, D49)
+        # after a run that succeeded: absent when it never did. Load this rule only together with
+        # the job and a way for its metric to reach the scrape (docs/production.md).
         # `for` is the day of grace of the absent arm, so the age arm starts at one day and pages at
         # an age of two.
         expr: |

@@ -14,11 +14,27 @@ use std::{
 };
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+static RESTART: AtomicBool = AtomicBool::new(false);
 static OPENING: Mutex<bool> = Mutex::new(false);
 
 /// Ask the process to shut down. Safe to call from a signal handler.
 pub fn request() {
+  SIGNALLED.store(true, Ordering::SeqCst);
   REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Ask the process to shut down the normal, graceful way and then start again in place (the weekly
+/// stopped-store check, D46). The same bound applies to the stop.
+pub fn request_restart() {
+  RESTART.store(true, Ordering::SeqCst);
+  REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// The stop was a restart request and no stop signal came as well: a signal always wins, so a
+/// `docker stop` during the weekly step ends the process instead of starting it again.
+pub fn restart_requested() -> bool {
+  RESTART.load(Ordering::SeqCst) && !SIGNALLED.load(Ordering::SeqCst)
 }
 
 pub fn requested() -> bool {

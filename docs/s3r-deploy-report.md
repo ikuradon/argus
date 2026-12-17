@@ -17,8 +17,8 @@
   [静的設定例](../deploy/traefik-static.example.yaml) と
   [backend transport](../deploy/traefik-dynamic.yaml) も同梱。
 - [Argus 設定例](../deploy/argus.toml) は yabu.me の relay を `req_limit=500`、
-  REQ 枠 2 回/秒で使用する。[firewall](../deploy/serve-firewall.sh) は固定 IP の
-  backend ACL と NIP-05 の egress 制限を追加する。
+  REQ 枠 2 回/秒で使用する。当時の firewall（`deploy/serve-firewall.sh`、のちに削除。今の構成は
+  [production.md](production.md)）は固定 IP の backend ACL と NIP-05 の egress 制限を追加した。
 - [runbook](runbook.md) は非公開計測・夜間 backfill・緊急閉鎖・復旧・旧資産の
   停止まで。[Alloy 案](../deploy/alloy/README.md) に scrape と Mimir の
   [アラート規則](../deploy/alloy/alerts.yaml) を用意した。

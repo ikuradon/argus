@@ -12,13 +12,28 @@ const BY_CODE: Record<string, Shown> = {
   invalid_value: { title: '検索式の値または上限（256文字・1,024バイト・演算子5個）に誤りがあります。', retry: 'none' },
   positive_required: { title: '検索語、または肯定の条件が必要です。', retry: 'none' },
   invalid_live_placement: {
-    title: 'リアルタイムの指定は、式の直下に1つだけ置けます（OR の枝や否定の中は不可）。',
+    title: 'リアルタイムの指定は式全体に1つだけです（否定の中や、OR の枝に単独では置けません）。',
+    retry: 'none'
+  },
+  invalid_date: {
+    title: '期間（since: / until:）は YYYY-MM-DD の日付（JST）か、今日・昨日・N日前・今週・先週で指定してください。',
+    retry: 'none'
+  },
+  invalid_offset_placement: {
+    title: 'ページの指定（offset:）は式全体に1つだけです（否定の中や、OR の枝に単独では置けません）。',
+    retry: 'none'
+  },
+  offset_requires_websocket: {
+    title: 'ページの指定（offset:）は関連度順の検索では使えません。',
     retry: 'none'
   },
   invalid_live_value: { title: 'リアルタイムの値は true か false です。', retry: 'none' },
-  invalid_mode_placement: { title: 'mode の指定は、式の直下に1つだけ置けます。', retry: 'none' },
+  invalid_mode_placement: {
+    title: 'mode の指定は式全体に1つだけです（否定の中や、OR の枝に単独では置けません）。',
+    retry: 'none'
+  },
   invalid_sort_placement: {
-    title: '並び順（sort:）の指定は、式の直下に1つだけ置けます（OR の枝や否定の中は不可）。',
+    title: '並び順（sort:）の指定は式全体に1つだけです（否定の中や、OR の枝に単独では置けません）。',
     retry: 'none'
   },
   unsupported_has_zap: { title: 'has:zap はまだ使えません。', retry: 'none' },

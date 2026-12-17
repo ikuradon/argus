@@ -1,48 +1,41 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Controller } from '../src/lib/controller.svelte';
+import { Controller, MAX_LIST } from '../src/lib/controller.svelte';
 import { RateGate } from '../src/lib/ratelimit';
-import type { Socket } from '../src/lib/relay';
 import type { Expr } from '../src/lib/types';
+import { answer, ev, fakeSockets, relaySockets, type FakeWS } from './fakews';
 
 const w = (value: string): Expr => ({ type: 'predicate', predicate: { type: 'word', value } });
+const rel = (e: Expr): Expr => ({
+  type: 'and',
+  children: [e, { type: 'predicate', predicate: { type: 'sort', value: 'relevance' } }]
+});
+// Relevance order runs over one-shot REQ pages (v3 §5); newest order over the REQ timeline.
 const ASTS: Record<string, Expr> = {
-  猫: w('猫'),
-  犬: w('犬'),
-  'a OR b': { type: 'or', children: [w('a'), w('b')] },
-  '(a OR b) live:true': {
+  猫: rel(w('猫')),
+  犬: rel(w('犬')),
+  '猫 sort:relevance': rel(w('猫')),
+  '犬 sort:relevance': rel(w('犬')),
+  '猫 offset:990': {
     type: 'and',
     children: [
-      { type: 'or', children: [w('a'), w('b')] },
-      { type: 'predicate', predicate: { type: 'live', value: true } }
+      w('猫'),
+      { type: 'predicate', predicate: { type: 'sort', value: 'relevance' } },
+      { type: 'predicate', predicate: { type: 'offset', value: 990 } }
+    ]
+  },
+  'a OR b': { type: 'or', children: [w('a'), w('b')] },
+  '猫 offset:5': {
+    type: 'and',
+    children: [w('猫'), { type: 'predicate', predicate: { type: 'offset', value: 5 } }]
+  },
+  'a OR b live:false': {
+    type: 'or',
+    children: [
+      w('a'),
+      { type: 'and', children: [w('b'), { type: 'predicate', predicate: { type: 'live', value: false } }] }
     ]
   }
 };
-const ev = (n: number) => ({
-  id: n.toString(16).padStart(64, '0'),
-  pubkey: 'a'.repeat(64),
-  created_at: 1000 + n,
-  kind: 1,
-  tags: [],
-  content: `c${n}`,
-  sig: 'b'.repeat(128)
-});
-const hit = (n: number) => ({ event: ev(n), score: n });
-const gen = { store_id: 's', batch: 1 };
-
-class FakeSocket implements Socket {
-  sent: unknown[] = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((d: string) => void) | null = null;
-  onclose: ((c: number) => void) | null = null;
-  onerror: (() => void) | null = null;
-  send(d: string) {
-    this.sent.push(JSON.parse(d));
-  }
-  close() {}
-  recv(...m: unknown[]) {
-    this.onmessage?.(JSON.stringify(m));
-  }
-}
 
 type Handler = (url: string, body: Record<string, unknown>, signal: AbortSignal) => Promise<Response> | Response;
 let calls: { url: string; body: Record<string, unknown> }[] = [];
@@ -50,14 +43,18 @@ let handler: Handler;
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
-function make(sockets: FakeSocket[] = []) {
+function make(sockets: FakeWS[] = []) {
+  const fake = fakeSockets();
   const c = new Controller({
     gate: new RateGate(1000, 1000, undefined, null),
-    factory: () => {
-      const s = new FakeSocket();
-      sockets.push(s);
-      return s;
+    websocketCtor: class extends fake.ctor {
+      constructor(url: string) {
+        super(url);
+        sockets.push(fake.sockets.at(-1) as FakeWS);
+      }
     },
+    // the COUNT socket is its own: the tests play the REQ socket only
+    countWebsocketCtor: fakeSockets().ctor,
     wsUrl: () => 'ws://x/'
   });
   c.limitation = {
@@ -73,16 +70,39 @@ function make(sockets: FakeSocket[] = []) {
   return c;
 }
 
+/** A controller whose relay answers every REQ through `respond` (see relaySockets). */
+function makeRelay(respond: Parameters<typeof relaySockets>[0]) {
+  const relay = relaySockets(respond);
+  const c = new Controller({
+    gate: new RateGate(1000, 1000, undefined, null),
+    websocketCtor: relay.ctor,
+    countWebsocketCtor: fakeSockets().ctor,
+    wsUrl: () => 'ws://x/'
+  });
+  c.limitation = {
+    max_limit: 100,
+    default_limit: 20,
+    max_subscriptions: 8,
+    max_subid_length: 64,
+    max_message_length: 65536,
+    search_live_opt_in: true,
+    search_live_access: 'anyone',
+    ws_max_lifetime: 3600
+  };
+  return { c, requests: relay.requests, sockets: relay.sockets };
+}
+
 beforeEach(() => {
   calls = [];
   handler = (url, body) => {
     if (url === '/api/query/parse') {
       const ast = ASTS[body.q as string];
       return ast
-        ? json(200, { grammar_version: 2, ast, canonical: body.q, warnings: [] })
+        ? json(200, { grammar_version: 3, ast, canonical: body.q, warnings: [] })
         : json(400, { code: 'syntax', message: 'x', span: { start: 0, end: 1 } });
     }
-    return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
+    // searches never use HTTP (v3 §5)
+    return json(404, { code: 'not_found' });
   };
   vi.stubGlobal('location', { protocol: 'http:', host: 'x' });
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -98,209 +118,680 @@ afterEach(() => {
 
 describe('search version (T8b)', () => {
   it('a slow older search can never overwrite a newer one', async () => {
-    let release: (r: Response) => void = () => {};
-    handler = (url, body) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS[body.q as string], canonical: body.q, warnings: [] });
-      if (body.q === '猫')
-        return new Promise<Response>((r) => {
-          release = r;
-        });
-      return json(200, { hits: [hit(2)], next_cursor: null, generation: gen });
-    };
-    const c = make();
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const { c, requests } = makeRelay(async (f, id) => {
+      if (String(f.search).startsWith('猫')) {
+        await held;
+        return answer(id, [ev(1)]);
+      }
+      return answer(id, [ev(2)]);
+    });
     c.input = '猫';
     const slow = c.search();
-    await vi.waitFor(() => expect(calls.some((x) => x.url === '/api/search')).toBe(true));
+    await vi.waitFor(() => expect(requests.length).toBe(1));
     c.input = '犬';
     await c.search();
-    release(json(200, { hits: [hit(1)], next_cursor: null, generation: gen }));
+    release();
     await slow;
-    expect(c.hits.map((h) => h.event.id)).toEqual([hit(2).event.id]);
-    expect(c.executedQuery).toBe('犬');
+    expect(c.hits.map((h) => h.event.id)).toEqual([ev(2).id]);
+    expect(c.executedQuery).toBe('犬 sort:relevance');
+    expect(calls.some((x) => x.url === '/api/search')).toBe(false);
+    c.dispose();
   });
+});
 
-  it('HTTP never carries live; a root OR keeps its parentheses on the WS side', async () => {
-    const sockets: FakeSocket[] = [];
-    const c = make(sockets);
-    c.input = 'a OR b';
+describe('relative date words (grammar 3, v3 §3)', () => {
+  const day = (type: 'since' | 'until', date: string): Expr => {
+    const [year, month, d] = date.split('-').map(Number) as [number, number, number];
+    return { type: 'predicate', predicate: { type, value: { type: 'iso', value: { year, month, day: d } } } };
+  };
+  it('are resolved to JST days before parsing, and the box shows what ran', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2024, 2, 3, 15, 0, 0)); // Monday 2024-03-04 00:00 JST
+    handler = (url, body) => {
+      if (url === '/api/query/parse') {
+        if (/今|日前|週/.test(body.q as string)) return json(400, { code: 'invalid_date', message: 'x' });
+        const ast = rel({ type: 'and', children: [w('猫'), day('since', '2024-02-26'), day('until', '2024-03-03')] });
+        return json(200, { grammar_version: 3, ast, canonical: body.q, warnings: [] });
+      }
+      return json(404, { code: 'not_found' });
+    };
+    const { c, requests } = makeRelay((_f, id) => answer(id, [ev(1)]));
+    c.setInput('猫 since:先週 until:昨日 sort:relevance');
     await c.search();
-    expect(calls.at(-1)?.body.q).toBe('a OR b');
-    await c.setLive(true);
-    expect(c.input).toBe('(a OR b) live:true');
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    expect((s.sent[0] as unknown[])[2]).toMatchObject({ search: '(a OR b) live:true', limit: 0 });
-    for (const call of calls.filter((x) => x.url === '/api/search'))
-      expect(JSON.stringify(call.body)).not.toContain('live');
+    const parsed = calls.filter((x) => x.url === '/api/query/parse').map((x) => x.body.q);
+    expect(parsed).toEqual(['猫 since:2024-02-26 until:2024-03-03 sort:relevance']);
+    expect(c.input).toBe('猫 since:2024-02-26 until:2024-03-03 sort:relevance');
+    expect(c.status).toBe('ready');
+    expect(c.executedQuery).toBe('猫 since:2024-02-26 until:2024-03-03 sort:relevance');
+    expect(requests[0]?.search).toBe('猫 since:2024-02-26 until:2024-03-03 sort:relevance');
     c.dispose();
   });
 
-  it('refuses to turn live on when the generated expression would exceed the operator limit', async () => {
+  it('an error in a draft with a relative date points at what was typed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2024, 2, 3, 15, 0, 0));
+    handler = (url, body) => {
+      const q = body.q as string;
+      const at = new TextEncoder().encode(q.slice(0, q.indexOf('abc'))).length;
+      return json(400, { code: 'invalid_value', message: 'x', span: { start: at, end: at + 3 } });
+    };
     const c = make();
-    const five: Expr = {
+    c.setInput('猫 since:今週 kind:abc');
+    await c.parseNow('user');
+    expect(c.parse.span).not.toBeNull();
+    const span = c.parse.span as { start: number; end: number };
+    expect(c.input.slice(span.start, span.end)).toBe('abc');
+    c.dispose();
+  });
+
+  it('from the form presets become days when the form is applied', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2024, 2, 3, 15, 0, 0));
+    const c = make();
+    c.input = '猫';
+    await c.ensureParsed();
+    const { form, token } = c.openForm();
+    form.since = [{ text: '今週' }];
+    expect(c.applyForm(form, token)).toBe(true);
+    expect(c.input).toBe('猫 sort:relevance since:2024-03-04');
+    c.dispose();
+  });
+});
+
+describe('newest order: one REQ, timeline (v3 §2)', () => {
+  const open = async (sockets: FakeWS[]) => {
+    await vi.waitFor(() => expect(sockets.length).toBe(1));
+    const s = sockets[0] as FakeWS;
+    s.open();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(1));
+    return { s, req: s.reqs()[0] as [string, string, Record<string, unknown>] };
+  };
+
+  it('a newest search is one REQ with live:true (no HTTP search); EOSE makes it ready; live posts join at the top', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    expect(c.status).toBe('loading');
+    const { s, req } = await open(sockets);
+    expect(req[2]).toEqual({ search: 'a OR b live:true', limit: 20 });
+    expect(calls.filter((x) => x.url === '/api/search')).toEqual([]);
+    s.recv('EVENT', req[1], ev(2));
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    expect(c.status).toBe('ready');
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c2', 'c1']);
+    expect(c.hasMore).toBe(false);
+    expect(c.liveOn).toBe(true);
+    s.recv('EVENT', req[1], ev(3));
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c3', 'c2', 'c1']);
+    // scrolled down: new posts wait behind the button and the list does not move
+    c.setAtTop(false);
+    s.recv('EVENT', req[1], ev(4));
+    expect(c.hits.length).toBe(3);
+    expect(c.fresh.map((e) => e.content)).toEqual(['c4']);
+    c.showFresh();
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c4', 'c3', 'c2', 'c1']);
+    expect(c.fresh).toEqual([]);
+    c.dispose();
+  });
+
+  it('the switch off sends no live:true (one-shot), and live:false typed in the box turns it off', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b live:false';
+    await c.search();
+    expect(c.keepLive).toBe(false);
+    expect(c.executedQuery).toBe('a OR b');
+    const { req } = await open(sockets);
+    expect(req[2].search).toBe('a OR b');
+    expect(c.liveOn).toBe(false);
+    c.dispose();
+  });
+
+  it('an expression with 5 operators cannot also carry live:true: the REQ is one-shot and the page says why', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    ASTS['kind:1 kind:2 kind:3 kind:4 kind:5'] = {
       type: 'and',
       children: [1, 2, 3, 4, 5].map((n) => ({ type: 'predicate', predicate: { type: 'kind', value: n } }) as Expr)
     };
-    ASTS['kind:1 kind:2 kind:3 kind:4 kind:5'] = five;
     c.input = 'kind:1 kind:2 kind:3 kind:4 kind:5';
     await c.search();
-    await c.setLive(true);
+    const { req } = await open(sockets);
+    expect(req[2].search).toBe('kind:1 kind:2 kind:3 kind:4 kind:5');
     expect(c.liveOn).toBe(false);
-    expect(c.notice).toContain('上限');
+    expect(c.liveNote).toContain('演算子');
+    c.dispose();
+  });
+
+  it('"もっと見る" asks for the page until the oldest post shown and drops ids it holds', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await open(sockets);
+    s.recv('EVENT', req[1], ev(5));
+    s.recv('EVENT', req[1], ev(4));
+    s.recv('EOSE', req[1]);
+    expect(c.hasMore).toBe(true);
+    const more = c.more();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const page = s.reqs()[1] as [string, string, Record<string, unknown>];
+    // until is inclusive: one more than the limit for the post of that second already shown
+    expect(page[2]).toEqual({ search: 'a OR b', until: ev(4).created_at, limit: 3 });
+    s.recv('EVENT', page[1], ev(4));
+    s.recv('EVENT', page[1], ev(3));
+    s.recv('EVENT', page[1], ev(2));
+    s.recv('EOSE', page[1]);
+    await more;
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c5', 'c4', 'c3', 'c2']);
+    expect(c.hasMore).toBe(true);
+    c.dispose();
+  });
+
+  it('a typed offset: places the first page only: older pages go on without it', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = '猫 offset:5';
+    await c.search();
+    const { s, req } = await open(sockets);
+    expect(req[2]).toEqual({ search: '猫 offset:5', limit: 2 });
+    s.recv('EVENT', req[1], ev(5));
+    s.recv('EVENT', req[1], ev(4));
+    s.recv('EOSE', req[1]);
+    const more = c.more();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const page = s.reqs()[1] as [string, string, Record<string, unknown>];
+    expect(page[2]).toEqual({ search: '猫', until: ev(4).created_at, limit: 3 });
+    s.recv('EVENT', page[1], ev(3));
+    s.recv('EVENT', page[1], ev(2));
+    s.recv('EVENT', page[1], ev(1));
+    s.recv('EOSE', page[1]);
+    await more;
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c5', 'c4', 'c3', 'c2', 'c1']);
+    expect(c.executedQuery).toBe('猫 offset:5');
+    c.dispose();
+  });
+
+  it('a more() while a page loads (the automatic reading) shares that page: an export does not stop early', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await open(sockets);
+    s.recv('EVENT', req[1], ev(9));
+    s.recv('EVENT', req[1], ev(8));
+    s.recv('EOSE', req[1]);
+    // the automatic reading asks first, then the export starts while that page loads
+    const auto = c.more();
+    const all = c.loadAll();
+    expect(c.more()).toBe(auto);
+    // each page repeats the post of its `until` second (inclusive) and brings two older ones; the
+    // last brings one
+    let answered = 1;
+    for (let oldest = 8; oldest > 1; oldest -= 2) {
+      await vi.waitFor(() => expect(s.reqs().length).toBe(answered + 1));
+      const page = s.reqs()[answered] as [string, string, Record<string, unknown>];
+      answered += 1;
+      for (let n = oldest; n >= Math.max(1, oldest - 2); n -= 1) s.recv('EVENT', page[1], ev(n));
+      s.recv('EOSE', page[1]);
+    }
+    await auto;
+    const result = await all;
+    expect(result.complete).toBe(true);
+    expect(result.loaded).toBe(9);
     c.dispose();
   });
 });
 
 describe('retries are bounded per operation (T42 T43)', () => {
-  it('429 and 503 alternating give up after two automatic retries in total', async () => {
+  it('busy CLOSEDs of a relevance page give up after two automatic retries in total', async () => {
     vi.useFakeTimers();
-    let n = 0;
-    handler = (url, _body) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] });
-      n += 1;
-      return n % 2 ? json(429, { code: 'rate_limited' }, { 'retry-after': '1' }) : json(503, { code: 'busy' });
-    };
-    const c = make();
+    const { c, requests } = makeRelay((_f, id, n) => [
+      ['CLOSED', id, n % 2 ? 'error: search busy' : 'rate-limited: initial request capacity']
+    ]);
     c.input = '猫';
     const done = c.search();
     await vi.advanceTimersByTimeAsync(30_000);
     await done;
-    expect(calls.filter((x) => x.url === '/api/search').length).toBe(3);
+    expect(requests.length).toBe(3);
     expect(c.status).toBe('error');
-    expect(c.error?.code).toBe('rate_limited');
+    expect(c.error?.code).toBe('busy');
+    expect(c.error?.retry).toBe('manual');
     c.dispose();
   });
 
-  it('does not auto-retry when Retry-After is long', async () => {
-    handler = (url) =>
-      url === '/api/query/parse'
-        ? json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] })
-        : json(429, { code: 'rate_limited' }, { 'retry-after': '90' });
-    const c = make();
+  it('a page whose socket the server ends (busy, request budget, lifetime) is resent on a fresh socket', async () => {
+    vi.useFakeTimers();
+    let sockets: FakeWS[] = [];
+    const made = makeRelay((_f, id, n) => {
+      if (n > 0) return answer(id, [ev(1)]);
+      // the server ends the socket instead of answering
+      queueMicrotask(() => sockets[0]?.drop(1001));
+      return new Promise<unknown[][]>(() => {});
+    });
+    sockets = made.sockets;
+    const { c, requests } = made;
+    c.input = '猫';
+    const done = c.search();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await done;
+    expect(requests.length).toBe(2);
+    expect(sockets.length).toBe(2);
+    expect(c.error).toBe(null);
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c1']);
+    c.dispose();
+  });
+
+  it('a rate-limited REQ is not retried automatically and holds every request for a minute', async () => {
+    const { c, requests } = makeRelay((_f, id) => [['CLOSED', id, 'rate-limited: retry later']]);
+    c.input = '猫';
+    const before = Date.now();
+    await c.search();
+    expect(requests.length).toBe(1);
+    expect(c.error?.code).toBe('rate_limited');
+    expect(c.error?.retry).toBe('manual');
+    expect(c.pauseUntil).toBeGreaterThanOrEqual(before + 60_000);
+    c.dispose();
+  });
+
+  it('unknown CLOSED reasons are never shown: classed by their prefix', async () => {
+    const { c } = makeRelay((_f, id) => [['CLOSED', id, 'unsupported: <b>SECRET</b>']]);
     c.input = '猫';
     await c.search();
-    expect(calls.filter((x) => x.url === '/api/search').length).toBe(1);
-    expect(c.error?.retry).toBe('manual');
+    expect(c.error?.title).toBe('この検索は実行できません。');
+    expect(JSON.stringify(c.error)).not.toContain('SECRET');
+    c.dispose();
   });
 });
 
 describe('paging (T8 T9)', () => {
-  it('keeps shown results when the cursor expires and asks for a restart', async () => {
-    let page = 0;
-    handler = (url, _body) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] });
-      page += 1;
-      return page === 1
-        ? json(200, { hits: [hit(1), hit(2)], next_cursor: 'c1', generation: gen })
-        : json(409, { code: 'cursor_expired' });
-    };
-    const c = make();
+  it('relevance pages are REQs with offset:N; ids already shown are dropped; a short page ends the list', async () => {
+    const pages = [[ev(1), ev(2)], [ev(2), ev(3)], [ev(4)]];
+    const { c, requests } = makeRelay((_f, id, n) => answer(id, pages[n] ?? []));
+    c.limit = 2;
     c.input = '猫';
     await c.search();
-    expect(c.nextCursor).toBe('c1');
+    expect(requests[0]).toEqual({ search: '猫 sort:relevance', limit: 2 });
+    expect(c.hasMore).toBe(true);
     await c.more();
-    expect(c.hits.length).toBe(2);
-    expect(c.notice).toContain('有効期限');
-    expect(c.nextCursor).toBeNull();
+    expect(requests[1]).toEqual({ search: '猫 sort:relevance offset:2', limit: 2 });
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c1', 'c2', 'c3']);
+    expect(c.hits.every((h) => h.score === null)).toBe(true);
+    await c.more();
+    expect(requests[2]).toEqual({ search: '猫 sort:relevance offset:4', limit: 2 });
+    expect(c.hits.length).toBe(4);
+    expect(c.ended).toBe(true);
+    expect(c.hasMore).toBe(false);
+    expect(calls.some((x) => x.url === '/api/search')).toBe(false);
+    c.dispose();
   });
 
-  it('completes with fewer than 200 shown when the server says next_cursor is null', async () => {
-    handler = (url) =>
-      url === '/api/query/parse'
-        ? json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] })
-        : json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-    const c = make();
+  it('a page made only of posts already shown reads on once more', async () => {
+    const pages = [
+      [ev(1), ev(2)],
+      [ev(1), ev(2)],
+      [ev(3), ev(4)]
+    ];
+    const { c, requests } = makeRelay((_f, id, n) => answer(id, pages[n] ?? []));
+    c.limit = 2;
     c.input = '猫';
     await c.search();
-    expect(c.ended).toBe(true);
-    expect(c.hits.length).toBe(1);
+    await c.more();
+    expect(requests.length).toBe(3);
+    expect(c.hits.length).toBe(4);
+    c.dispose();
   });
 
-  it('a second more() while one is running is ignored', async () => {
-    let release: (r: Response) => void = () => {};
-    let first = true;
-    handler = (url) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] });
-      if (first) {
-        first = false;
-        return json(200, { hits: [hit(1)], next_cursor: 'c', generation: gen });
-      }
-      return new Promise<Response>((r) => {
-        release = r;
-      });
-    };
-    const c = make();
+  it('a typed offset: starts the list there and the depth (1,000) caps it', async () => {
+    const { c, requests } = makeRelay((_f, id) =>
+      answer(
+        id,
+        Array.from({ length: 10 }, (_, i) => ev(i + 1))
+      )
+    );
+    c.input = '猫 offset:990';
+    await c.search();
+    expect(requests[0]).toEqual({ search: '猫 sort:relevance offset:990', limit: 10 });
+    expect(c.hits.length).toBe(10);
+    expect(c.hasMore).toBe(false);
+    expect(c.full).toBe(true);
+    c.dispose();
+  });
+
+  it('a second more() while one is running shares its request', async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const { c, requests } = makeRelay(async (_f, id, n) => {
+      if (n === 0) return answer(id, [ev(1)]);
+      await held;
+      return answer(id, [ev(2)]);
+    });
+    c.limit = 1;
     c.input = '猫';
     await c.search();
     const a = c.more();
     const b = c.more();
-    await vi.waitFor(() => expect(calls.filter((x) => x.url === '/api/search').length).toBe(2));
-    release(json(200, { hits: [hit(2)], next_cursor: null, generation: gen }));
+    await vi.waitFor(() => expect(requests.length).toBe(2));
+    release();
     await Promise.all([a, b]);
-    expect(calls.filter((x) => x.url === '/api/search').length).toBe(2);
+    expect(requests.length).toBe(2);
     expect(c.hits.length).toBe(2);
+    c.dispose();
   });
 });
 
-describe('live start and recovery overlap (T30b T34)', () => {
-  it('after EOSE, page 1 fills the gap: unknown ids join the fresh list, known ones do not', async () => {
-    const sockets: FakeSocket[] = [];
-    handler = (url, _body) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] });
-      if (calls.filter((x) => x.url === '/api/search').length === 1)
-        return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-      return json(200, { hits: [hit(1), hit(5)], next_cursor: null, generation: gen });
-    };
-    const c = make(sockets);
+describe('COUNT (v3 §4)', () => {
+  it('the total is asked once the search has been answered and is hidden once the list is complete or below it', async () => {
+    const counts = fakeSockets();
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const relay = relaySockets(async (_f, id, n) => {
+      if (n === 0) await held;
+      return answer(id, n === 0 ? [ev(1), ev(2)] : [ev(3)]);
+    });
+    const c = new Controller({
+      gate: new RateGate(1000, 1000, undefined, null),
+      websocketCtor: relay.ctor,
+      countWebsocketCtor: counts.ctor,
+      wsUrl: () => 'ws://x/'
+    });
+    c.limit = 2;
     c.input = '猫';
-    await c.search();
-    await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    s.recv('EOSE', (s.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(c.fresh.map((e) => e.id)).toEqual([ev(5).id]));
-    expect(c.gapUncertain).toBe(false);
+    const run = c.search();
+    await vi.waitFor(() => expect(relay.requests.length).toBe(1));
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    expect(counts.sockets.length).toBe(0);
+    release();
+    await run;
+    await vi.waitFor(() => expect(counts.sockets.length).toBe(1));
+    const s = counts.sockets[0] as FakeWS;
+    s.open();
+    await vi.waitFor(() => expect(s.sent.length).toBe(1));
+    s.recv('COUNT', s.sent[0]?.[1], { count: 50, approximate: true });
+    await vi.waitFor(() => expect(c.shownTotal).toEqual({ count: 50, approximate: true }));
+    // below what is shown: not shown
+    c.total = { count: 1, approximate: true };
+    expect(c.shownTotal).toBeNull();
+    c.total = { count: 50, approximate: true };
+    // the list is complete: the list is the answer
+    await c.more();
+    expect(c.ended).toBe(true);
+    expect(c.total).not.toBeNull();
+    expect(c.shownTotal).toBeNull();
     c.dispose();
   });
 
-  it('on recovery, a second page made only of unknown ids that ends the results is a complete overlap (no warning)', async () => {
-    const sockets: FakeSocket[] = [];
-    let recoveryPass = false;
-    handler = (url, body) => {
-      if (url === '/api/query/parse')
-        return json(200, { grammar_version: 2, ast: ASTS['猫'], canonical: '猫', warnings: [] });
-      if (!recoveryPass) return json(200, { hits: [hit(1)], next_cursor: null, generation: gen });
-      return json(200, {
-        hits: body.cursor ? [hit(20), hit(21)] : [hit(1), hit(10)],
-        next_cursor: body.cursor ? null : 'p2',
-        generation: gen
-      });
-    };
-    const c = make(sockets);
+  it('each executed search asks for its total once; a newer search drops an older answer', async () => {
+    const counts = fakeSockets();
+    const relay = relaySockets((_f, id) => answer(id, [ev(1)]));
+    const c = new Controller({
+      gate: new RateGate(1000, 1000, undefined, null),
+      websocketCtor: relay.ctor,
+      countWebsocketCtor: counts.ctor,
+      wsUrl: () => 'ws://x/'
+    });
     c.input = '猫';
     await c.search();
+    await vi.waitFor(() => expect(counts.sockets.length).toBe(1));
+    const s = counts.sockets[0] as FakeWS;
+    s.open();
+    await vi.waitFor(() => expect(s.sent.length).toBe(1));
+    expect(s.sent[0]?.[2]).toEqual({ search: '猫 sort:relevance' });
+    s.recv('COUNT', s.sent[0]?.[1], { count: 4321, approximate: true });
+    await vi.waitFor(() => expect(c.total).toEqual({ count: 4321, approximate: true }));
+    c.input = '犬';
+    await c.search();
+    expect(c.total).toBeNull();
+    await vi.waitFor(() => expect(s.sent.length).toBe(2));
+    s.recv('CLOSED', s.sent[1]?.[1], 'unsupported: COUNT');
+    // let the refused COUNT settle (promise continuations only; no timers in tests)
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(c.total).toBeNull();
+    // an answer to an older search arriving after a newer search was executed is dropped
+    c.input = '猫';
+    await c.search();
+    await vi.waitFor(() => expect(s.sent.length).toBe(3));
+    c.input = '犬';
+    await c.search();
+    await vi.waitFor(() => expect(s.sent.length).toBe(4));
+    s.recv('COUNT', s.sent[2]?.[1], { count: 11, approximate: true });
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(c.total).toBeNull();
+    s.recv('COUNT', s.sent[3]?.[1], { count: 22, approximate: true });
+    await vi.waitFor(() => expect(c.total).toEqual({ count: 22, approximate: true }));
+    c.dispose();
+  });
+});
+
+describe('newest order: failure paths', () => {
+  type Req = [string, string, Record<string, unknown>];
+  const first = async (sockets: FakeWS[]) => {
+    await vi.waitFor(() => expect(sockets.length).toBe(1));
+    const s = sockets[0] as FakeWS;
+    s.open();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(1));
+    return { s, req: s.reqs()[0] as Req };
+  };
+  const closes = (s: FakeWS) => s.sent.filter((m) => m[0] === 'CLOSE');
+
+  it('the switch off while the first results load keeps that REQ and closes it at EOSE', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    await c.setLive(false);
+    expect(closes(s)).toEqual([]);
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    expect(c.status).toBe('ready');
+    expect(c.hits.length).toBe(1);
+    expect(closes(s)).toEqual([['CLOSE', req[1]]]);
+    c.dispose();
+  });
+
+  it('a hidden tab while loading still gets the first results; coming back keeps the subscription', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    c.pauseLive();
+    c.resumeLive();
+    s.recv('EOSE', req[1]);
+    expect(c.status).toBe('ready');
+    expect(closes(s)).toEqual([]);
+    expect(c.liveState).toBe('live');
+    // hidden while loading, still hidden at EOSE: closed then, and opened again from the posts on return
+    c.input = '猫 OR 犬';
+    ASTS['猫 OR 犬'] = { type: 'or', children: [w('猫'), w('犬')] };
+    await c.search();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const second = s.reqs()[1] as Req;
+    c.pauseLive();
+    s.recv('EVENT', second[1], ev(7));
+    s.recv('EOSE', second[1]);
+    expect(c.status).toBe('ready');
+    expect(closes(s).at(-1)).toEqual(['CLOSE', second[1]]);
+    c.resumeLive();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(3));
+    expect((s.reqs()[2] as Req)[2].since).toBe(ev(7).created_at - 600);
+    c.dispose();
+  });
+
+  it('the switch on while a one-shot loads subscribes after its EOSE', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b live:false';
+    await c.search();
+    const { s, req } = await first(sockets);
+    expect(req[2].search).toBe('a OR b');
     await c.setLive(true);
-    const s = sockets[0] as FakeSocket;
-    s.onopen?.();
-    s.recv('EOSE', (s.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(c.liveState).toBe('live'));
-    await vi.waitFor(() => expect(calls.filter((x) => x.url === '/api/search').length).toBeGreaterThanOrEqual(2));
-    recoveryPass = true;
-    s.onclose?.(1001);
-    await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 4000 });
-    const s2 = sockets[1] as FakeSocket;
-    s2.onopen?.();
-    await vi.waitFor(() => expect(s2.sent.length).toBeGreaterThan(0), { timeout: 3000 });
-    s2.recv('EOSE', (s2.sent[0] as unknown[])[1]);
-    await vi.waitFor(() => expect(c.fresh.length).toBeGreaterThanOrEqual(3), { timeout: 3000 });
-    // ids being new says nothing about a gap; the last cursor is null, so the overlap reached the end
-    expect(c.gapUncertain).toBe(false);
-    expect(c.gapUnverified).toBe(false);
+    s.recv('EVENT', req[1], ev(3));
+    s.recv('EOSE', req[1]);
+    expect(c.status).toBe('ready');
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    expect((s.reqs()[1] as Req)[2]).toEqual({
+      search: 'a OR b live:true',
+      limit: 20,
+      since: ev(3).created_at - 600
+    });
+    c.dispose();
+  });
+
+  it('a live post dated long ago does not move the "もっと見る" cursor', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(5));
+    s.recv('EVENT', req[1], ev(4));
+    s.recv('EOSE', req[1]);
+    s.recv('EVENT', req[1], ev(9, 500));
+    expect(c.hits.length).toBe(3);
+    const more = c.more();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    expect((s.reqs()[1] as Req)[2].until).toBe(ev(4).created_at);
+    s.recv('EOSE', (s.reqs()[1] as Req)[1]);
+    await more;
+    c.dispose();
+  });
+
+  it('a one-shot refused for a limit ends the loading with an error', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b live:false';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('CLOSED', req[1], 'error: subscription memory limit');
+    expect(c.status).toBe('error');
+    expect(c.error?.retry).toBe('manual');
+    c.dispose();
+  });
+
+  it('a full list offers no "もっと見る" and says so', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(2));
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    expect(c.hasMore).toBe(true);
+    c.hits = Array.from({ length: MAX_LIST }, (_, i) => ({ event: ev(100 + i, 10 + i), score: null }));
+    // exactly full already: an older page would be cut off again
+    expect(c.hasMore).toBe(false);
+    s.recv('EVENT', req[1], ev(5000, 99_999));
+    expect(c.hits.length).toBe(MAX_LIST);
+    expect(c.hasMore).toBe(false);
+    expect(c.full).toBe(true);
+    c.dispose();
+  });
+
+  it('resuming after a post dated in the future asks from when it arrived', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = 1_800_000_000;
+    vi.setSystemTime(t0 * 1000);
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(1, t0 - 10));
+    s.recv('EOSE', req[1]);
+    // 15 minutes ahead (the server takes it), into the list at the top
+    s.recv('EVENT', req[1], ev(2, t0 + 900));
+    expect(c.hits.length).toBe(2);
+    c.pauseLive();
+    vi.setSystemTime((t0 + 3600) * 1000);
+    c.resumeLive();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    expect((s.reqs()[1] as Req)[2].since).toBe(t0 - 600);
+    c.dispose();
+    vi.useRealTimers();
+  });
+
+  it('switching off and on keeps the posts waiting behind "新着 N 件"', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    c.setAtTop(false);
+    s.recv('EVENT', req[1], ev(2));
+    s.recv('EVENT', req[1], ev(3));
+    expect(c.fresh.length).toBe(2);
+    await c.setLive(false);
+    expect(c.fresh.length).toBe(2);
+    await c.setLive(true);
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    const again = s.reqs()[1] as Req;
+    // the recovery REQ brings them again; they are duplicates of what waits
+    s.recv('EVENT', again[1], ev(3));
+    s.recv('EVENT', again[1], ev(2));
+    s.recv('EOSE', again[1]);
+    c.showFresh();
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c3', 'c2', 'c1']);
+    c.dispose();
+  });
+
+  it('a manual reconnect after a failed first search clears the error', async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sockets.length).toBe(1);
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(c.status).toBe('error');
+    expect(c.liveState).toBe('failed');
+    c.restartLive();
+    await vi.advanceTimersByTimeAsync(10);
+    const s = sockets.at(-1) as FakeWS;
+    s.open();
+    await vi.advanceTimersByTimeAsync(10);
+    s.recv('EVENT', (s.reqs()[0] as Req)[1], ev(1));
+    s.recv('EOSE', (s.reqs()[0] as Req)[1]);
+    expect(c.status).toBe('ready');
+    expect(c.error).toBeNull();
+    c.dispose();
+  });
+
+  it('an older page refused as rate-limited holds every request', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 1;
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(5));
+    s.recv('EOSE', req[1]);
+    const more = c.more();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    s.recv('CLOSED', (s.reqs()[1] as Req)[1], 'rate-limited: slow down');
+    await more;
+    expect(c.error?.title).toContain('続き');
+    expect(c.pauseUntil).toBeGreaterThan(Date.now());
     c.dispose();
   });
 });

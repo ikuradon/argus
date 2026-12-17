@@ -20,7 +20,6 @@ pub(crate) struct Metrics {
   pub live_cache: IntCounterVec,
   pub query_compiler_calls: IntCounterVec,
   pub registration_in_flight: IntGauge,
-  pub live_date_rebuilds: IntCounter,
   live_publication: Mutex<LivePublication>,
   pub live_park_expired: IntCounter,
   pub ws_live_park_closed: IntCounter,
@@ -51,6 +50,9 @@ pub(crate) struct Metrics {
   http_stage: HistogramVec,
   pub search_backend: IntGaugeVec,
   pub os_errors: IntCounterVec,
+  relay_connections: IntCounterVec,
+  relay_messages: IntCounterVec,
+  relay_rejected: IntCounterVec,
   pub os_dropped_hits: IntCounter,
   pub os_overfetch_pages: IntCounter,
   pub os_rejected_documents: IntCounter,
@@ -146,21 +148,10 @@ impl Metrics {
       "registration_in_flight",
       "Subscription registration workers in progress",
     ))?;
-    let live_date_rebuilds = IntCounter::with_opts(opts(
-      "live_date_rebuilds_total",
-      "Live candidate queries rebuilt for a relative date",
-    ))?;
     for path in ["registration", "live"] {
       query_compiler_calls.with_label_values(&[path]);
     }
-    for stage in [
-      "prepare",
-      "roundtrip",
-      "compile",
-      "date_candidates",
-      "enqueue",
-      "percolate",
-    ] {
+    for stage in ["prepare", "roundtrip", "compile", "enqueue", "percolate"] {
       live_stages.with_label_values(&[stage]);
     }
     for result in ["hit", "miss", "full"] {
@@ -299,6 +290,37 @@ impl Metrics {
     ] {
       os_errors.with_label_values(&[kind]);
     }
+    // the entrance (v3 §6): counts only, never content
+    let relay_connections = IntCounterVec::new(
+      opts(
+        "relay_connections_total",
+        "Upstream relay connections opened for clients, by outcome",
+      ),
+      &["result"],
+    )?;
+    for result in ["connected", "failed", "lost"] {
+      relay_connections.with_label_values(&[result]);
+    }
+    let relay_messages = IntCounterVec::new(
+      opts(
+        "relay_messages_total",
+        "Messages passed through to or from the upstream relay",
+      ),
+      &["direction"],
+    )?;
+    for direction in ["to_upstream", "from_upstream", "dropped"] {
+      relay_messages.with_label_values(&[direction]);
+    }
+    let relay_rejected = IntCounterVec::new(
+      opts(
+        "relay_rejected_total",
+        "Client messages for the upstream relay answered by Argus instead, by reason",
+      ),
+      &["reason"],
+    )?;
+    for reason in ["unavailable", "busy", "subscriptions", "mixed"] {
+      relay_rejected.with_label_values(&[reason]);
+    }
     let os_dropped_hits = IntCounter::with_opts(opts(
       "os_dropped_hits_total",
       "OpenSearch hits dropped by the recheck in the pinned generation",
@@ -318,6 +340,9 @@ impl Metrics {
     for collector in [
       Box::new(search_backend.clone()) as Box<dyn prometheus::core::Collector>,
       Box::new(os_errors.clone()),
+      Box::new(relay_connections.clone()),
+      Box::new(relay_messages.clone()),
+      Box::new(relay_rejected.clone()),
       Box::new(os_dropped_hits.clone()),
       Box::new(os_overfetch_pages.clone()),
       Box::new(os_rejected_documents.clone()),
@@ -331,7 +356,6 @@ impl Metrics {
       Box::new(live_cache.clone()),
       Box::new(query_compiler_calls.clone()),
       Box::new(registration_in_flight.clone()),
-      Box::new(live_date_rebuilds.clone()),
       Box::new(live_park_expired.clone()),
       Box::new(ws_live_park_closed.clone()),
       Box::new(live_credits.clone()),
@@ -373,7 +397,6 @@ impl Metrics {
       live_cache,
       query_compiler_calls,
       registration_in_flight,
-      live_date_rebuilds,
       live_publication: Mutex::default(),
       live_park_expired,
       ws_live_park_closed,
@@ -404,6 +427,9 @@ impl Metrics {
       http_stage,
       search_backend,
       os_errors,
+      relay_connections,
+      relay_messages,
+      relay_rejected,
       os_dropped_hits,
       os_overfetch_pages,
       os_rejected_documents,
@@ -437,6 +463,18 @@ impl Metrics {
 
   pub fn rejected(&self, reason: &'static str) {
     self.rate.with_label_values(&[reason]).inc();
+  }
+
+  pub fn relay_connection(&self, result: &'static str) {
+    self.relay_connections.with_label_values(&[result]).inc();
+  }
+
+  pub fn relay_message(&self, direction: &'static str) {
+    self.relay_messages.with_label_values(&[direction]).inc();
+  }
+
+  pub fn relay_rejected(&self, reason: &'static str) {
+    self.relay_rejected.with_label_values(&[reason]).inc();
   }
 
   pub fn begin_http_search(&self) -> HttpSearchActivity<'_> {

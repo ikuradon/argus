@@ -4,7 +4,8 @@ export default defineConfig({
   testDir: 'e2e',
   testMatch: '**/*.spec.ts',
   fullyParallel: true,
-  workers: 2,
+  // one stack per worker; stacks on OpenSearch share the cluster's argus-* indices, so only one then
+  workers: process.env.ARGUS_E2E_OS_URL ? 1 : 2,
   retries: 0, // a retry that passes would hide instability: flaky tests fail
   timeout: 45_000,
   expect: { timeout: 10_000 },

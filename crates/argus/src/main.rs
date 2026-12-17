@@ -33,6 +33,9 @@ enum Command {
     /// Allow ingestion after loss of metadata
     #[arg(long)]
     accept_meta_loss: bool,
+    /// Serve `ingest.prom` and the weekly check at `/metrics` here (the monitoring network only)
+    #[arg(long, env = "ARGUS_INGEST_METRICS_ADDR")]
+    metrics_listen: Option<SocketAddr>,
   },
   /// Mirror published generations into OpenSearch (`[opensearch]`), following them
   Mirror {
@@ -86,6 +89,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
       once,
       restore_meta,
       accept_meta_loss,
+      metrics_listen,
     } => {
       let recovery = if let Some(path) = restore_meta.as_deref() {
         Recovery::Restore(path)
@@ -94,11 +98,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
       } else {
         Recovery::Normal
       };
+      let long_running = matches!(recovery, Recovery::Normal) && !once;
+      // Only a long-running ingest is scraped. A one-shot run beside it (a restore, a `--once`
+      // drain started with `docker compose run`) must not fight it for the address.
+      if let Some(address) = metrics_listen.filter(|_| long_running) {
+        // Before the check and the open, so a scrape sees a weekly step in progress.
+        let root = config.data_dir.clone();
+        let bound = argus_obs::metrics_http::listen(address, "ingest-metrics", move || {
+          argus_panoptes::weekly_check::ingest_metrics(&root)
+        })?;
+        tracing::info!(%bound, "ingest metrics listening");
+      }
+      if long_running {
+        // The weekly step (D46): the previous process stopped for it. The store is stopped and
+        // its lock free; check it before anything opens it. No signal handler yet, so a stop
+        // during the check ends the process at once (it leaves the failed marker of meta-check).
+        argus_panoptes::weekly_check::run_pending(&config.data_dir, || {
+          argus_panoptes::check_stopped_store(&config.data_dir) == argus_panoptes::Verdict::Success
+        })?;
+      }
       signals::install(
         Duration::from_secs(config.shutdown_seconds.get()),
         once || !matches!(recovery, Recovery::Normal),
       )?;
       argus_ingest::run(&config, recovery, once, None)?;
+      if argus_obs::shutdown::restart_requested() {
+        restart()?;
+      }
     }
     Command::Mirror {
       backfill,
@@ -149,6 +175,21 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
   }
   Ok(())
+}
+
+/// Start this ingest again in place after its graceful stop for the weekly step: the same binary,
+/// arguments and environment, a fresh process image (every descriptor is close-on-exec, so the data
+/// directory lock is free). Only returns on failure; the container's restart policy then starts it.
+fn restart() -> anyhow::Result<()> {
+  use std::os::unix::process::CommandExt;
+  let mut args = std::env::args_os();
+  let mut command = std::process::Command::new("/proc/self/exe");
+  if let Some(name) = args.next() {
+    command.arg0(name);
+  }
+  tracing::info!(phase = "weekly_check_restart");
+  let error = command.args(args).exec();
+  Err(anyhow::Error::new(error).context("cannot start ingest again for the weekly check"))
 }
 
 fn main() -> ExitCode {

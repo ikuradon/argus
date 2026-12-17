@@ -15,7 +15,7 @@ use argus_nostr::{Event, EventId, Filter, Pubkey};
 use std::collections::HashSet;
 
 use crate::os::LeafTruth;
-use argus_query::{Author, Expr, ExprKind, Nip05, ParsedQuery, Predicate, RelativeDate, Span};
+use argus_query::{Author, Expr, ExprKind, Nip05, ParsedQuery, Predicate, Span};
 use argus_text::{
   CjkQueryTokenizer, JapaneseTokenizer, StandardTokenizer, contains_cjk, fold_quote, normalize,
   quote_matches, quote_terms,
@@ -48,8 +48,6 @@ pub(crate) struct QueryContext<'a> {
 struct QueryWork {
   compiled: u64,
   compile: Duration,
-  dates: u64,
-  date_candidates: Duration,
 }
 
 thread_local! {
@@ -101,12 +99,6 @@ impl Drop for QueryWorkScope<'_> {
           .live_stages
           .with_label_values(&["compile"])
           .inc_by(work.compile.as_secs_f64());
-        self
-          .metrics
-          .live_stages
-          .with_label_values(&["date_candidates"])
-          .inc_by(work.date_candidates.as_secs_f64());
-        self.metrics.live_date_rebuilds.inc_by(work.dates);
         "live"
       }
     };
@@ -120,14 +112,12 @@ impl Drop for QueryWorkScope<'_> {
 
 struct QueryTimer {
   start: Instant,
-  date_candidates: bool,
 }
 
 impl QueryTimer {
-  fn start(date_candidates: bool) -> Option<Self> {
+  fn start() -> Option<Self> {
     QUERY_WORK.get().map(|_| Self {
       start: Instant::now(),
-      date_candidates,
     })
   }
 }
@@ -135,13 +125,8 @@ impl QueryTimer {
 impl Drop for QueryTimer {
   fn drop(&mut self) {
     let mut work = QUERY_WORK.get().expect("query work timer is scoped");
-    if self.date_candidates {
-      work.dates += 1;
-      work.date_candidates += self.start.elapsed();
-    } else {
-      work.compiled += 1;
-      work.compile += self.start.elapsed();
-    }
+    work.compiled += 1;
+    work.compile += self.start.elapsed();
     QUERY_WORK.set(Some(work));
   }
 }
@@ -279,7 +264,6 @@ enum Tree<L> {
 
 enum Leaf {
   Index(IndexQuery),
-  RelativeDate(DateConstraint),
   Word(Vec<(IndexQuery, f32)>),
   /// The quote's `fold_quote`, and a query every matching document
   /// matches. None when no index term is provably required.
@@ -290,34 +274,6 @@ enum Leaf {
   Text(argus_os::LeafId),
 }
 
-struct DateConstraint {
-  date: RelativeDate,
-  since: bool,
-  field: Field,
-  span: Span,
-}
-
-impl DateConstraint {
-  fn query(&self, now: u64) -> Result<IndexQuery> {
-    let (start, end) = self
-      .date
-      .bounds(now)
-      .ok_or(Failure::INVALID.at(self.span))?;
-    Ok(if self.since {
-      date_range(self.field, Some(start.max(0) as u64), None)
-    } else if let Ok(end) = u64::try_from(end) {
-      date_range(self.field, None, Some(end))
-    } else {
-      Box::new(EmptyQuery)
-    })
-  }
-}
-
-enum CandidateQuery {
-  Fixed(IndexQuery),
-  RelativeDate(IndexQuery),
-}
-
 #[derive(Default)]
 struct CompileFootprint {
   nodes: usize,
@@ -325,7 +281,6 @@ struct CompileFootprint {
   literals: usize,
   /// Candidate terms kept for all quotes; see `MAX_QUERY_QUOTE_TERMS`.
   quote_terms: usize,
-  has_relative_date: bool,
 }
 
 enum Weighted<'a> {
@@ -346,7 +301,7 @@ enum Matcher<'a> {
 
 pub(crate) struct CompiledQuery {
   tree: Tree<Leaf>,
-  upper: CandidateQuery,
+  upper: IndexQuery,
   retained_bytes: usize,
   filter: Filter,
   needs_raw: bool,
@@ -419,7 +374,6 @@ impl CompiledQuery {
       context,
       CompileOptions {
         ranking: Ranking::default(),
-        keep_relative_dates: true,
         quote_candidates: true,
         text_leaves: true,
       },
@@ -454,7 +408,6 @@ impl CompiledQuery {
   ) -> Result<Self> {
     let options = CompileOptions {
       ranking,
-      keep_relative_dates: subscription,
       quote_candidates,
       text_leaves: false,
     };
@@ -469,7 +422,7 @@ impl CompiledQuery {
     options: CompileOptions,
     subscription: bool,
   ) -> Result<Self> {
-    let _timer = QueryTimer::start(false);
+    let _timer = QueryTimer::start();
     let mut size = CompileFootprint::default();
     let ranking = options.ranking;
     let tree = compile(fields, &query.ast, context, &mut size, options)?.ok_or(Failure::INVALID)?;
@@ -478,14 +431,7 @@ impl CompiledQuery {
     let shared_scorers =
       !subscription && !needs_raw && tree.is_positive() && filter == Filter::default();
     let wire = filter_candidates(fields, &filter);
-    let upper = if size.has_relative_date {
-      CandidateQuery::RelativeDate(wire)
-    } else {
-      CandidateQuery::Fixed(intersection(vec![
-        tree.bound(true, true, context.now)?,
-        wire,
-      ]))
-    };
+    let upper = intersection(vec![tree.bound(true, true), wire]);
     // The tree and candidate query can each retain a copy of the terms.
     // Include boxed nodes, vector backing and space for allocator rounding.
     // Quote candidate terms are not leaves, so they are charged apart.
@@ -511,18 +457,14 @@ impl CompiledQuery {
     self.retained_bytes
   }
 
-  fn candidate_weight(&self, searcher: &Searcher, now: u64) -> Result<Box<dyn Weight>> {
+  /// The query every match of this one matches (its candidates).
+  fn candidates(&self) -> IndexQuery {
+    self.upper.box_clone()
+  }
+
+  fn candidate_weight(&self, searcher: &Searcher) -> Result<Box<dyn Weight>> {
     let mode = EnableScoring::disabled_from_searcher(searcher);
-    match &self.upper {
-      CandidateQuery::Fixed(query) => read(query.weight(mode)),
-      CandidateQuery::RelativeDate(wire) => {
-        let candidate = {
-          let _timer = QueryTimer::start(true);
-          intersection(vec![self.tree.bound(true, true, now)?, wire.box_clone()])
-        };
-        read(candidate.weight(mode))
-      }
-    }
+    read(self.upper.weight(mode))
   }
 
   pub fn search(
@@ -567,9 +509,9 @@ impl CompiledQuery {
     let mut best = BinaryHeap::<Reverse<Hit>>::new();
     let shared = self.shared_scorers && allowed.is_none();
     let weight = (!shared)
-      .then(|| self.candidate_weight(searcher, context.now))
+      .then(|| self.candidate_weight(searcher))
       .transpose()?;
-    let weighted = self.tree.weights(searcher, ranked, context.now, None)?;
+    let weighted = self.tree.weights(searcher, ranked, None)?;
     for (ord, segment) in searcher.segment_readers().iter().enumerate() {
       budget.check()?;
       let restricted = allowed.map(|segments| segments[ord].as_slice());
@@ -742,13 +684,12 @@ impl CompiledQuery {
     searcher: &Searcher,
     docs: &[Vec<Option<Admission>>],
     events: &crate::live::LiveEvents,
-    now: u64,
     texts: Option<&LeafTruth>,
     budget: &mut Budget,
   ) -> Result<Vec<Admission>> {
-    let weight = self.candidate_weight(searcher, now)?;
+    let weight = self.candidate_weight(searcher)?;
     let weighted = (self.needs_raw || self.percolated)
-      .then(|| self.tree.weights(searcher, false, now, texts))
+      .then(|| self.tree.weights(searcher, false, texts))
       .transpose()?;
     let mut matched = Vec::new();
     let tag_checks = self.live_tag_checks();
@@ -792,13 +733,12 @@ impl CompiledQuery {
     address: DocAddress,
     event: &Event,
     size: usize,
-    now: u64,
     texts: Option<&LeafTruth>,
     budget: &mut Budget,
   ) -> Result<bool> {
     budget.check()?;
     let segment = searcher.segment_reader(address.segment_ord);
-    let weight = self.candidate_weight(searcher, now)?;
+    let weight = self.candidate_weight(searcher)?;
     let mut candidate = read(weight.scorer(segment, 1.0))?;
     if !matches_doc(candidate.as_mut(), address.doc_id) {
       return Ok(false);
@@ -810,7 +750,7 @@ impl CompiledQuery {
     }
     let mut tree = self
       .tree
-      .weights(searcher, false, now, texts)?
+      .weights(searcher, false, texts)?
       .for_segment(segment)?;
     self.live_raw_matches(
       &mut tree,
@@ -894,25 +834,24 @@ impl Tree<Leaf> {
   /// is the one the path before quote candidates built. Narrowed term
   /// intersections inside Tantivy's Exclude trip a debug assertion in
   /// RangeDocSet::seek_danger next to a date range.
-  fn bound(&self, upper: bool, narrow: bool, now: u64) -> Result<IndexQuery> {
+  fn bound(&self, upper: bool, narrow: bool) -> IndexQuery {
     let bounds = |children: &[Self]| {
       children
         .iter()
-        .map(|child| child.bound(upper, narrow, now))
-        .collect::<Result<Vec<_>>>()
+        .map(|child| child.bound(upper, narrow))
+        .collect::<Vec<_>>()
     };
-    Ok(match self {
-      Self::And(children) => intersection(bounds(children)?),
-      Self::Or(children) => union(bounds(children)?),
+    match self {
+      Self::And(children) => intersection(bounds(children)),
+      Self::Or(children) => union(bounds(children)),
       Self::Not(child) => Box::new(BooleanQuery::new(vec![
         (Occur::Must, Box::new(AllQuery)),
-        (Occur::MustNot, child.bound(!upper, false, now)?),
+        (Occur::MustNot, child.bound(!upper, false)),
       ])),
       Self::Leaf(Leaf::Word(terms)) => {
         union(terms.iter().map(|(query, _)| query.box_clone()).collect())
       }
       Self::Leaf(Leaf::Index(query)) => query.box_clone(),
-      Self::Leaf(Leaf::RelativeDate(date)) => date.query(now)?,
       Self::Leaf(Leaf::Quote(_, candidates)) if upper => match candidates {
         Some(query) if narrow => query.box_clone(),
         _ => Box::new(AllQuery),
@@ -920,7 +859,7 @@ impl Tree<Leaf> {
       Self::Leaf(Leaf::Tag(_, query)) if upper => query.box_clone(),
       Self::Leaf(Leaf::Text(_)) if upper => Box::new(AllQuery),
       Self::Leaf(_) => Box::new(EmptyQuery),
-    })
+    }
   }
 
   fn is_positive(&self) -> bool {
@@ -935,7 +874,6 @@ impl Tree<Leaf> {
     &'a self,
     searcher: &Searcher,
     ranked: bool,
-    now: u64,
     texts: Option<&'a LeafTruth>,
   ) -> Result<Tree<Weighted<'a>>> {
     let weight = |query: &dyn Query, score| {
@@ -949,16 +887,15 @@ impl Tree<Leaf> {
     let children = |nodes: &'a [Self]| -> Result<Vec<_>> {
       nodes
         .iter()
-        .map(|child| child.weights(searcher, ranked, now, texts))
+        .map(|child| child.weights(searcher, ranked, texts))
         .collect()
     };
     Ok(match self {
       Self::And(nodes) => Tree::And(children(nodes)?),
       Self::Or(nodes) => Tree::Or(children(nodes)?),
-      Self::Not(child) => Tree::Not(Box::new(child.weights(searcher, ranked, now, texts)?)),
+      Self::Not(child) => Tree::Not(Box::new(child.weights(searcher, ranked, texts)?)),
       Self::Leaf(leaf) => Tree::Leaf(match leaf {
         Leaf::Index(query) => Weighted::Index(weight(query.as_ref(), false)?),
-        Leaf::RelativeDate(date) => Weighted::Index(weight(date.query(now)?.as_ref(), false)?),
         Leaf::Word(terms) => Weighted::Word(
           terms
             .iter()
@@ -1129,7 +1066,6 @@ fn matches_doc(scorer: &mut dyn Scorer, doc: DocId) -> bool {
 #[derive(Clone, Copy)]
 struct CompileOptions {
   ranking: Ranking,
-  keep_relative_dates: bool,
   quote_candidates: bool,
   /// Compile word and quote leaves to percolated [`Leaf::Text`].
   text_leaves: bool,
@@ -1144,7 +1080,6 @@ fn compile(
 ) -> Result<Option<Tree<Leaf>>> {
   let CompileOptions {
     ranking,
-    keep_relative_dates,
     quote_candidates: narrow_quotes,
     text_leaves,
   } = options;
@@ -1224,20 +1159,15 @@ fn compile(
             term_query(fields.tag_term('t', value).ok_or(Failure::INVALID)?, false),
           )
         }
-        Predicate::Since(date) | Predicate::Until(date) => {
-          let constraint = DateConstraint {
-            date: *date,
-            since: matches!(predicate, Predicate::Since(_)),
-            field: fields.created_at,
-            span: expr.span,
-          };
-          let fixed = constraint.query(context.now)?;
-          if keep_relative_dates && !matches!(date, RelativeDate::Iso { .. }) {
-            size.has_relative_date = true;
-            Leaf::RelativeDate(constraint)
+        Predicate::Since(day) | Predicate::Until(day) => {
+          let (start, end) = day.bounds().ok_or(Failure::INVALID.at(expr.span))?;
+          Leaf::Index(if matches!(predicate, Predicate::Since(_)) {
+            date_range(fields.created_at, Some(start.max(0) as u64), None)
+          } else if let Ok(end) = u64::try_from(end) {
+            date_range(fields.created_at, None, Some(end))
           } else {
-            Leaf::Index(fixed)
-          }
+            Box::new(EmptyQuery)
+          })
         }
         Predicate::Has(media) => indexed(Term::from_field_text(fields.has, media.as_str())),
         Predicate::Site(host) => indexed(Term::from_field_text(fields.site, host)),
@@ -1456,6 +1386,13 @@ fn intersection(mut queries: Vec<IndexQuery>) -> IndexQuery {
   Box::new(BooleanQuery::intersection(queries))
 }
 
+/// NIP-45 COUNT on the tantivy backend: documents the candidate query of any of `queries` matches.
+/// That is every match, and more when a query checks raw text, quotes or tags per document.
+pub(crate) fn count_candidates(queries: &[CompiledQuery], searcher: &Searcher) -> Result<u64> {
+  let query = union(queries.iter().map(CompiledQuery::candidates).collect());
+  read(searcher.search(query.as_ref(), &tantivy::collector::Count)).map(|n| n as u64)
+}
+
 fn union(mut queries: Vec<IndexQuery>) -> IndexQuery {
   match queries.len() {
     0 => Box::new(EmptyQuery),
@@ -1568,26 +1505,31 @@ mod tests {
   }
 
   #[test]
-  fn subscription_relative_dates_follow_the_match_clock() {
+  fn subscription_dates_are_fixed_jst_days() {
     let fields = Fields::default();
-    let day = RelativeDate::Iso {
-      year: 2026,
-      month: 12,
-      day: 5,
-    };
-    let (start, end) = day.bounds(0).unwrap();
-    let event = event("sample raw", 1, start as u64, &[]);
-    let searcher = searcher(&fields, std::slice::from_ref(&event));
+    let day: argus_query::Day = "2026-12-05".parse().unwrap();
+    let (start, end) = day.bounds().unwrap();
     let keys = Keys::new();
+    // The match clock no longer moves a date: a day ago is the same day.
     let context = QueryContext {
-      now: end as u64,
+      now: end as u64 + 86_400,
       keys: &keys,
     };
-    for text in ["sample since:今日", "\"sample raw\" -until:昨日"] {
-      let query = argus_query::parse(text).unwrap();
-      let compiled =
-        CompiledQuery::subscription(&fields, &query, Filter::default(), &context).unwrap();
-      for (now, expected) in [(end as u64, true), (end as u64 + 1, false)] {
+    for (created_at, expected) in [
+      (start - 1, [false, true]),
+      (start, [true, true]),
+      (end, [true, true]),
+      (end + 1, [true, false]),
+    ] {
+      let event = event("sample raw", 1, created_at as u64, &[]);
+      let searcher = searcher(&fields, std::slice::from_ref(&event));
+      for (text, expected) in [
+        ("sample since:2026-12-05", expected[0]),
+        ("\"sample raw\" until:2026-12-05", expected[1]),
+      ] {
+        let query = argus_query::parse(text).unwrap();
+        let compiled =
+          CompiledQuery::subscription(&fields, &query, Filter::default(), &context).unwrap();
         let mut budget = Budget::new(Instant::now() + Duration::from_secs(5));
         assert_eq!(
           compiled
@@ -1596,13 +1538,12 @@ mod tests {
               DocAddress::new(0, 0),
               &event,
               10,
-              now,
               None,
               &mut budget
             )
             .unwrap(),
           expected,
-          "{text}, {now}"
+          "{text}, {created_at}"
         );
       }
     }
@@ -1647,7 +1588,6 @@ mod tests {
               DocAddress::new(0, doc as u32),
               &events[doc],
               1 << 30,
-              200,
               texts,
               &mut budget,
             )
