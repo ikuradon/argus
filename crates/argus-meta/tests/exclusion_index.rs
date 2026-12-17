@@ -1,4 +1,4 @@
-//! The `excl_seen` index (docs/schema2.md): the exclusions of a reconciliation window are read
+//! The `excl_seen` index (docs/history/schema2.md): the exclusions of a reconciliation window are read
 //! from it and from the `k5_seen` receipts instead of a scan of every exclusion. It must give what
 //! schema 1's scan gave (every excluded event the source has a receipt of, in the window, of the
 //! kind, while the exclusion lasts), whatever the order of writes, and the full check must notice

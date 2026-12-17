@@ -1,4 +1,4 @@
-//! Fixed binary encodings of the schema 2 tables (docs/schema2.md). Numbers are big-endian, so the
+//! Fixed binary encodings of the schema 2 tables (docs/history/schema2.md). Numbers are big-endian, so the
 //! byte order of a key is its logical order and a range of keys is a range read.
 
 use argus_nostr::{Address, EventId, Pubkey};

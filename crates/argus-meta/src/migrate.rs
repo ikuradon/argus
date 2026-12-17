@@ -3,7 +3,7 @@
 //! written from scratch, each table in key order so it is compact, then checked row by row
 //! against the old one. Moving it into place is the caller's job (`argus_panoptes`).
 //!
-//! What changes (docs/schema2.md):
+//! What changes (docs/history/schema2.md):
 //!
 //! * `id_tombstone` and `address_tombstone` become `tomb_id` and `tomb_addr` (binary keys);
 //! * each stored kind 5 event becomes one `k5_seen` row per source in its `sources`, carrying

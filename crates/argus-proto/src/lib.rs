@@ -61,7 +61,7 @@ pub struct SourcedEvent {
   pub via: Via,
   /// The relay delivered this copy in answer to a request for this exact ID (`REQ {ids}`). Only
   /// such a copy can show that the source's stored copy of the ID is bad
-  /// (docs/invalid-rule.md). Left out when false, so staged and spooled records keep their format.
+  /// (docs/history/invalid-rule.md). Left out when false, so staged and spooled records keep their format.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub exact_id: bool,
 }

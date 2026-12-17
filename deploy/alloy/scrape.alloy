@@ -1,7 +1,7 @@
 // Substitute the receiver and the site label. Alloy runs on the host network: the three Argus
 // metrics listeners are on the internal monitoring network of deploy/compose.yaml, which the host
 // reaches through the bridge gateway. Match the addresses to ARGUS_*_METRICS_IP in .env (the
-// defaults are below). See README.md and docs/production.md.
+// defaults are below). See README.md and docs/operations.md.
 prometheus.scrape "argus_serve" {
   job_name        = "argus-serve"
   targets         = [{ "__address__" = "10.88.3.3:9090", "site" = "example" }]
@@ -29,7 +29,7 @@ prometheus.scrape "argus_edge" {
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
-// Only when `argus-mirror` runs (docs/runbook-opensearch.md).
+// Only when `argus-mirror` runs (docs/operations.md).
 prometheus.scrape "argus_mirror" {
   job_name        = "argus-mirror"
   targets         = [{ "__address__" = "10.88.3.5:19191", "site" = "example" }]

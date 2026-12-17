@@ -14,7 +14,7 @@
 //! order apart from whitespace, and whitespace in one where the other has
 //! it. This module derives only terms that occur in `N` whatever surrounds
 //! `M` and however long each run is. Each step below names the rule it
-//! applies (G, E, W, T1-T3); docs/s3-design.md summarizes them in the
+//! applies (G, E, W, T1-T3); docs/history/s3-design.md summarizes them in the
 //! section on quotes.
 
 use unicode_normalization::UnicodeNormalization;
@@ -964,7 +964,7 @@ mod tests {
         ("std char", (18, 0, 0)),
       ],
       "a Unicode table changed: bump argus_index::SCHEMA_VERSION, reindex \
-       (docs/runbook.md), then update this test"
+       (docs/operations.md), then update this test"
     );
   }
 }

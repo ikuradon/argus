@@ -57,7 +57,7 @@ S5（[s5-design.md](s5-design.md)）の WebUI と S3R の API を、REQ を中�
 
 ## 3. 相対日付の廃止（文法 v3）
 
-- 検索文法から日本語の相対日付（`今日`・`昨日`・`N日前`・`今週`・`先週`）を除いた（[文法 v3](query-grammar.md)）。`since:`・`until:` は `YYYY-MM-DD`（JST の日）だけを受け付け、相対日付は 400 `invalid_date` になる。`grammar_version` は 3。
+- 検索文法から日本語の相対日付（`今日`・`昨日`・`N日前`・`今週`・`先週`）を除いた（[文法 v3](../query-grammar.md)）。`since:`・`until:` は `YYYY-MM-DD`（JST の日）だけを受け付け、相対日付は 400 `invalid_date` になる。`grammar_version` は 3。
 - 理由: 同じ式の意味が時刻で変わる。共有リンク・保存した検索・ライブ購読の照合がそれぞれ別の時刻で評価され、サーバは購読ごとに候補の条件を日付の変わり目で作り直していた。日付が固定になったので、この作り直しと `live_date_rebuilds_total`・`live_stage_seconds_total{stage="date_candidates"}` を削除した。
 - 画面では相対日付をこれまでどおり書ける。検索欄の式は検索を実行するときに、詳細検索のプリセット（今日・昨日・今週・先週・7日前・30日前）はフォームを反映するときに JST の日付へ直す。`since` には期間の初日、`until` には最終日を入れる（週は月曜〜日曜）。`猫 since:今週` を月曜 2024-03-04 に実行すると `猫 since:2024-03-04`、`until:先週` は `until:2024-03-03`。直した式が入力欄・共有リンク（§1）に残り、保存するときも日付に直して保存するので、後から開いても同じ期間を表す。入力中の下書きの検査（チップ）も直した式で行う。
 - 互換: 以前の共有リンクや保存した検索に書かれた相対日付は、開いて実行した時点で日付へ直す（その時点の「今日」）。保存した検索の版は 3 で書き、版 2 の項目は確認なしで呼び出す（確認は `live:` を語として読んでいた版 1 だけ）。HTTP API と NIP-50 の REQ を直接使うクライアント（bot など）は日付を自分で計算する必要がある。
@@ -76,11 +76,11 @@ S5（[s5-design.md](s5-design.md)）の WebUI と S3R の API を、REQ を中�
 - REQ の結果にはスコアがないので、設定の「スコアを表示」を外した（CSV・JSON の `score` 列は空）。関連度順のカーソルの期限（120 秒）と、その期限切れの表示もなくなった。S4 用の「一部の結果です」の表示（HTTP の `partial`）も外した。
 - 関連度順の自動の読み込み（§4 の無限スクロール）はしない。番号付きのページも作らない（`offset:` で作れるが、件数が「約」なので最後のページ番号が定まらない）。
 - `/api/query/parse` は HTTP のまま（チップと詳細検索のため。検索ではない）。
-- HTTP の `POST /api/search` は、従来の `{q,limit?,cursor?,sort?}` に加えて `{filter,cursor?}` を受け付ける（[API](api.md)）。`filter` は REQ と同じ NIP-01 のフィルタで、`search` が検索文、`limit` がページの件数、ほかの条件（`kinds`・`authors`・`since`・`until`・タグなど）は REQ と同じく結果を絞る。ページは従来どおり `next_cursor` で、カーソルは検索文とフィルタの条件の両方に結び付く。`{q}` の形は 823chan の bot などが使っているので変えない。
+- HTTP の `POST /api/search` は、従来の `{q,limit?,cursor?,sort?}` に加えて `{filter,cursor?}` を受け付ける（[API](../api.md)）。`filter` は REQ と同じ NIP-01 のフィルタで、`search` が検索文、`limit` がページの件数、ほかの条件（`kinds`・`authors`・`since`・`until`・タグなど）は REQ と同じく結果を絞る。ページは従来どおり `next_cursor` で、カーソルは検索文とフィルタの条件の両方に結び付く。`{q}` の形は 823chan の bot などが使っているので変えない。
 
 ## 6. Argus を入口にする
 
-- `upstream_url` を設定した serve は relay の入口になる。すべてのフィルタに `search` がある REQ と COUNT には Argus が答え、それ以外（`search` のない REQ・COUNT、EVENT、AUTH、その購読の CLOSE など）はクライアントの接続ごとに 1 本開く背後の relay への接続にそのまま流す。細かい動き（購読 ID、NIP-42、止まったときの答え、上限）は [API](api.md#入口v3-6)。
+- `upstream_url` を設定した serve は relay の入口になる。すべてのフィルタに `search` がある REQ と COUNT には Argus が答え、それ以外（`search` のない REQ・COUNT、EVENT、AUTH、その購読の CLOSE など）はクライアントの接続ごとに 1 本開く背後の relay への接続にそのまま流す。細かい動き（購読 ID、NIP-42、止まったときの答え、上限）は [API](../api.md#5-入口)。
 - 接続はクライアントごと: 背後の relay にクライアントのアドレスを `X-Forwarded-For` で渡せ、購読・認証（NIP-42）・レート制限が利用者ごとに分かれる。Pfortner の接続ごとの上流と同じ形で、複数の利用者を 1 本に束ねる形（Pfortner の route plugin の pool）はとらない。
 - 中継する文は Argus の索引・キャッシュ・ログに入れない。Argus が読むのは振り分けに必要な文の種類・購読 ID・`search` の有無だけで、イベントの中身は読まない（索引は今までどおり ingest が relay から取り込む）。
 - 背後へ送る購読の ID は Argus が振り直し、クライアントへ渡す文は送る直前にその購読がまだ生きているかを確かめる。ID を使い回すクライアントでも、古い購読の文が新しい購読（検索を含む）に混ざらない。

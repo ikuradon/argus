@@ -2186,7 +2186,7 @@ fn a_long_open_logs_bounded_progress_lines() {
 /// from author `ARGUS_FIXTURE_SEED` to the JSONL file `ARGUS_FIXTURE_OUT`, for `argus backfill`.
 /// Events differ between seeds, so each file makes a live ingest commit new documents.
 #[test]
-#[ignore = "measurement helper (docs/shutdown-report.md)"]
+#[ignore = "measurement helper (docs/history/shutdown-report.md)"]
 fn write_fixture_events() {
   let out = std::env::var("ARGUS_FIXTURE_OUT").expect("ARGUS_FIXTURE_OUT");
   let count: u64 = std::env::var("ARGUS_FIXTURE_COUNT")
@@ -2508,7 +2508,7 @@ fn the_meta_check_command_refuses_to_run_against_a_live_writer() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// D46 rework 1 (docs/shutdown-report.md, "Rework 1"): the validated file is the file that is
+// D46 rework 1 (docs/history/shutdown-report.md, "Rework 1"): the validated file is the file that is
 // opened; the full check holds the data directory lock; a failed or interrupted check never leaves
 // an old success trusted; no immediate exit once the writable handle exists.
 // ---------------------------------------------------------------------------------------------
@@ -2859,7 +2859,7 @@ fn the_redb_probe_still_guards_against_a_process_outside_the_lock_protocol() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Round 3 (docs/shutdown-report.md, "Round 3"): a linked file never keeps a proof; a rejected fast
+// Round 3 (docs/history/shutdown-report.md, "Round 3"): a linked file never keeps a proof; a rejected fast
 // open drops the database before an immediate exit is allowed; the repair window is narrow.
 // ---------------------------------------------------------------------------------------------
 
@@ -2992,7 +2992,7 @@ fn a_signal_in_the_last_repair_stage_does_not_exit_immediately() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Metadata schema 1 (docs/schema2.md): a store of the previous release is
+// Metadata schema 1 (docs/history/schema2.md): a store of the previous release is
 // not damaged. The check reports it as such and leaves its record alone; a start refuses it
 // before copying the file, so neither can mark it failed or latch safe mode.
 // ---------------------------------------------------------------------------------------------

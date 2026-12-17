@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build-time guarantees of crates/argus-serve/build.rs (docs/s5-design.md §10.5, test T26).
+# Build-time guarantees of crates/argus-serve/build.rs (docs/history/s5-design.md §10.5, test T26).
 # Walks one cargo target through: stub -> required without dist (fail) -> required with dist ->
 # modified file / source map / missing compressed file / escaping path / missing reference /
 # stray file without manifest (all fail) -> dist removed -> stub again. web/dist is restored at the end.

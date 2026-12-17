@@ -1236,7 +1236,7 @@ fn monthly_scan_time_budget_yields_to_unvisited_windows_without_removal() {
   // The startup history check confirmed `old` absent from A (before `mark`) and removed A's
   // record of it; the effect of the kind 5 stays. Schema 1 asserted that the stored original was
   // still there (a row with no sources left); schema 2 keeps no original, so this checks what it
-  // stood for: the tombstone with its cutoff (docs/schema2.md, P10).
+  // stood for: the tombstone with its cutoff (docs/history/schema2.md, P10).
   assert_eq!(
     env
       .meta()

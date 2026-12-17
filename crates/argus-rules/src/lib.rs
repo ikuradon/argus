@@ -38,7 +38,7 @@ pub fn is_expired(event: &Event, now: u64) -> bool {
 
 /// Whether a copy the judge rejected for its ID or signature shows that its source's stored copy of
 /// that ID is bad, so the ID is recorded `Invalid` for that source (`INVALID_TTL`) and later NEGs
-/// skip it (docs/invalid-rule.md). Only an exact-ID reply that fails the signature check
+/// skip it (docs/history/invalid-rule.md). Only an exact-ID reply that fails the signature check
 /// does: its content hashes to the requested ID, so it is the relay's stored event. A copy that
 /// fails the ID check is not the event of the ID it claims, and a copy from any other lane may have
 /// been changed on the way; either leaves only the ingest's in-memory hint, and the next NEG

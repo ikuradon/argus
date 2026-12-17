@@ -1,26 +1,64 @@
 # Argus
 
-やぶみ（yabu.me）の全文検索・意味検索・NIP-50 リレー。
+Nostr リレーの全文検索。上流のリレーの投稿を写し取り、日本語の全文検索を NIP-50 の REQ、
+NIP-45 の COUNT、HTTP の API、WebUI で提供する。
 
-## 上流リレーの収集設定
+- **ingest** が上流のリレーと同期し（ライブ、COUNT と Negentropy による照合、kind 5 の削除依頼と上流の
+  削除の反映、消去のブレーキ）、検索の世代を公開する。
+- **argus-mirror** が公開した世代を **OpenSearch**（Sudachi・ICU の解析）に写す。
+- **serve** が検索・COUNT・リアルタイム検索（OpenSearch の percolator）・WebUI を出し、検索以外の文を
+  背後のリレーへ中継する入口にもなる。
+- 配備は Docker Compose だけ。日次のバックアップと週次のストアの検査は ingest の中で動く。
 
-`[[sources]]` の `req_limit` は、その取り込み元に対して使うすべての
-公開経路で保証される正の最小応答上限以下に設定する。設定した値以下の件数を
-REQ で要求し、EOSE までに返らない ID を不在確認に使う。正の下限を保証
-できないときは省略する。この場合、取得は続けるが、返らない ID の出どころの
-削除を保留する。
+## 文書
 
-`absolute_input_bytes` はイベント本文の受信上限に使う。
-`[size_limits]`（本文・タグの数・イベント全体の上限）は kind 5（削除依頼）には
-適用しない。削除依頼の大きさは `absolute_input_bytes` だけで制限し、受信できた
-削除はすべて反映する。
-`neg_control_bytes` は NEG 制御フレームの受信上限に使い、既定は 2 MiB、
-最小は 128 バイト。容量を超える応答は時間窓の分割で再照合する。
+| 文書 | 内容 |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | 構成とデータの流れ、crate の一覧、tantivy の現状 |
+| [docs/query-grammar.md](docs/query-grammar.md) | 検索文法 v3 |
+| [docs/api.md](docs/api.md) | API: HTTP、WebSocket（NIP-50・NIP-45・live）、入口、WebUI の配信、NIP-11 |
+| [docs/operations.md](docs/operations.md) | 運用ガイド: 配備、更新、戻し、バックアップと復元、監視、障害の対応 |
+| [docs/configuration.md](docs/configuration.md) | 設定の一覧: `argus.toml` のすべてのキー、環境変数、`.env` |
+| [docs/formatting.md](docs/formatting.md) | Rust・WebUI 以外の整形とチェックの入口 |
+| [docs/history/](docs/history/README.md) | 計画・設計・報告の履歴（索引つき） |
+| [deploy/alloy/README.md](deploy/alloy/README.md) | 監視（Alloy、アラート）の設定例 |
 
-## 開発時のチェック
+## 開発
 
-整形ツールの導入、`just check` と `just check-all` の違いは
-[整形とチェックの手順](docs/formatting.md)を参照。
+### 道具
+
+- Rust（`rust-toolchain.toml` の版）、[just](https://github.com/casey/just)、Docker。
+- `just check` の整形の検査に shfmt・Ruff・Taplo（版は `.mise.toml`。`mise install shfmt ruff taplo`）。
+- `cargo deny`（`just check` の最後）。
+- WebUI（`web/`）とその検査だけに Node.js 24。`just check` は Node を使わない。
+- `argus-text` のビルドは UniDic の辞書の zip を取得する（`ARGUS_UNIDIC_ARCHIVE` で手元の zip を指定できる）。
+
+### よく使うコマンド
+
+```sh
+just check                 # 整形、fmt、clippy、全テスト、cargo deny、配備の静的な検査
+mise exec -- just check    # 道具を mise で入れた場合
+just web-install           # WebUI の依存（Node 24）
+just web-build             # web/dist を作る（serve が埋め込む）
+just check-all             # check に WebUI の検査・試験・ブラウザの e2e を足したもの
+just e2e                   # Docker の e2e（strfry を使う）
+```
+
+`just check` と `just check-all` の違い、整形のルールは [docs/formatting.md](docs/formatting.md)。
+
+### 手元で動かす
+
+```sh
+cargo build --locked -p argus
+./target/debug/argus --config <設定> ingest      # data_dir に書き、世代を公開する
+./target/debug/argus --config <設定> serve       # 既定は 127.0.0.1:8080（HTTP）と 8081（WebSocket）
+```
+
+設定は [`deploy/argus.toml`](deploy/argus.toml) を元に、`data_dir`、`[[sources]]`（手元のリレー）、
+`[serve]` の待ち受けをループバックに変える（[設定の一覧](docs/configuration.md)）。検索を OpenSearch で
+試すには `deploy/opensearch/` のイメージを起動し、`ARGUS_SEARCH_BACKEND=opensearch` と
+`ARGUS_OPENSEARCH_URL` を渡して `argus mirror` も動かす。OpenSearch を使う試験は `ARGUS_OS_URL` に
+使い捨ての OpenSearch を渡す（`cargo test --release -p argus-serve os_container -- --ignored`）。
 
 ## ライセンス
 

@@ -1,6 +1,6 @@
 //! A bounded, expiring, in-memory memory of IDs whose live or startup frame
 //! could not be decoded, or whose copy from a lane other than an exact-ID reply
-//! the judge rejected for its ID or signature (docs/invalid-rule.md).
+//! the judge rejected for its ID or signature (docs/history/invalid-rule.md).
 //!
 //! The hint is never a durable record and never excludes an event from
 //! anything. Its only job is to tell the hourly pass that a relay-listed ID

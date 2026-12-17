@@ -487,7 +487,7 @@ fn allowed_kind5_bootstrap_fences_first_publication_and_cli_meta_loss_rebuild() 
 // stored copy that fails the ID check records nothing under the ID it claims,
 // so every pass asks for it again (and still completes). Once B's valid copy is
 // indexed, A, which lists the ID, is one of its sources like any source that
-// lists an indexed ID (docs/invalid-rule.md, "A relay copy that never hashes to
+// lists an indexed ID (docs/history/invalid-rule.md, "A relay copy that never hashes to
 // its ID"); with a bad signature A stays out until its row expires.
 fn invalid_id_and_signature_have_source_specific_seven_day_wire_retry() {
   for rejection in [Rejection::Id, Rejection::Signature] {

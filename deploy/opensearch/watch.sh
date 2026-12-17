@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only watch of the rollback triggers (docs/runbook-opensearch.md): one line per interval, and
+# Read-only watch of the rollback triggers (docs/operations.md §8.3): one line per interval, and
 # a TRIGGER line once a limit has been exceeded for CONSECUTIVE intervals in a row. Linux only.
 #
 #   RELAY_DEVICE=<device> BASELINE_AWAIT_MS=1.2 OPENSEARCH_CONTAINER=<id> ./watch.sh | tee watch.log

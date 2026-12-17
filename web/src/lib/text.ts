@@ -1,4 +1,4 @@
-// Display safety for untrusted text (docs/s5-design.md §5.4). Everything here returns plain
+// Display safety for untrusted text (docs/history/s5-design.md §5.4). Everything here returns plain
 // strings / segments; templates render them as text nodes only.
 
 // Invisible or direction-changing characters are shown as visible ⟨U+XXXX⟩ markers.

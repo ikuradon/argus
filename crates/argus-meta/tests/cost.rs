@@ -1,4 +1,4 @@
-//! P12 (docs/schema2.md): the cost of a reconciliation window must not grow with the store again.
+//! P12 (docs/history/schema2.md): the cost of a reconciliation window must not grow with the store again.
 //! The local kind 5 set of one 15-minute window is read from a store that holds 1,000,000 kind 5
 //! events of the same source. Schema 1 decoded every stored deletion for it (5.1 s per million in
 //! the review's prototype, minutes on the production host); schema 2 reads the window's range. The bound is

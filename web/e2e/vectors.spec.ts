@@ -4,7 +4,7 @@ import { utf8ToUtf16 } from '../src/lib/queryops';
 import type { Expr } from '../src/lib/types';
 import { expect, test } from './fixtures';
 
-// The TypeScript serializer and the Rust parser must agree (docs/s5-design.md §4.4, T3).
+// The TypeScript serializer and the Rust parser must agree (docs/history/s5-design.md §4.4, T3).
 // This talks to the real `argus serve` of a stack started with a high rate limit, so the many
 // parse calls never touch the public-rate fixtures of other tests.
 const vectors = JSON.parse(readFileSync(new URL('../../tests/query-vectors.json', import.meta.url), 'utf8')) as {

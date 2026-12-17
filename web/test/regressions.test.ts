@@ -1,4 +1,4 @@
-// Regression tests for the S5 review findings (part 1). Each one failed before its fix; see docs/s5-report.md.
+// Regression tests for the S5 review findings (part 1). Each one failed before its fix; see docs/history/s5-report.md.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Controller, MAX_FRESH } from '../src/lib/controller.svelte';
 import { toCsv, toJson } from '../src/lib/csv';

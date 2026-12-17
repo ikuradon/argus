@@ -166,7 +166,7 @@ impl Writer {
       Err(error) if matches!(recovery, Recovery::Normal) && schema_one(&error) => {
         return Err(error.context(
           "meta.redb has metadata schema 1: stop ingest and run `argus meta-migrate` \
-           (docs/runbook.md)",
+           (docs/operations.md)",
         ));
       }
       Err(error) if matches!(recovery, Recovery::Normal) => {

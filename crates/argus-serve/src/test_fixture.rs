@@ -4636,7 +4636,7 @@ async fn s3r_live_park_close_waits_for_partially_flushed_event() {
   );
 }
 
-// ---- WebUI delivery (docs/s5-design.md §6, §10.1, §10.5, §10.6) ----
+// ---- WebUI delivery (docs/history/s5-design.md §6, §10.1, §10.5, §10.6) ----
 
 async fn raw_http(
   addr: std::net::SocketAddr,
@@ -4949,7 +4949,7 @@ async fn web_accept_header_decides_between_nip11_and_the_ui() {
   let fixture = GateFixture::new(ServeConfig::default()).await;
   // (Accept header, is NIP-11). Traefik matches `nostr\+json` as a substring and ignores q, case and
   // lists, so a request such as `application/nostr+json;q=0` is routed to the API pool there but
-  // is the UI (static class, static bucket) here: docs/runbook.md "WebUI の経路".
+  // is the UI (static class, static bucket) here: docs/operations.md §3.9.
   let cases = [
     ("application/nostr+json", true),
     ("Application/Nostr+JSON", true),

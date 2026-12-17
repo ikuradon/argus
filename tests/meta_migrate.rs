@@ -1,4 +1,4 @@
-//! `argus meta-migrate` with real binaries (docs/schema2.md). The previous release, of metadata
+//! `argus meta-migrate` with real binaries (docs/history/schema2.md). The previous release, of metadata
 //! schema 1, ingests the first part of a random stream of posts and kind 5 events, the current binary
 //! migrates the stopped store and ingests the rest. A second store ingests the whole stream with
 //! the current binary only. Both must end with the same documents, tombstones (the blocked set)

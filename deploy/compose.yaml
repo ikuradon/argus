@@ -122,7 +122,7 @@ services:
     # Unprivileged from the start: no capability, no_new_privs and a read-only root (x-argus).
     user: '23102:23102'
     # Search on OpenSearch is opt-in: `tantivy` (the default) never contacts it. Flip the backend in
-    # .env and recreate serve (docs/runbook-opensearch.md).
+    # .env and recreate serve (docs/operations.md).
     environment:
       ARGUS_CONFIG: /etc/argus.toml
       ARGUS_SEARCH_BACKEND: ${ARGUS_SEARCH_BACKEND:-tantivy}
@@ -133,7 +133,7 @@ services:
       ARGUS_NIP05_DENY_CIDRS: ${ARGUS_NIP05_DENY_CIDRS?List the host's own public IPv4 addresses and the organization-owned public prefixes (or set it empty)}
       # The entrance (docs/api.md): a ws:// relay that receives everything but search. Empty keeps
       # serve read-only. The relay sits on the upstream network: with it at 10.88.4.2 the value
-      # is ws://10.88.4.2:7777/ (docs/production.md §3).
+      # is ws://10.88.4.2:7777/ (docs/configuration.md §2.6).
       ARGUS_UPSTREAM_URL: ${ARGUS_UPSTREAM_URL:-}
     # serve's resolv.conf points at the managed resolver, not at Docker's, so the name is in /etc/hosts.
     extra_hosts:
@@ -153,13 +153,13 @@ services:
       net.ipv6.conf.default.disable_ipv6: '1'
     # Backend network only. The host does not publish either listener.
     expose: ['8080', '8081']
-    # Create resolver.conf with this same address before starting serve (runbook §1).
+    # Create resolver.conf with this same address before starting serve (docs/operations.md §3.3).
     dns: ['${ARGUS_RESOLVER_IP:?Set ARGUS_RESOLVER_IP to the managed IPv4 resolver}']
     # The public listeners (8080, 8081) bind only the backend address, which only
     # Traefik shares (an internal network); the metrics listener binds only the metrics address;
     # serve refuses a wildcard public listener beside a metrics address of its own. edge is the way
     # out (NIP-05), search the way to OpenSearch and upstream the way to the relay behind the
-    # entrance; nothing listens on these three (docs/production.md §3).
+    # entrance; nothing listens on these three (docs/operations.md §2.3).
     networks:
       backend:
         ipv4_address: *serve-backend-ip
@@ -197,7 +197,7 @@ services:
       retries: 3
       start_period: 30s
 
-  # Started only with `--profile search` (docs/runbook-opensearch.md).
+  # Started only with `--profile search` (docs/operations.md).
   opensearch:
     profiles: [search]
     build: ./opensearch
@@ -255,7 +255,7 @@ services:
       # /metrics on the monitoring network only.
       ARGUS_MIRROR_METRICS_ADDR: ${ARGUS_MIRROR_METRICS_IP:-10.88.3.5}:19191
       # Write load of a backfill, a rebuild or a repair; set in .env, empty means the default
-      # (docs/runbook-opensearch.md §4).
+      # (docs/operations.md §3.6).
       ARGUS_MIRROR_BULK_CONCURRENCY: ${ARGUS_MIRROR_BULK_CONCURRENCY:-} # default 8 requests
       ARGUS_MIRROR_BUILDERS: ${ARGUS_MIRROR_BUILDERS:-} # default 4 threads
       ARGUS_MIRROR_BULK_BYTES: ${ARGUS_MIRROR_BULK_BYTES:-} # default 6291456

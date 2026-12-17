@@ -3,7 +3,7 @@ import { expect, searchBox, test } from './fixtures';
 // @ts-expect-error plain JS helper
 import { liveEvent } from './fixture.mjs';
 
-// Screenshots of the main states with the synthetic fixture only (docs/s5-screens when
+// Screenshots of the main states with the synthetic fixture only (docs/screens when
 // ARGUS_SCREENS_DIR is set; otherwise a scratch directory). They are artifacts, not assertions
 // about pixels; the test fails if a state cannot be reached.
 const dir = process.env.ARGUS_SCREENS_DIR ?? '/var/tmp/argus-s5-screens';

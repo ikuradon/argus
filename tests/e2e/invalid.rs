@@ -1,4 +1,4 @@
-//! plan §10.12, docs/invalid-rule.md: a durable `Invalid` (ID, source) row is written only
+//! plan §10.12, docs/history/invalid-rule.md: a durable `Invalid` (ID, source) row is written only
 //! from an exact-ID reply, the relay asked for that ID by `ids` and delivering a copy that hashes to
 //! it and fails the signature check (or that is malformed). A copy from the live, startup or
 //! staging lane, or a copy whose content does not hash to its claimed ID, never hides that ID from

@@ -1,6 +1,6 @@
 //! The ingest metadata store (`meta.redb`).
 //!
-//! Schema 2 (docs/schema2.md) keeps a kind 5 event as facts about its targets and as the set of
+//! Schema 2 (docs/history/schema2.md) keeps a kind 5 event as facts about its targets and as the set of
 //! kind 5 IDs each source holds, in fixed binary keys:
 //!
 //! * `tomb_id`: target ID + signer -> cutoff (the latest `created_at` of a deletion of it);
@@ -548,7 +548,7 @@ impl MetaDb {
   }
 
   /// Drop the expired invalid and removal records, and every `invalid` row of reason `id`: only the
-  /// earlier rule wrote one (docs/invalid-rule.md), so this is its one-time cleanup, and a no-op
+  /// earlier rule wrote one (docs/history/invalid-rule.md), so this is its one-time cleanup, and a no-op
   /// afterwards. `stop` is polled every [`STOP_POLL_ROWS`] rows of the two tables; `Ok(false)` means
   /// it asked to give up, and then nothing is dropped.
   pub fn prune_expired(&self, now: u64, stop: &dyn Fn() -> bool) -> Result<bool, Error> {
@@ -1451,7 +1451,7 @@ impl Snapshot {
 
   /// The live `invalid` row of `(id, source)`. A row of reason `id` is never returned: a copy that
   /// fails the ID check proves nothing about the stored event of the ID it claims, and only the
-  /// earlier rule wrote one (docs/invalid-rule.md).
+  /// earlier rule wrote one (docs/history/invalid-rule.md).
   pub fn invalid(
     &self,
     id: EventId,

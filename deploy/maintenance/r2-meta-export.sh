@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Example host job (D49, docs/runbook.md "日次の書き出しを R2 に写す"): copy the complete metadata
+# Example host job (D49, docs/operations.md §6.4): copy the complete metadata
 # export generations to R2 and apply the retention there. Argus never talks to R2; the credentials
 # stay in the rclone configuration of the host. Needs rclone, jq and flock.
 #

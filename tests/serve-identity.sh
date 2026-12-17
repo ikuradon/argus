@@ -107,7 +107,7 @@ check(not upstream.get("external"), "upstream network is external")
 subnets = [entry["subnet"] for entry in (upstream.get("ipam") or {}).get("config", [])]
 check(len(subnets) == 1, f"upstream network subnets {subnets}")
 serve_upstream = (networks.get("upstream") or {}).get("ipv4_address")
-# The relay joins at 10.88.4.2 (docs/production.md §3); serve must not take that address.
+# The relay joins at 10.88.4.2 (the example in deploy/compose.yaml); serve must not take that address.
 check(serve_upstream != "10.88.4.2", "serve: on the relay's upstream address")
 # Read-only unless .env sets the relay's URL.
 check((serve.get("environment") or {}).get("ARGUS_UPSTREAM_URL") == "", "serve: ARGUS_UPSTREAM_URL is not empty by default")

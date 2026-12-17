@@ -1,4 +1,4 @@
-//! `meta-migrate` round trip (docs/schema2.md). Random streams of posts and kind 5 events are run
+//! `meta-migrate` round trip (docs/history/schema2.md). Random streams of posts and kind 5 events are run
 //! twice: through the frozen schema 1 rules into a schema 1 file written as the last schema 1
 //! revision wrote it, then migrated; and through the current rules straight into a schema 2
 //! file. Both files must hold the same tombstones (blocked set), the same kind 5 IDs per source

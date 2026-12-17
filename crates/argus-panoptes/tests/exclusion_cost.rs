@@ -1,4 +1,4 @@
-//! P12 for exclusions (docs/schema2.md): a reconciliation snapshot of one window must not read the
+//! P12 for exclusions (docs/history/schema2.md): a reconciliation snapshot of one window must not read the
 //! whole exclusion table. The store holds 250,000 exclusions with receipts of the source (events
 //! refused as from the future); 900 of them lie in the window. Before the exclusion index every
 //! snapshot scanned all exclusions with a receipt lookup each (0.75 s at 250,000 in release, more

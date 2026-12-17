@@ -121,7 +121,7 @@ impl Bucket {
 }
 
 /// Static WebUI files use their own per-client bucket so that loading the page
-/// never spends the search/NIP-11 request budget (docs/s5-design.md §10.1).
+/// never spends the search/NIP-11 request budget (docs/history/s5-design.md §10.1).
 pub const STATIC_PER_MINUTE: usize = 120;
 pub const STATIC_BURST: usize = 40;
 pub const STATIC_CONCURRENCY: usize = 32;

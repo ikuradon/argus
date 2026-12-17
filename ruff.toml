@@ -5,5 +5,5 @@ line-length = 120
 indent-style = "space"
 
 [lint.per-file-ignores]
-# One-off bench scripts kept beside their results (docs/requirements-v2.md §7).
-"docs/requirements-v2-bench/**/*.py" = ["E401", "E402", "E731", "E741", "F401", "F821"]
+# One-off bench scripts kept beside their results (docs/history/requirements-v2.md §7).
+"docs/history/requirements-v2-bench/**/*.py" = ["E401", "E402", "E731", "E741", "F401", "F821"]

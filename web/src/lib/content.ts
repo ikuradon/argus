@@ -1,4 +1,4 @@
-// Note content as display segments (docs/s5-design.md §5.4). Everything is plain text for the
+// Note content as display segments (docs/history/s5-design.md §5.4). Everything is plain text for the
 // template: links carry a validated http(s) href and nothing is ever rendered as HTML. Media URLs
 // stay links in the text; image previews are a separate list (src/lib/media.ts).
 

@@ -1,5 +1,5 @@
 //! Export a `meta.redb` that `schema2-bench` built, with the daily export's code, for the
-//! measurements of docs/meta-export.md. The store id is the one of the data directory that the
+//! measurements of docs/history/meta-export.md. The store id is the one of the data directory that the
 //! export is then restored into.
 //!
 //! Usage: `export-bench <meta.redb> <backup dir> <store id>`.

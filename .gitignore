@@ -5,3 +5,4 @@ node_modules/
 !/web/dist/.gitkeep
 /web/test-results/
 /web/playwright-report/
+/docs/screens/

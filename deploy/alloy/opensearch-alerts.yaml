@@ -1,4 +1,4 @@
-# Load only while search runs on OpenSearch (docs/runbook-opensearch.md), and remove it first in a
+# Load only while search runs on OpenSearch (docs/operations.md), and remove it first in a
 # rollback. Heap and GC have no exporter: the runbook reads them from `_nodes/stats`.
 groups:
   - name: argus-opensearch

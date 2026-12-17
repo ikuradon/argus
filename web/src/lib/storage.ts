@@ -1,4 +1,4 @@
-// localStorage: saved searches and a few preferences only (docs/s5-design.md §7.3, §10.6).
+// localStorage: saved searches and a few preferences only (docs/history/s5-design.md §7.3, §10.6).
 // No history, no events, no cursors. Everything read is validated.
 
 export interface Saved {

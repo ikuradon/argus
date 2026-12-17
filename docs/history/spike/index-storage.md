@@ -127,7 +127,7 @@ Rust クライアントの 4,096 B は自分が送る NEG ペイロードの上�
 
 `bash spike/build/run.sh` を 2 回。CPU 版 `ort 2.0.0-rc.15`／ONNX Runtime 1.31.0、Linux x86-64 GNU。release の strip 済みプローブが実際に ORT 環境を作り、**24,536,472 B**。ldd に onnxruntime の共有ライブラリ依存は無く、libstdc++、libgcc_s、libm、libc は共有リンク。Pyke の固定バイナリを Rustls でダウンロードした。モデルを実行するサイズ・性能は ML 計測の範囲。
 
-- Cargo.lock とともに、Lindera が配る辞書 ZIP のタグ＋SHA-256、ソースにフォールバックする場合のアーカイブ SHA-256、ORT CPU 配布アーカイブの SHA-256 を固定する。今回の値は [assets.json](../../crates/argus-text/assets.json)。Lindera の `prebuilt.json` と取得・ビルドスクリプト、ort-sys の `build/download/dist.tsv` と検証コードから採った。鏡像を使うときも同じハッシュを確認する。
+- Cargo.lock とともに、Lindera が配る辞書 ZIP のタグ＋SHA-256、ソースにフォールバックする場合のアーカイブ SHA-256、ORT CPU 配布アーカイブの SHA-256 を固定する。今回の値は [assets.json](../../../crates/argus-text/assets.json)。Lindera の `prebuilt.json` と取得・ビルドスクリプト、ort-sys の `build/download/dist.tsv` と検証コードから採った。鏡像を使うときも同じハッシュを確認する。
 - cargo-deny 0.22.2 の `check licenses` を候補依存のグラフ（Linux x86-64 GNU、全 feature）に通し、終了コード 0 を 2 回確認した。Tantivy・Lindera・negentropy は MIT、ORT と redb は MIT OR Apache-2.0、tokenizers と usearch は Apache-2.0、secp256k1 は CC0-1.0。内訳は ビルド結果（生データは公開版に含めない）。
 - Rust crate のライセンスとは別に辞書データの NOTICE がある。IPADIC の NAIST/ICOT の免責文と UniDic の BSD 型の通知を配布物に添付する。ORT のバイナリ配布に含まれる third-party notices と、実際に採用する完全な Rust グラフの検査は S1 で行う。
 

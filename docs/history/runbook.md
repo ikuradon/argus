@@ -36,7 +36,7 @@ PID/IPC は別。serve の一時 UDS はコンテナ内に閉じ、ingest との
 
 次を配備用 `.env` に設定する。IP は設定例の値。既存ネットワークと重なる場合は予約済み
 アドレスに置換し、`.env`（Compose）、TOML、Traefik の三か所を合わせる。
-本番の構成全体（サービス、ネットワーク、metrics、再起動時の動き）は [production.md](production.md)。
+本番の構成全体（サービス、ネットワーク、metrics、再起動時の動き）は [運用ガイド](../operations.md)。
 
 ```dotenv
 ARGUS_IMAGE=argus@sha256:<approved-digest>
@@ -131,7 +131,7 @@ HTTP 16 MiB と WS 4 MiB の送出封筒、NIP-11 の広告と wire を照合す
   mount するので、変更時には原本を置き換え、serve を再作成する。管理済み resolver は
   本番ホストのホスト上の IP でなく、Docker の転送経路上で到達する専用のアドレスを使う。
   resolver の再帰先、ログ保持と転送先を監視担当と確認する。
-- serve の通常の入口はネットワークで決まる（[production.md](production.md) §3）: 8080・8081 は backend の serve のアドレス（`listen`、`ws_listen`）、9090 は
+- serve の通常の入口はネットワークで決まる（[運用ガイド](../operations.md)）: 8080・8081 は backend の serve のアドレス（`listen`、`ws_listen`）、9090 は
   metrics ネットワークの serve のアドレス（`metrics_listen`）だけに bind し、edge と search では
   待ち受けない。backend は internal で、参加するのは共有 Traefik と serve だけ。edge を serve と共有する
   コンテナは信頼できるものに限る。
@@ -285,7 +285,7 @@ relay の進捗率は kind の完了を基にするため、件数比率では�
 原本の取り込みが冪等でも上流負荷を増やすので、台帳から再開する。spool が増え続ける、
 空き容量が不足する、上流が遅い場合は次の窓を流さない。
 
-窓は手で一つずつ流す。自動化するときもホストの timer は使わない（[production.md](production.md)
+窓は手で一つずつ流す。自動化するときもホストの timer は使わない（[運用ガイド](../operations.md)
 の原則）。窓を置いた夜だけ動かし、翌朝に成否を記録して次の入力へ進む。
 
 自動の月次全履歴照合は CLI timer とは別。`deploy/argus.toml` の
@@ -569,7 +569,7 @@ check runs only against a **stopped store**, in two places: before every ingest 
 (`just meta-check`, above) and in a planned weekly step in the night window.
 
 Ingest runs the step itself; there is no host timer and no script (the layout is in
-[production.md](production.md) §6). With a `[weekly_meta_check]` section in `argus.toml`, the
+[運用ガイド](../operations.md)). With a `[weekly_meta_check]` section in `argus.toml`, the
 long-running ingest, in order:
 
 1. at the scheduled time records a request in `weekly-check.json` (in the data directory, so it
@@ -1128,7 +1128,7 @@ R2 と通信しない**。資格情報はジョブの rclone 設定だけに置�
 書かない。`deploy/maintenance/r2-meta-export.sh` はジョブの本体の例で、環境に合わせて調整してよい
 （`tests/r2-meta-export.sh` が `just check` の中で動きを確かめる）。`rclone`、`jq`、`flock` が必要。
 
-ジョブはホストの timer にしない（[production.md](production.md) §6）。入れる
+ジョブはホストの timer にしない（[運用ガイド](../operations.md)）。入れる
 ときは rclone と資格情報だけを持つコンテナとして Compose に加え、書き出しのディレクトリを読み取り専用で
 渡す。起動の周期と指標の受け渡し（`argus_r2_meta_export_newest_timestamp_seconds` を Alloy に届ける
 方法）はそのときに決める。それまで `ArgusR2MetaExportStale` は取り込まない。
@@ -1193,7 +1193,7 @@ docker compose run --rm -T --no-deps ingest ingest --once \
 平時は `docker compose ps`、`docker compose logs --since 20m ingest serve`、
 Alloy の scrape 状態を確認する。Docker の healthcheck の失敗はアラートで運用者に
 知らせる。安全モードを自動再起動で解除しない。
-詳細は [監視の設定案](../deploy/alloy/README.md)。reader の古さ単独では
+詳細は [監視の設定案](../../deploy/alloy/README.md)。reader の古さ単独では
 障害と決めず、CURRENT、reload failure、reader availability と一緒に判断する。
 公開予定中は外部の NIP-11 と検索の検証を有効にする。計画閉鎖は監視担当に連絡して
 該当する公開アラートの設定を揃える。

@@ -1,4 +1,4 @@
-// NIP-50 over rx-nostr (docs/v3-ui-design.md §2): one forward REQ per search gives the initial
+// NIP-50 over rx-nostr (docs/history/v3-ui-design.md §2): one forward REQ per search gives the initial
 // results, EOSE, then live events on the same subscription. rx-nostr owns the socket, the
 // reconnect backoff, the re-sent REQ (its lazy `since` is evaluated again) and CLOSE; this file owns
 // what the page needs on top: which phase an event belongs to, what a CLOSED reason means, and

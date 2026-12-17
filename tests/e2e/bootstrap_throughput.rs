@@ -1,7 +1,7 @@
 //! Measurements, not gates. `history_walk_throughput` reads the startup kind 5 history
 //! of a relay that holds many kind 5 events with dense seconds, at the owner's rates (2,000 history
 //! events/s, 4 requests/s in the boost), interrupted once by SIGTERM like a night cutoff and then
-//! resumed to the end, and prints where the time and the budgets went (docs/kind5-walk.md §4). It
+//! resumed to the end, and prints where the time and the budgets went (docs/history/kind5-walk.md §4). It
 //! replaces the earlier `bootstrap_throughput`, which measured the window tree the walk removed.
 //! `count_and_neg_latency` measures what a COUNT and a NEG cost the relay.
 //!

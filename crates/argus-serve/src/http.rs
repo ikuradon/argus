@@ -666,7 +666,7 @@ const NOT_ACCEPTABLE: Failure = Failure::new(
 );
 
 /// Static WebUI requests are charged to their own per-client bucket and concurrency limit
-/// (docs/s5-design.md §10.1). NIP-11, the APIs, `/metrics` and upgrades keep the API class.
+/// (docs/history/s5-design.md §10.1). NIP-11, the APIs, `/metrics` and upgrades keep the API class.
 fn is_static(request: &Request<Incoming>, upgrade: bool) -> bool {
   let path = request.uri().path();
   *request.method() == Method::GET

@@ -21,8 +21,8 @@
 | 正の取得での窓の不一致 | `fetch_positive` が返したイベントの kind、または `created_at` が照合の kind と閉区間 `since..=until` に合わないと `Pass::Incomplete("ids_protocol")`。 |
 | 既知の原本の窓の不一致 | `resolve_before(..., true, ...)` が Panoptes から返した原本にも同じ検査がある。リレーの応答が解析できる場合も、この経路は残る。 |
 
-上の照会エラーは [relay.rs](../crates/argus-artemis/src/relay.rs)、照合側は
-[reconcile.rs](../crates/argus-ingest/src/relay/reconcile.rs) の `ids_reason`、`confirm_before`、
+上の照会エラーは [relay.rs](../../crates/argus-artemis/src/relay.rs)、照合側は
+[reconcile.rs](../../crates/argus-ingest/src/relay/reconcile.rs) の `ids_reason`、`confirm_before`、
 `Sweep::negotiate` を参照。
 
 - `Connection::read` は、テキストと扱う制御フレーム以外の受信形式をプロトコル異常として返す。
@@ -37,16 +37,16 @@
   サポート済みの `REQ` だけを渡す。COUNT と NEG の段階で生じたプロトコル異常は、
   それぞれ `count_failed`、`neg_protocol` の系統に入る。
 - 正常に復号した EVENT の暗号学的な ID・署名検査は
-  [Minos の Authenticity](../crates/argus-minos/src/lib.rs) で後から行う。
+  [Minos の Authenticity](../../crates/argus-minos/src/lib.rs) で後から行う。
   この検査の拒否は `ids_protocol` ではなく、既存の
-  [(ID, 取り込み元) の期限付き拒否](../crates/argus-rules/src/lib.rs) に入る。
+  [(ID, 取り込み元) の期限付き拒否](../../crates/argus-rules/src/lib.rs) に入る。
   wire 上のフィールド形式の検査は別段階。WebSocket のサイズ制限に達した応答は通常
   `Capacity` → `ids_limit` になるため、サイズだけでもログの理由を特定できない。
 
 `scan` はこの理由を `Pass::Incomplete` として残す。`Pass::Split` の自動分割は適用されない。
-[起動時の履歴照合](../crates/argus-ingest/src/relay/mod.rs) は残り窓を 250 ms 後に再試行し、
+[起動時の履歴照合](../../crates/argus-ingest/src/relay/mod.rs) は残り窓を 250 ms 後に再試行し、
 残りが空になって flush に成功したときに `kind5_bootstrap_finished` を記録する。
-[起動の引き継ぎ](../crates/argus-ingest/src/relay/startup.rs) は履歴完了を待つ。
+[起動の引き継ぎ](../../crates/argus-ingest/src/relay/startup.rs) は履歴完了を待つ。
 同じ窓で、取得または不在確認の応答・ローカル原本に起因する同じ不整合が再発する限り、
 ほかの窓が完了しても当該窓は残る。単発のログから次の試行の成否は判断できない。
 

@@ -1,4 +1,4 @@
-//! Embedded WebUI delivery (docs/s5-design.md §6 and §10.5–§10.6).
+//! Embedded WebUI delivery (docs/history/s5-design.md §6 and §10.5–§10.6).
 //!
 //! The files come from `build.rs` (`web/dist`, or a one-page stub when the WebUI was not
 //! built). Everything is pre-compressed at build time; nothing is compressed at run time.

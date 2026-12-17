@@ -1,6 +1,6 @@
 //! The first fetch of a source's kind 5 history: newest first by `REQ {kinds:[5], until, limit}`, one durable cursor in `k5_history.low`.
 //! Every later comparison (this re-check after a restart, the hourly, daily and monthly scans) is
-//! a NEG against `k5_seen`. See docs/kind5-walk.md.
+//! a NEG against `k5_seen`. See docs/history/kind5-walk.md.
 //!
 //! The cursor `low` means: every kind 5 event the relay held newer than `low` (when it was walked)
 //! has been sent to the writer before the cursor, so it commits with those rows or later. The next

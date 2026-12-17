@@ -7,21 +7,21 @@
 
 ## 成果物
 
-- [Compose](../deploy/compose.yaml) は非公開が既定。ingest 2 CPU / 4 GiB、serve 4 CPU /
+- [Compose](../../deploy/compose.yaml) は非公開が既定。ingest 2 CPU / 4 GiB、serve 4 CPU /
   8 GiB、夜間の backfill 1 CPU / 1 GiB。rootfs は読み取り専用。serve は別
   UID/GID で snapshots のみ読み取り専用、ingest と backfill は spool の
   `0600` に合わせて UID/GID を共有する。
 - 初版の `compose.public.yaml` は WS と backend サービスを登録した。
-  [HTTP の Traefik 設定](../deploy/traefik-http.public.yaml) は共有 in-flight と API
+  [HTTP の Traefik 設定](../../deploy/traefik-http.public.yaml) は共有 in-flight と API
   専用本文制限を設定する。
-  [静的設定例](../deploy/traefik-static.example.yaml) と
-  [backend transport](../deploy/traefik-dynamic.yaml) も同梱。
-- [Argus 設定例](../deploy/argus.toml) は yabu.me の relay を `req_limit=500`、
+  [静的設定例](../../deploy/traefik-static.example.yaml) と
+  [backend transport](../../deploy/traefik-dynamic.yaml) も同梱。
+- [Argus 設定例](../../deploy/argus.toml) は yabu.me の relay を `req_limit=500`、
   REQ 枠 2 回/秒で使用する。当時の firewall（`deploy/serve-firewall.sh`、のちに削除。今の構成は
-  [production.md](production.md)）は固定 IP の backend ACL と NIP-05 の egress 制限を追加した。
+  [運用ガイド](../operations.md)）は固定 IP の backend ACL と NIP-05 の egress 制限を追加した。
 - [runbook](runbook.md) は非公開計測・夜間 backfill・緊急閉鎖・復旧・旧資産の
-  停止まで。[Alloy 案](../deploy/alloy/README.md) に scrape と Mimir の
-  [アラート規則](../deploy/alloy/alerts.yaml) を用意した。
+  停止まで。[Alloy 案](../../deploy/alloy/README.md) に scrape と Mimir の
+  [アラート規則](../../deploy/alloy/alerts.yaml) を用意した。
 
 ## ゲート条件との対応
 

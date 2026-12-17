@@ -1,4 +1,4 @@
-// Size budgets (docs/s5-design.md §2.2, §10.7). Measured on gzip of the shipped files.
+// Size budgets (docs/history/s5-design.md §2.2, §10.7). Measured on gzip of the shipped files.
 import { gzipSync } from 'node:zlib';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';

@@ -2,8 +2,8 @@
 
 ## 実装
 
-- `argus-query` に文法 v1、UTF-8 byte 範囲つきの診断、型付き AST、JST 相対日付、正規形を実装した。[検索文法](query-grammar.md) と [共有ベクトル](../tests/query-vectors.json) は S5 と共用できる。
-- `argus-serve` に世代の読み取り専用採用、NIP-11/NIP-50、方式 B の区間照合と購読版、検索・構文解析 API、認証暗号つきカーソル、NIP-05、受付・期限・資源制限、内部 Prometheus を実装した。実バイナリの `serve` と `pythia` は共通の入口を使う。[API 契約](api.md)
+- `argus-query` に文法 v1、UTF-8 byte 範囲つきの診断、型付き AST、JST 相対日付、正規形を実装した。[検索文法](../query-grammar.md) と [共有ベクトル](../../tests/query-vectors.json) は S5 と共用できる。
+- `argus-serve` に世代の読み取り専用採用、NIP-11/NIP-50、方式 B の区間照合と購読版、検索・構文解析 API、認証暗号つきカーソル、NIP-05、受付・期限・資源制限、内部 Prometheus を実装した。実バイナリの `serve` と `pythia` は共通の入口を使う。[API 契約](../api.md)
 - 当時の版の範囲 を再照合した。S2b 確定版の差分は計画と S2b 報告書だけで、CURRENT、payload、退役時刻、origin、C23 の公開経路に設計の前提を変える変更はなかった。実装は 当時の版、fixture と世代競合の回帰試験は 当時の版、当時の版、当時の版。
 
 ## 成功条件と試験
@@ -18,7 +18,7 @@
 | C10 | `two_million_document_quote_budget`、`matching_a_and_b_on_the_same_two_million_document_snapshots`、`s3_thousand_registered_subscriptions_receive_the_entire_burst`、`tools/loadtest`。 |
 | C12 | `s3_nip11_boundaries_backed_by_wire_and_http_ingress` で意図的な構文エラー・拒否を通し、ログと metrics に識別子・検索語・エスケープ表現が出ないことを確認。`cancelled_work_holds_its_slot_until_the_blocking_worker_stops`、`json_preflight_rejects_duplicates_before_typed_decoding`、IP 別の接続・要求枠、XFF の試験。 |
 | C13 serve | `s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes`（UID 65534、PID/IPC 分離、ディレクトリ bind mount の RW=false、`pythia`、writer を停止したコピーで起動）。`stale_open_cannot_recover_when_current_advances_twice_and_latest_is_broken` と退役時刻の単体試験。 |
-| C20 | [wire fixture](../tests/nip50/wire.json) と `s3_nip11_boundaries_backed_by_wire_and_http_ingress`。広告した購読数・filter 数・ID 長・分割 frame bytes の境界、NIP-11 の CORS・Accept・Upgrade、EVENT、COUNT、AUTH、NEG、CLOSE、HTTP の分割 body 期限。 |
+| C20 | [wire fixture](../../tests/nip50/wire.json) と `s3_nip11_boundaries_backed_by_wire_and_http_ingress`。広告した購読数・filter 数・ID 長・分割 frame bytes の境界、NIP-11 の CORS・Accept・Upgrade、EVENT、COUNT、AUTH、NEG、CLOSE、HTTP の分割 body 期限。 |
 | C24 | `cursor_authentication_query_and_restart_and_exact_expiry` と `s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes`。元の 200 位、同点 ID 順、limit の途中変更、改ざん・問い違い・別プロセスの拒否、墓標で残り 199 位が消えた場合の空ページ。`http_rebuilds_pages_when_final_confirmation_observes_a_new_generation` は初回・継続の組立後に世代を進め、古い入場を返さず、元の世代に無い候補を補充しないことを確認。 |
 
 ## 固定コーパス

@@ -1684,7 +1684,7 @@ fn vocabulary(n: usize) -> String {
   }
 }
 
-/// Live step latency with many percolated subscriptions (docs/api.md: the 500 ms line).
+/// Live step latency with many percolated subscriptions (the 500 ms line of C10, docs/history/plan.md).
 /// `ARGUS_OS_URL=... cargo test -p argus-serve os_live_step_latency -- --ignored --nocapture`;
 /// `ARGUS_OS_MEASURE_SUBS` (1024), `_STEPS` (10), `_EVENTS` (200 per step) change the load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

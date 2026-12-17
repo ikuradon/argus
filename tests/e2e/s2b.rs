@@ -1097,7 +1097,7 @@ fn kind5_bootstrap_precedes_posts_and_reconcile_uses_redb_originals() {
     is(f, "NEG-OPEN", Request) && f.body[2]["kinds"] == json!([5]) && f.sent.is_some()
   });
   // Schema 2 keeps no kind 5 original to replay: one that another source recorded is fetched
-  // from this source by ID (docs/schema2.md, "known original").
+  // from this source by ID (docs/history/schema2.md, "known original").
   env.a.proxy.seen(wire, |f| {
     f.direction == Request && id_query_has(&f.body, missing_delete.id)
   });

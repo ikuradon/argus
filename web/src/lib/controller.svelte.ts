@@ -1,6 +1,6 @@
 // Search controller: one "search version" binds search, paging, retries, export and live frames
-// (docs/s5-design.md §10.2, §10.3). Every await re-checks the version before touching state.
-// Newest order runs over one NIP-50 REQ that stays open (docs/v3-ui-design.md §2); relevance order
+// (docs/history/s5-design.md §10.2, §10.3). Every await re-checks the version before touching state.
+// Newest order runs over one NIP-50 REQ that stays open (docs/history/v3-ui-design.md §2); relevance order
 // is one-shot REQs, one per page with `offset:` (§5). Searches never use the HTTP API; only the
 // parse (chips, form) does.
 

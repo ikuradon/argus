@@ -588,7 +588,7 @@ fn a_schema_one_file_is_refused_and_identified() {
 }
 
 #[test]
-// docs/invalid-rule.md: an `invalid` row of reason `id` was written only by the earlier rule,
+// docs/history/invalid-rule.md: an `invalid` row of reason `id` was written only by the earlier rule,
 // under an ID its copy did not hash to. It is never returned, and the next prune deletes it;
 // a `signature` or `malformed` row stays until it expires.
 fn an_invalid_row_of_reason_id_is_ignored_and_pruned() {

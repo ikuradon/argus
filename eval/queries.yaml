@@ -1,5 +1,5 @@
 # Argus の評価用の問い（40 問）。メンテナが作成（2026-12-02）。
-# 判定の手順は docs/plan.md §2.1。intent は判定者向けの「何を探している人か」。
+# 判定の手順は docs/history/plan.md §2.1。intent は判定者向けの「何を探している人か」。
 # type: slang=俗語・ネットスラング / katakana=カタカナ語・揺れ / name=固有名詞 / emoji=顔文字・絵文字 /
 #       mixed=英語・記号まじり / exact=完全一致 / semantic=言い換え（語が一致しなくても意味で当たってほしい）
 # 既知の 1 件探し（20 問）は評価用データの取得後に eval/known-items.yaml として別に作る（公開版には含めない。eval/README.md）（作り方は spike のタスク）。

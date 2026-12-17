@@ -19,7 +19,7 @@ argus --config argus.toml ingest --once
 argus --config argus.toml ingest
 ```
 
-`ingest` は常駐し、`--once` は spool を消化して終了時にその日の書き出しを更新する。通常の常駐時は UTC 日ごとに書き出す。拒否リストの既定の場所は `<data_dir>/denylist.json`。書式は [拒否リストの運用手順](ops/denylist.md) を参照。
+`ingest` は常駐し、`--once` は spool を消化して終了時にその日の書き出しを更新する。通常の常駐時は UTC 日ごとに書き出す。拒否リストの既定の場所は `<data_dir>/denylist.json`。書式は [拒否リストの運用手順](../operations.md#71-拒否リスト) を参照。
 
 | TOML 設定 | 既定と用途 |
 |---|---|
@@ -36,7 +36,7 @@ ingest は `<data_dir>/ingest.prom` を原子的に更新する。安全モー�
 
 ## 成功条件と試験
 
-S2a のプロセス試験と統合試験は [tests/s2a.rs](../tests/s2a.rs) に置いた。
+S2a のプロセス試験と統合試験は [tests/s2a.rs](../../tests/s2a.rs) に置いた。
 
 | 条件 | 試験と観測 |
 |---|---|

@@ -1,4 +1,4 @@
-// NIP-45 COUNT of a search (docs/v3-ui-design.md §4). rx-nostr has no COUNT, so this keeps its
+// NIP-45 COUNT of a search (docs/history/v3-ui-design.md §4). rx-nostr has no COUNT, so this keeps its
 // own small socket to the same relay: opened on the first count, closed when it has been idle for
 // a while. The server answers an approximate count (`{"count": N, "approximate": true}`).
 

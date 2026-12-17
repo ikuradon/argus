@@ -274,7 +274,7 @@ fn invalid_and_removed_sources_do_not_exclude_the_id() {
 }
 
 #[test]
-// docs/invalid-rule.md: `Invalid` is recorded only for an exact-ID reply that fails the
+// docs/history/invalid-rule.md: `Invalid` is recorded only for an exact-ID reply that fails the
 // signature check. A copy that fails the ID check, or any copy from another lane, records nothing:
 // no `Invalid` under its claimed ID, no exclusion, no document, no deletion.
 fn only_an_exact_id_reply_with_a_bad_signature_is_recorded_invalid() {

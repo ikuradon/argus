@@ -1,4 +1,4 @@
-//! Schema 2 at review scale (docs/schema2.md, measurements). Synthetic kind 5 events with about
+//! Schema 2 at review scale (docs/history/schema2.md, measurements). Synthetic kind 5 events with about
 //! 2.1 `e` targets each go through the real write path minus Tantivy and signatures: the redb
 //! reads of the writer's `View::for_events`, `argus_rules::Batch`, the receipt the writer adds,
 //! `MetaDb::record` and `prune_through`, one durable commit per batch. `MetaDb` sizes its cache

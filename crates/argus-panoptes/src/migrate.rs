@@ -1,5 +1,5 @@
-//! `argus meta-migrate`: move a stopped store from metadata schema 1 to schema 2 (docs/schema2.md,
-//! docs/runbook.md).
+//! `argus meta-migrate`: move a stopped store from metadata schema 1 to schema 2 (docs/history/schema2.md,
+//! docs/operations.md).
 //!
 //! It takes the data directory lock, so no ingest runs meanwhile. The old file is opened read-only
 //! and kept: it gets a second name (`meta-schema1-<unix>.redb`) and the new file then replaces

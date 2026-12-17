@@ -1,4 +1,4 @@
-//! The daily metadata export (D49, docs/meta-export.md).
+//! The daily metadata export (D49, docs/history/meta-export.md).
 //!
 //! A generation is two files in the backup directory:
 //!
@@ -43,7 +43,7 @@ pub(crate) const DATA_SUFFIX: &str = ".jsonl.zst";
 const MANIFEST_SUFFIX: &str = ".manifest.json";
 const TEMP_PREFIX: &str = ".export-";
 const TEMP_SUFFIX: &str = ".tmp";
-/// Measured on the 7.23 M-deletion store (docs/meta-export.md): mostly random hex, where level 3
+/// Measured on the 7.23 M-deletion store (docs/history/meta-export.md): mostly random hex, where level 3
 /// writes more bytes than level 1 and takes twice as long.
 const LEVEL: i32 = 1;
 const KEEP_DAILY: usize = 7;

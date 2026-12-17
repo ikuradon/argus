@@ -1,4 +1,4 @@
-//! P12 for source removal and kind 5 snapshots (docs/schema2.md): next to 250,000 kind 5 events
+//! P12 for source removal and kind 5 snapshots (docs/history/schema2.md): next to 250,000 kind 5 events
 //! the source holds, the removal of a replaced post must not read the source's kind 5 rows, and a
 //! kind 5 snapshot of one window reads only that window. Before the fix a removal whose ID was no
 //! longer a document read every kind 5 row of the window into memory, whatever the kind of the

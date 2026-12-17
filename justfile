@@ -10,12 +10,12 @@ check: check-format check-artemis-deps check-backfill-deps check-night check-mai
 check-format:
   bash tools/format-extra.sh native
 
-# Pre-upgrade gate for ingest (docs/runbook.md, "Stopping, upgrading and starting ingest"): stop ingest
-# gracefully, then run the full integrity check on a copy of state/meta.redb. The check takes the
-# data directory lock (.ingest.lock) and refuses to run beside a writer. A failure stops here with
-# a non-zero exit and the upgrade must not continue. Needs the usual compose environment, and the
-# binary of the image that is selected now must have the `meta-check` command (see the runbook for
-# the first upgrade to a release that has it).
+# Pre-upgrade gate for ingest (docs/operations.md §5.2): stop ingest gracefully, then run the full
+# integrity check on a copy of state/meta.redb. The check takes the data directory lock
+# (.ingest.lock) and refuses to run beside a writer. A failure stops here with a non-zero exit and
+# the upgrade must not continue. Needs the usual compose environment, and the binary of the image
+# that is selected now must have the `meta-check` command (docs/history/runbook.md covers the first
+# upgrade to a release that has it).
 meta-check compose="deploy/compose.yaml":
   docker compose -f {{compose}} stop -t 60 ingest
   docker compose -f {{compose}} run --rm --no-deps ingest meta-check
@@ -102,7 +102,7 @@ web-e2e-firefox: web-build
 
 web-screens: web-build
   ARGUS_REQUIRE_WEB=1 cargo build --locked -p argus
-  cd web && ARGUS_SCREENS_DIR={{justfile_directory()}}/docs/s5-screens npx playwright test e2e/screens.spec.ts
+  cd web && ARGUS_SCREENS_DIR={{justfile_directory()}}/docs/screens npx playwright test e2e/screens.spec.ts
 
 web-embed-check: web-build
   bash tests/web-embed.sh

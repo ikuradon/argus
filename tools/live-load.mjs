@@ -10,7 +10,7 @@
 // serve refuses max_total_subscriptions above 4,096 and reserves a fixed 64 MiB for subscription
 // memory (about 7,700 one-filter REQs). --subs above 4,096 needs a measurement-only build with a
 // wider range in Limits::new and a larger SUBSCRIPTION_BYTES (crates/argus-serve/src/resources.rs);
-// docs/v3-ui-design.md §2.1 says which rows used one.
+// docs/history/v3-ui-design.md §2.1 says which rows used one.
 //
 // Phases: register the subscriptions (REQ with `limit` and live:true, paced), a steady event
 // rate, bursts, and optionally a storm (every connection closed and opened again at once, like a

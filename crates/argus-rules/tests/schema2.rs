@@ -1,5 +1,5 @@
 //! Schema 2 keeps a kind 5 event as facts about its targets (tombstones) plus the set of kind 5 IDs
-//! each source holds. These tests prove that this changes nothing a reader can see (docs/schema2.md,
+//! each source holds. These tests prove that this changes nothing a reader can see (docs/history/schema2.md,
 //! P1 to P5): the frozen schema 1 rules (`legacy`) and the current rules give the same documents,
 //! exclusions, replacements, source removals, per-source kind 5 sets and blocked posts for random
 //! streams, and the properties hold in both orders, across commits and for duplicates.

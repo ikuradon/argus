@@ -143,7 +143,7 @@ groups:
       - alert: ArgusR2MetaExportStale
         # Written by the job that copies the exports to R2 (deploy/maintenance/r2-meta-export.sh, D49)
         # after a run that succeeded: absent when it never did. Load this rule only together with
-        # the job and a way for its metric to reach the scrape (docs/production.md).
+        # the job and a way for its metric to reach the scrape (docs/operations.md).
         # `for` is the day of grace of the absent arm, so the age arm starts at one day and pages at
         # an age of two.
         expr: |

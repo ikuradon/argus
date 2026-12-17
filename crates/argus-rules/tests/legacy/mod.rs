@@ -1,5 +1,5 @@
 //! The deletion rules of the last schema 1 revision, frozen as the reference for the differential
-//! test of schema 2 (P3 in docs/schema2.md). Only the types the schema changed are copied; the
+//! test of schema 2 (P3 in docs/history/schema2.md). Only the types the schema changed are copied; the
 //! unchanged ones come from `argus_rules`. Do not edit except to keep it compiling.
 #![allow(dead_code, clippy::all)]
 
