@@ -111,7 +111,7 @@ C10 の完了世代メトリクスを追加したら、JS fixture に同じ batc
 
 ### 修正前の観測
 
-- Rust 1.100.0、Node.js 24.22.3。辞書は `spike/build/assets.json` の SHA-256 に一致するローカルの UniDic を使用。
+- Rust 1.100.0、Node.js 24.22.3。辞書は `crates/argus-text/assets.json` の SHA-256 に一致するローカルの UniDic を使用。
 - 上記の単独実行は終了 101。3 件すべて、本体が期待する動作を満たさず失敗した（31.59 秒）。
 - HTTP は継続枠の使用を確認でき、保持中の継続は解放後 200 だった。保持中の初回は `503 {"code":"busy","message":"error: search busy"}`。
 - ライブは worker を 15.5 秒止めた後、軽い購読の最初のフレームが `["CLOSED","light","error: live catch-up unavailable"]`。

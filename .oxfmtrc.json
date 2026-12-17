@@ -10,8 +10,6 @@
     "data/**",
     "**/target/**",
     "**/node_modules/**",
-    "spike/**/results/**",
-    "spike/s0b/results-*.json",
     "eval/queries.yaml",
     "tests/query-vectors.json",
     "tests/nip50/wire.json",

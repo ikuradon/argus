@@ -1,5 +1,9 @@
 # Argus S0a 埋め込みとベクトル索引
 
+> 2026-12-17: `spike/` の試作コードはリポジトリから削除した。本書が挙げる `spike/` のパスは、削除より前の git の履歴にある。生の計測結果は公開版に含めない。
+
+> 意味検索（ruri-v3）は後の段階で実装する。埋め込みとベクトル索引の試作コード（`spike/ml/`、`spike/vectors/`）は、`spike/` を削除したコミット（2026-12-17）より前の git の履歴にある。
+
 このホストの 4 コアでは、128 トークン上限で調べた 4 モデルのいずれも D6 の全件 30 時間に届かなかった。310m は FP32・int8 とも問いの p95 が 50 ms を超えた。S0b の CPU 計測は 30m FP32 を基準に、品質評価用の候補として同じ 30m の int8 を独立に比較する。310m を選ぶ場合は、夜間枠と初期対象期間を明示して D6 の再決定が必要。
 
 ベクトル索引の初期実装は **USearch HNSW の f16、50 万行を上限とする不変断片**を推す。実 ruri-v3-30m の 2,048 行では、HNSW f16 の recall@100 が 2 回とも 0.989、i8 は 0.903–0.905。20 万行の符号化負荷試験では IVF-PQ の容量が小さかった。ruri-v3 で IVF-PQ を採る条件は、QA 用の実埋め込みでの recall と再採点を含むフィルタ付き遅延を追加で測って決める。
@@ -38,7 +42,7 @@ mise x uv@0.13.10 -- uv pip install --no-cache --python "$py" -r eval/fetch/requ
 
 ローカルの KVM VM、Intel Xeon Gold 6140、16 vCPU。計測プロセスに `taskset` で指定本数の CPU を許可し、ORT intra-op を同じ本数、inter-op を 1 に設定した。4・16 コアの比較には他ジョブを含むホストの負荷差がある。ベンチ同士の 4 コア測定は原則 CPU 集合を分け、16 コア測定は同時実行も含む。12/2 23:54 JST の `/proc/pressure/cpu` は `some avg10=67.35`、メモリの `full avg300=11.83`。コアを指定しても専有にはならないため、反復の幅を性能の実測として扱う。計測値は本番ホストの実測値に換算していない。
 
-- Python 3.12、ONNX Runtime 1.24.4、CPU EP。FP32 は 30m・130m・310m に公開 ONNX、70m に PyTorch eager からのローカル export を使用。int8 は同じ配布元の動的量子化版、70m は `MatMul`・`Gather` の動的量子化を使用。model SHA-256 は計測 JSON に収録した。 [配布元 30m](https://huggingface.co/onnx-community/ruri-v3-30m-ONNX) · [配布元 130m](https://huggingface.co/onnx-community/ruri-v3-130m-ONNX) · [配布元 310m](https://huggingface.co/onnx-community/ruri-v3-310m-ONNX) · [リビジョン一覧](../../spike/ml/models.json)
+- Python 3.12、ONNX Runtime 1.24.4、CPU EP。FP32 は 30m・130m・310m に公開 ONNX、70m に PyTorch eager からのローカル export を使用。int8 は同じ配布元の動的量子化版、70m は `MatMul`・`Gather` の動的量子化を使用。model SHA-256 は計測 JSON に収録した。 [配布元 30m](https://huggingface.co/onnx-community/ruri-v3-30m-ONNX) · [配布元 130m](https://huggingface.co/onnx-community/ruri-v3-130m-ONNX) · [配布元 310m](https://huggingface.co/onnx-community/ruri-v3-310m-ONNX) · リビジョン一覧（`spike/ml/models.json`、削除済み）
 - 文書と問いはそれぞれモデル推奨の前置きを加え、attention mask 付き平均 pooling と L2 正規化を行う。標準計測は決定的な 2,000 件サンプルの先頭 64 件、長さ順に batch 32、128 トークン打ち切り。問い 40 件は batch 1 で個別のトークン化から正規化まで測る。RSS は各プロセスのピーク。セッションロードとウォームアップは時間から除く。
 - 4 モデルの tokenizer.json は SHA-256 が一致した。200,000 件すべての未切り詰め文書長（prefix と特殊トークン込み）は p50 23、p90 157、p95 243、p99 558。最大 103,322。上限 128、256、512 でそれぞれ 26,614 件（13.31%）、7,022 件（3.51%）、2,235 件（1.12%）を切り詰める。 日別件数と長さの分布（生データは公開版に含めない）
 - 40 問は p50 8、p95 と最大 10 トークン。CPU の 64 件文書サンプルは p50 25、p95 242、最大 386。512 上限の試行でも 512 トークンに達する文書は無かったため、全コーパスの長文尾の処理時間は別途見込む。
@@ -145,7 +149,7 @@ done
 
 ### C17 と断片
 
-広いフィルタは kind 1 かつ時刻中央値以前の 92,711 行。ANN 後の ID 集合で判定し、k=100, 200, 400, 800, 1,600 の順で増やす。IVF は同じ集合の bitmap selector をリスト走査中にも試す。厳密な分岐の実測は FP32 ベクトル読み出し・dot・上位 100 件の抽出を含む。tantivy の候補取得・保存形式のデコード・世代照合は未計測。5,000・10,000・25,000・50,000 行を `taskset -c 15`、BLAS 1 スレッドで測定した。4 次元設定 × 2 回の p95 は 10,000 行で 11.3–141.8 ms、50,000 行で 156.0–2,506.0 ms。N_exact は 10,000 を負荷試験の初期値にする。N_exact を上回り、回収できた生存候補が不足する場合は `partial: true` とする。 [閾値測定コード](../../spike/vectors/exact_sweep.py) · 1 回目（生データは公開版に含めない） · 2 回目（生データは公開版に含めない）
+広いフィルタは kind 1 かつ時刻中央値以前の 92,711 行。ANN 後の ID 集合で判定し、k=100, 200, 400, 800, 1,600 の順で増やす。IVF は同じ集合の bitmap selector をリスト走査中にも試す。厳密な分岐の実測は FP32 ベクトル読み出し・dot・上位 100 件の抽出を含む。tantivy の候補取得・保存形式のデコード・世代照合は未計測。5,000・10,000・25,000・50,000 行を `taskset -c 15`、BLAS 1 スレッドで測定した。4 次元設定 × 2 回の p95 は 10,000 行で 11.3–141.8 ms、50,000 行で 156.0–2,506.0 ms。N_exact は 10,000 を負荷試験の初期値にする。N_exact を上回り、回収できた生存候補が不足する場合は `partial: true` とする。 閾値測定コード（`spike/vectors/exact_sweep.py`、削除済み） · 1 回目（生データは公開版に含めない） · 2 回目（生データは公開版に含めない）
 
 256 次元の f16 断片を Rust `usearch` から `view` し、候補の生存集合を bool 配列にした `filtered_search` も 2 回測った。p95 は 6.05–9.30 ms、recall@100 は 0.8015。同じファイルの Python 側で候補数を段階的に増やした方式は p95 11.66–12.92 ms、recall@100 0.8093。双方とも 100 件未満の応答は 0/120。広い条件では Rust の述語を第一候補とする。C6 の tantivy 同一世代での最終照合は両経路に必要。 [Rust の API](https://unum-cloud.github.io/USearch/rust/index.html) · native 実測 1（生データは公開版に含めない） · native 実測 2（生データは公開版に含めない）
 

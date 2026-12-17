@@ -4,7 +4,6 @@ WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
-COPY spike/build/assets.json spike/build/assets.json
 COPY --from=unidic /unidic.zip /tmp/unidic.zip
 RUN ARGUS_UNIDIC_ARCHIVE=/tmp/unidic.zip cargo build --locked --release -p argus \
   && install -D target/release/argus /out/argus \

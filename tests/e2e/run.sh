@@ -11,7 +11,7 @@ if ! command -v docker >/dev/null || ! timeout 10s docker info >/dev/null 2>&1; 
 fi
 
 if ! docker image inspect argus-spike-strfry:4cd3cf6 >/dev/null 2>&1; then
-  bash spike/strfry/build.sh
+  bash tests/strfry/build.sh
 fi
 docker build --tag argus-e2e-strfry:4cd3cf6 tests/e2e
 

@@ -1,33 +1,4 @@
-data := env_var_or_default("ARGUS_SPIKE_DATA", "data")
-eval_data := env_var_or_default("ARGUS_EVAL_DATA", data / "eval")
-
-# Run the local S0a probes. The production R2 script is a separate entry point.
-spike: spike-tantivy spike-r2 spike-eval spike-live spike-strfry spike-build spike-ml spike-vectors
-
-spike-tantivy:
-  bash spike/tantivy/run.sh
-
-spike-r2:
-  bash spike/r2/run-minio.sh
-
-spike-eval:
-  ARGUS_EVAL_DATA="{{eval_data}}" bash spike/eval/run.sh
-
-spike-live:
-  ARGUS_EVAL_DATA="{{eval_data}}" bash spike/live/run.sh
-
-spike-strfry:
-  bash spike/strfry/build.sh
-  bash spike/strfry/run.sh
-
-spike-build:
-  bash spike/build/run.sh
-
-spike-ml *models="30m 70m 130m":
-  if test -f spike/ml/run-cpu.sh; then bash spike/ml/run-cpu.sh "{{data}}" {{models}}; fi
-
-spike-vectors input=env_var_or_default("ARGUS_ANN_INPUT", data / "ml-runs/stress") label="ngram" *dimensions="768 256 384 512":
-  if test -f spike/vectors/run-ann.sh; then bash spike/vectors/run-ann.sh "{{data}}" "{{input}}" "{{label}}" {{dimensions}}; fi
+eval_data := env_var_or_default("ARGUS_EVAL_DATA", "data/eval")
 
 check: check-format check-artemis-deps check-backfill-deps check-night check-maintenance check-serve-identity
   cargo fmt --all --check

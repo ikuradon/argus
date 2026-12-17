@@ -12,7 +12,6 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
-COPY spike/build/assets.json spike/build/assets.json
 COPY --from=web /web/dist web/dist
 ENV ARGUS_REQUIRE_WEB=1
 RUN cargo build --locked --release -p argus \

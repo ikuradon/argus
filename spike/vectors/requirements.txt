@@ -1,4 +1,0 @@
--r ../ml/requirements.txt
-faiss-cpu==1.13.2
-usearch==2.23.0
-scikit-learn==1.9.1

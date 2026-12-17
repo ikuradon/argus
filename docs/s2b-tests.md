@@ -10,7 +10,7 @@ just e2e
 cargo test --locked -p argus --test s2b foundation_ -- --ignored --nocapture
 ```
 
-`just e2e` は Docker の daemon を確認し、fork `4cd3cf6` の既存イメージを使う。必要なら `spike/strfry/build.sh` が `STRFRY_SOURCE` のローカル checkout と固定されたサブモジュールからビルドする。e2e イメージには Alpine の `lmdb-tools` と、実 LMDB カーソルを保留する試験用プローブを追加する。Docker を使えない環境で明示的に省く場合は `ARGUS_E2E_ALLOW_NO_DOCKER=1`。これは Docker 有無の判定だけに適用する。並列数の既定は 4（`ARGUS_E2E_TEST_THREADS`）。C23 の許容 p95 は既定 5 秒（`ARGUS_E2E_LIVE_P95_SECONDS`）。
+`just e2e` は Docker の daemon を確認し、fork `4cd3cf6` の既存イメージを使う。必要なら `tests/strfry/build.sh` が `STRFRY_SOURCE` のローカル checkout と固定されたサブモジュールからビルドする。e2e イメージには Alpine の `lmdb-tools` と、実 LMDB カーソルを保留する試験用プローブを追加する。Docker を使えない環境で明示的に省く場合は `ARGUS_E2E_ALLOW_NO_DOCKER=1`。これは Docker 有無の判定だけに適用する。並列数の既定は 4（`ARGUS_E2E_TEST_THREADS`）。C23 の許容 p95 は既定 5 秒（`ARGUS_E2E_LIVE_P95_SECONDS`）。
 
 試験ごとの一時ディレクトリに設定、spool、メタデータ、公開世代を置く。Docker と WebSocket プロキシはそれぞれ独立したループバックポートを割り当てる。strfry への書き込みと `scan` はプロキシを経由しない。接続遮断はプロキシで既存の経路を切り、新規の接続も破棄する。購読配信だけの破棄、指定フレームの保留・置換、Docker の pause、管理者削除、実 ingest の SIGKILL を別々に使える。Docker の bind 衝突に限り、失敗したコンテナを消去・確認し、新しい名前と動的ポートで最大 5 回起動を試みる。コンテナは成功時とパニック時に破棄し、実行単位のラベルで残存を確認する。Docker の既定のネットワークを使うため、試験用ネットワークの作成はない。
 

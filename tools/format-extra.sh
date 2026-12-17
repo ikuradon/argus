@@ -6,8 +6,7 @@ git rev-parse --git-dir >/dev/null
 source_files() {
   git ls-files -z -- "$@" \
     ':(exclude,glob)web/**' ':(exclude,glob)data/**' \
-    ':(exclude,glob)**/target/**' ':(exclude,glob)**/node_modules/**' \
-    ':(exclude,glob)spike/**/results/**'
+    ':(exclude,glob)**/target/**' ':(exclude,glob)**/node_modules/**'
 }
 
 case "${1:-}" in

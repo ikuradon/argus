@@ -7,11 +7,11 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const ASSETS: &str = include_str!("../../spike/build/assets.json");
+const ASSETS: &str = include_str!("assets.json");
 const ARCHIVE_ENV: &str = "ARGUS_UNIDIC_ARCHIVE";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-  println!("cargo:rerun-if-changed=../../spike/build/assets.json");
+  println!("cargo:rerun-if-changed=assets.json");
   println!("cargo:rerun-if-env-changed={ARCHIVE_ENV}");
   let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
   let assets: Value = serde_json::from_str(ASSETS)?;

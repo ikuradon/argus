@@ -1,5 +1,7 @@
 # Argus S0a（PoC）報告
 
+> 2026-12-17: `spike/` の試作コードはリポジトリから削除した。本書が挙げる `spike/` のパスは、削除より前の git の履歴にある。生の計測結果は公開版に含めない。
+
 状態: 完了。配備先と同じ種類の機械での埋め込みの計測（S0b）から移せる教訓を §1.1b に記した。int8 の出力の一致（parity）は時間切れで取れていない（§1.4）。計画は docs/plan.md（v4、未承認。S0a だけ PoC として許可）。
 詳細: [索引・置き場所・同期](spike/index-storage.md)、[埋め込みとベクトル](spike/ml-vectors.md)、QA: [索引とキーワードの判定](spike/qa-index-keyword.md)、[埋め込みの測り直し](spike/qa-embedding-remeasure.md)、[意味検索の判定](spike/qa-semantic-judge.md)。
 

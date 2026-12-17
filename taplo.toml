@@ -1,5 +1,5 @@
 include = ["**/*.toml"]
-exclude = ["**/rustfmt.toml", "web/**", "target/**", "**/target/**", "data/**", "spike/**/results/**"]
+exclude = ["**/rustfmt.toml", "web/**", "target/**", "**/target/**", "data/**"]
 
 [formatting]
 indent_string = "  "

@@ -12,7 +12,7 @@ fi
 image=argus-spike-strfry:4cd3cf6
 repo=${STRFRY_SOURCE:-"$HOME/src/strfry"}
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  bash spike/strfry/build.sh
+  bash tests/strfry/build.sh
 fi
 
 config=$(mktemp)

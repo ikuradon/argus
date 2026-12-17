@@ -70,7 +70,7 @@ flowchart LR
 
 - **C25 のエスケープ規則はリード承認により変更した。** strfry（tao::json）互換を第一に使う。7 種は短縮形、残る C0 と DEL は小文字の `\u00xx`。第一の計算で ID が不一致の場合に限り、7 種だけをエスケープする NIP-01 の文字どおりの形式を試す。署名は一致した ID に対して検証し、成功時の形式を `argus_ingest_id_serialization_total{form=tao|nip01_literal}` に数える。理由は、コーパスの 1 件が U+000B を含み、`\u000b` でエスケープして初めて strfry の ID と一致するため。
 - サイズ上限の初期値を本文 64 KiB、タグ 2,000、イベントの JSON 256 KiB とした。TOML の `[size_limits]` で調整できる。判定列の版には設定済みのサイズ上限と拒否リストの鍵集合も含める。NIP-40 の期限タグが複数ある場合は、有効な時刻の最小値を採る。
-- UniDic のビルドは [PoC の固定値](../spike/build/assets.json) から公開 ZIP を取得し、SHA-256 検証後に展開してバイナリに含める。通常は `curl` と `unzip` が必要。ビルドホストがオフラインの場合は Cargo の依存を先に `cargo fetch --locked` または vendor で用意し、固定 ZIP の絶対パスを `ARGUS_UNIDIC_ARCHIVE` に指定して `cargo build --offline --locked` を使う。指定 ZIP も同じハッシュで検証する。単体バイナリを配る場合は展開した UniDic の `NOTICE.txt` を添付する。
+- UniDic のビルドは [PoC の固定値](../crates/argus-text/assets.json) から公開 ZIP を取得し、SHA-256 検証後に展開してバイナリに含める。通常は `curl` と `unzip` が必要。ビルドホストがオフラインの場合は Cargo の依存を先に `cargo fetch --locked` または vendor で用意し、固定 ZIP の絶対パスを `ARGUS_UNIDIC_ARCHIVE` に指定して `cargo build --offline --locked` を使う。指定 ZIP も同じハッシュで検証する。単体バイナリを配る場合は展開した UniDic の `NOTICE.txt` を添付する。
 - CLI は `--config` または `ARGUS_CONFIG` から TOML を読み、`ARGUS_DATA_DIR`、`ARGUS_DENYLIST`、`ARGUS_ARTEMIS_CAPACITY`、`ARGUS_PANOPTES_CAPACITY` が個別設定を上書きする。TOML の `[[sources]]` に `id`、`transport = { type = "relay", url = "ws://127.0.0.1:7777" }` または `transport = { type = "spool", directory = "data/spool" }`、kind・NEG 窓・レート上限・信頼度を記述できる。
 
 ## S2 への申し送りと未確認事項

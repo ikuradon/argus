@@ -5,9 +5,5 @@ line-length = 120
 indent-style = "space"
 
 [lint.per-file-ignores]
-# Preserve the existing spike code during the formatting migration.
-"spike/ml/qa-embedding-ann.py" = ["E401", "E741"]
-"spike/ml/qa-embedding-pool.py" = ["E741"]
-"spike/s0b/image/bench.py" = ["F401"]
 # One-off bench scripts kept beside their results (docs/requirements-v2.md §7).
 "docs/requirements-v2-bench/**/*.py" = ["E401", "E402", "E731", "E741", "F401", "F821"]

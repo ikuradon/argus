@@ -33,7 +33,7 @@ charset = unset
 trim_trailing_whitespace = unset
 
 # Keep generated output and evaluation data in their original formats.
-[{target/**,**/target/**,node_modules/**,**/node_modules/**,data/**,spike/**/results/**,spike/s0b/results-*.json}]
+[{target/**,**/target/**,node_modules/**,**/node_modules/**,data/**}]
 indent_style = unset
 indent_size = unset
 end_of_line = unset

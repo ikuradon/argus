@@ -11,9 +11,8 @@
 | JavaScript・YAML | oxfmt 0.81.0、oxlint 1.96.0（`web/package-lock.json`） | ルートの設定で空白 2 個。JS は WebUI と同様の引用符・折り返し、正当性の lint。YAML は oxfmt の YAML 対応を使用 |
 | C・Dockerfile・justfile | 手整形 | C のブロックと継続、Dockerfile の継続、just のレシピとその中の字下げを空白 2 個でそろえる |
 
-Ruff の既存コードの例外は 3 ファイルだけ。QA の `qa-embedding-ann.py` に
-`E401/E741`、`qa-embedding-pool.py` に `E741`、spike の
-`s0b/image/bench.py` に `F401` を設定した。今回は既存の import と変数名を保つ。
+Ruff の既存コードの例外は、使い捨ての計測スクリプトの `docs/requirements-v2-bench/**/*.py` だけ
+（`ruff.toml`）。`spike/` の 3 ファイルの例外は、`spike/` を 2026-12-17 に削除したときに外した。
 
 ## チェックの入口
 
@@ -42,8 +41,7 @@ mise exec node@24.22.3 -- just check-all
 - `web/`、Rust のソースと `rustfmt.toml`。Markdown のハード改行は保持する。
 - `tests/query-vectors.json`、`tests/nip50/wire.json`、`tests/` の JSONL、
   評価入力 `eval/queries.yaml`。
-- ロックファイル、生成物（`target/`、`node_modules/`、`data/` など）、
-  spike の測定結果。
+- ロックファイル、生成物（`target/`、`node_modules/`、`data/` など）。
 - Makefile は既定のレシピ区切りのタブを保つ。here-doc、文字列や設定内の空白は
   データとして保つ。
 

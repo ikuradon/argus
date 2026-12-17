@@ -1,5 +1,7 @@
 # Argus S0a 索引・置き場所・同期
 
+> 2026-12-17: `spike/` の試作コードはリポジトリから削除した。本書が挙げる `spike/` のパスは、削除より前の git の履歴にある。生の計測結果は公開版に含めない。
+
 対象は計画 v4 の §3.2・§3.3・§3.5・§3.6。実測環境は Ubuntu 26.04.1 x86-64、Xeon Gold 6140、16 論理 CPU、RAM 約 30 GiB、Docker 29.10.1 rootless、Rust 1.100.0。ML 計測と共有の開発機で測定した。以下は S1 のための推奨であり、本番の負荷試験や計画の承認は別途必要。
 
 | 決定点 | 推奨 |
@@ -109,7 +111,7 @@ CJK 2-gram 構成の残りの欄は `created_at` 10.6、`expiration` 2.8、`id` 
 
 ## 5. strfry fork との相互接続
 
-`bash spike/strfry/build.sh` で fork `4cd3cf6` とその固定サブモジュールを読み取り、Alpine コンテナで `make -j4 OPT=-O2`。初回 Docker build **343.906 秒**（アーカイブの作成時間を除く）。続けて `bash spike/strfry/run.sh` を 2 回。テスト中はループバックでだけ署名付き合成イベントを投げ、MAX の境界確認のため COUNT 上限 500、`maxSyncEvents` 520、REQ 上限 500 にした。
+`bash spike/strfry/build.sh`（現在は `tests/strfry/build.sh`）で fork `4cd3cf6` とその固定サブモジュールを読み取り、Alpine コンテナで `make -j4 OPT=-O2`。初回 Docker build **343.906 秒**（アーカイブの作成時間を除く）。続けて `bash spike/strfry/run.sh` を 2 回。テスト中はループバックでだけ署名付き合成イベントを投げ、MAX の境界確認のため COUNT 上限 500、`maxSyncEvents` 520、REQ 上限 500 にした。
 
 | 確認 | 2 回の結果 |
 | --- | --- |
@@ -125,13 +127,13 @@ Rust クライアントの 4,096 B は自分が送る NEG ペイロードの上�
 
 `bash spike/build/run.sh` を 2 回。CPU 版 `ort 2.0.0-rc.15`／ONNX Runtime 1.31.0、Linux x86-64 GNU。release の strip 済みプローブが実際に ORT 環境を作り、**24,536,472 B**。ldd に onnxruntime の共有ライブラリ依存は無く、libstdc++、libgcc_s、libm、libc は共有リンク。Pyke の固定バイナリを Rustls でダウンロードした。モデルを実行するサイズ・性能は ML 計測の範囲。
 
-- Cargo.lock とともに、Lindera が配る辞書 ZIP のタグ＋SHA-256、ソースにフォールバックする場合のアーカイブ SHA-256、ORT CPU 配布アーカイブの SHA-256 を固定する。今回の値は [assets.json](../../spike/build/assets.json)。Lindera の `prebuilt.json` と取得・ビルドスクリプト、ort-sys の `build/download/dist.tsv` と検証コードから採った。鏡像を使うときも同じハッシュを確認する。
+- Cargo.lock とともに、Lindera が配る辞書 ZIP のタグ＋SHA-256、ソースにフォールバックする場合のアーカイブ SHA-256、ORT CPU 配布アーカイブの SHA-256 を固定する。今回の値は [assets.json](../../crates/argus-text/assets.json)。Lindera の `prebuilt.json` と取得・ビルドスクリプト、ort-sys の `build/download/dist.tsv` と検証コードから採った。鏡像を使うときも同じハッシュを確認する。
 - cargo-deny 0.22.2 の `check licenses` を候補依存のグラフ（Linux x86-64 GNU、全 feature）に通し、終了コード 0 を 2 回確認した。Tantivy・Lindera・negentropy は MIT、ORT と redb は MIT OR Apache-2.0、tokenizers と usearch は Apache-2.0、secp256k1 は CC0-1.0。内訳は ビルド結果（生データは公開版に含めない）。
 - Rust crate のライセンスとは別に辞書データの NOTICE がある。IPADIC の NAIST/ICOT の免責文と UniDic の BSD 型の通知を配布物に添付する。ORT のバイナリ配布に含まれる third-party notices と、実際に採用する完全な Rust グラフの検査は S1 で行う。
 
 ## 再実行と片付け
 
-`just spike` は本書のローカル試験を順に実行する。個別には `just spike-tantivy`、`just spike-r2`、`just spike-eval`、`just spike-live`、`just spike-strfry`、`just spike-build`。評価データの既定パスは共有データの `eval/` で、`ARGUS_EVAL_DATA` で指定できる。評価・ライブの一時索引は既定で `eval/` の隣の `s0a-index/` に置く。別のディスクを使う場合は `ARGUS_SPIKE_SCRATCH` で指定する。rclone・cargo-deny をそれぞれ `RCLONE_BIN`・`CARGO_DENY_BIN` で指定できる。ML と vectors の入口は ML 計測のスクリプトが存在するときに呼ぶ。
+`just spike` は本書のローカル試験を順に実行していた（レシピは `spike/` とともに 2026-12-17 に削除）。個別には `just spike-tantivy`、`just spike-r2`、`just spike-eval`、`just spike-live`、`just spike-strfry`、`just spike-build`。評価データの既定パスは共有データの `eval/` で、`ARGUS_EVAL_DATA` で指定できる。評価・ライブの一時索引は既定で `eval/` の隣の `s0a-index/` に置く。別のディスクを使う場合は `ARGUS_SPIKE_SCRATCH` で指定する。rclone・cargo-deny をそれぞれ `RCLONE_BIN`・`CARGO_DENY_BIN` で指定できる。ML と vectors の入口は ML 計測のスクリプトが存在するときに呼ぶ。
 
 本書の各スクリプトを個別に実行し、`just --dry-run spike` で集約時の呼び出しを確認した。最初に使った `/tmp` はユーザー容量制限付きの tmpfs で、ライブ索引の全体と評価の再試行を書き切れなかった。予備評価の成功 1 回は `spike/eval/results/run-tmpfs.json` に保存し、ローカルディスクに一時索引を移して再計測した。
 

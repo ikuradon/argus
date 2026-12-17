@@ -16,8 +16,6 @@ To rerun an evaluation, fetch your own corpus of 200,000 events with `fetch/corp
 scripts check that size). Keep the ID list, the manifest and your own known items beside the
 corpus (for example in `data/eval/`), not in the repository:
 
-- `spike/eval/run.sh` reads the known items from `$ARGUS_EVAL_DATA/known-items.yaml`, or from
-  `ARGUS_KNOWN_ITEMS`.
 - `tools/prepare-s3-measurements CORPUS_DIRECTORY WORK_DIRECTORY` expects `events.jsonl.zst`,
   `manifest.sha256`, `corpus-ids.txt` and `known-items.yaml` in `CORPUS_DIRECTORY`.
 

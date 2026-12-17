@@ -1,5 +1,7 @@
 # 埋め込みの測り直し（S0a の QA）
 
+> 2026-12-17: `spike/` の試作コードはリポジトリから削除した。本書が挙げる `spike/` のパスは、削除より前の git の履歴にある。生の計測結果は公開版に含めない。
+
 - 対象: S0a の ML 計測の版。プロダクトのコードと最初の ML 計測の結果ファイルは変更していない。
 - 環境: 開発機（KVM、16 vCPU、int8 専用の積和命令なし）、ORT 1.24.4、同じ venv・モデル・tokenizer・sample-2000。測り直しと項目 6 は同じ夜に続けて実行した。
 - 追加物: `spike/ml/qa-embedding-run.sh`・`qa-embedding-rerun.sh`（計測）、`qa-embedding-pool.py`（層別 2 万件・埋め込み・プール）、`qa-embedding-ann.py`（ANN の実ベクトル recall）。プール（ID・順位・cos）は評価データと同じく公開版に含めない（`eval/README.md`）。ベクトルなどの大きなものは `data/ml-runs/qa-embedding/`。
