@@ -14,7 +14,8 @@
     | 'download'
     | 'clock'
     | 'filter'
-    | 'radio';
+    | 'radio'
+    | 'globe';
   let { name, size = 18 }: { name: Name; size?: number } = $props();
 </script>
 
@@ -40,6 +41,9 @@
   {:else if name === 'bookmark'}<path d="M6 4h12v16l-6-4-6 4z" />
   {:else if name === 'link'}<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" /><path
       d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"
+    />
+  {:else if name === 'globe'}<circle cx="12" cy="12" r="9" /><path
+      d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"
     />
   {:else if name === 'help'}<circle cx="12" cy="12" r="9" /><path
       d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.7"

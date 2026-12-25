@@ -1,9 +1,11 @@
-import { countOperators, renderValue, serialize } from './serialize';
-import type { Expr, Predicate } from './types';
+import { t } from './i18n/index.svelte';
+import { countOperators, renderValue, serialize, uncounted } from './serialize';
+import type { Expr, Order, Predicate } from './types';
 
 export type Path = number[];
 
-export const LIMITS = { chars: 256, bytes: 1024, operators: 5 } as const;
+/** `chars`: without the values of `feed:`, `in:` and `me:`; `total`: with them. */
+export const LIMITS = { chars: 256, total: 1024, bytes: 1024, operators: 8 } as const;
 
 const pred = (predicate: Predicate): Expr => ({ type: 'predicate', predicate });
 const isLive = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'live';
@@ -101,8 +103,9 @@ export function checkLimits(ast: Expr | null): LimitReport {
   const bytes = new TextEncoder().encode(text).length;
   const operators = ast ? countOperators(ast) : 0;
   let reason: LimitReport['reason'];
-  if (chars > LIMITS.chars) reason = 'chars';
-  else if (bytes > LIMITS.bytes) reason = 'bytes';
+  const free = ast ? uncounted(ast) : 0;
+  if (chars - free > LIMITS.chars || chars > LIMITS.total) reason = 'chars';
+  else if (bytes - free > LIMITS.bytes) reason = 'bytes';
   else if (operators > LIMITS.operators) reason = 'operators';
   return { ok: !reason, chars, bytes, operators, reason };
 }
@@ -178,20 +181,8 @@ export function keyed(key: string, value: string): string {
 export function wordFragment(text: string): { fragment: string; quoted: boolean } {
   const word = text.trim();
   const bare = renderValue(word, false);
-  const risky = bare !== word || word === 'OR' || word.startsWith('-') || /^[a-z]+:/.test(word);
+  const risky = bare !== word || word === 'OR' || word.startsWith('-') || /^[a-z_]+:/.test(word);
   return risky ? { fragment: renderValue(word, true), quoted: true } : { fragment: word, quoted: false };
-}
-
-export function utf8ToUtf16(text: string, byteOffset: number): number {
-  const enc = new TextEncoder();
-  let bytes = 0;
-  let units = 0;
-  for (const ch of text) {
-    if (bytes >= byteOffset) break;
-    bytes += enc.encode(ch).length;
-    units += ch.length;
-  }
-  return units;
 }
 
 export interface Chip {
@@ -201,46 +192,49 @@ export interface Chip {
   text: string;
   negated: boolean;
   ignored: boolean;
+  /** The list of `in:` (`30000:<hex>:<d>`), which is shown by its name. */
+  list?: string;
   /** Branches of an OR group, each removable on its own. */
   branches?: Chip[];
   /** Nodes the chips cannot represent are shown as one read-only "expression" chip. */
   opaque?: boolean;
 }
 
-const LABELS: Record<string, string> = {
-  word: '語',
-  quote: 'フレーズ',
-  from: '投稿者',
-  mention: '宛先',
-  reply: '返信先',
-  kind: 'kind',
-  tag: 'タグ',
-  since: '開始',
-  until: '終了',
-  has: '含む',
-  site: 'サイト',
-  mode: 'mode',
-  live: 'リアルタイム',
-  include: '無視',
-  language: '無視',
-  nsfw: '無視',
-  sentiment: '無視',
-  domain: '無視'
-};
-const IGNORED = new Set(['include', 'language', 'nsfw', 'sentiment', 'domain']);
+const IGNORED = new Set(['sentiment', 'domain']);
+
+/** The server warns about these (`include:` other than `spam`, `nsfw:false`); the modifiers are accepted. */
+function ignoredPredicate(predicate: Predicate): boolean {
+  if (predicate.type === 'include') return predicate.value !== 'spam';
+  if (predicate.type === 'nsfw') return !predicate.value;
+  return IGNORED.has(predicate.type);
+}
 
 export function chipsOf(ast: Expr | null): Chip[] {
   if (!ast) return [];
+  const text = t().chips;
   const make = (node: Expr, path: Path, negated: boolean): Chip => {
     if (node.type === 'predicate') {
-      const t = node.predicate.type;
-      return { path, kind: t, label: LABELS[t] ?? t, text: serialize(node), negated, ignored: IGNORED.has(t) };
+      const type = node.predicate.type;
+      return {
+        path,
+        kind: type,
+        label:
+          type === 'is'
+            ? ((text.is as Record<string, string>)[node.predicate.value] ?? type)
+            : type === 'reactions'
+              ? text.reactions[node.predicate.value.count]
+              : ((text.labels as Record<string, string>)[type] ?? type),
+        text: serialize(node),
+        negated,
+        ignored: ignoredPredicate(node.predicate),
+        ...(node.predicate.type === 'in' ? { list: node.predicate.value } : {})
+      };
     }
     if (node.type === 'or') {
       return {
         path,
         kind: 'or',
-        label: 'いずれか',
+        label: text.either,
         text: serialize(node),
         negated,
         ignored: false,
@@ -249,11 +243,29 @@ export function chipsOf(ast: Expr | null): Chip[] {
     }
     if (node.type === 'not') {
       const inner = make(node.child, [...path, 0], true);
-      return { ...inner, path, negated: true, label: `除外: ${inner.label}`, text: serialize(node) };
+      return { ...inner, path, negated: true, label: text.not(inner.label), text: serialize(node) };
     }
-    return { path, kind: 'expr', label: '式', text: serialize(node), negated, ignored: false, opaque: true };
+    return { path, kind: 'expr', label: text.expression, text: serialize(node), negated, ignored: false, opaque: true };
   };
   return topChildren(ast).map((c, i) => make(c, topChildren(ast).length === 1 && ast.type !== 'and' ? [] : [i], false));
+}
+
+/**
+ * The expression limited to one time range (the count graph's "narrow to this bucket"): `offset:`
+ * removed, `since:`/`until:` terms of the top-level AND replaced, the new pair ANDed to the whole
+ * expression (a root OR is parenthesised by the serializer). Null when the result is over the
+ * grammar's limits.
+ */
+export function withRange(ast: Expr | null, since: string, until: string): Expr | null {
+  const base = ast ? stripModifier(ast, isOffset) : null;
+  const dated = (e: Expr) => e.type === 'predicate' && (e.predicate.type === 'since' || e.predicate.type === 'until');
+  const rest = base ? topChildren(base).filter((e) => !dated(e)) : [];
+  const at = (type: 'since' | 'until', value: string): Expr => ({
+    type: 'predicate',
+    predicate: { type, value: { type: 'instant', value } }
+  });
+  const next = fromChildren([...rest, at('since', since), at('until', until)]) as Expr;
+  return checkLimits(next).ok ? next : null;
 }
 
 /** Adds an AND term to the expression; a root OR is parenthesised by the serializer. */
@@ -303,18 +315,59 @@ export function quoteV1Live(text: string): string {
   return out;
 }
 
-const isSort = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'sort';
-
-/** The order a top-level `sort:` asks for; newest when there is none. */
-export function sortOf(ast: Expr | null): 'newest' | 'relevance' {
-  const s = ast ? findModifier(ast, isSort) : undefined;
-  return s?.type === 'predicate' && s.predicate.type === 'sort' ? s.predicate.value : 'newest';
+/**
+ * The text without `me:` (grammar 9), which names the reader: what is shared must not. It stands
+ * once, never negated and never alone as an OR branch, so dropping the word leaves a valid query.
+ */
+export function withoutMe(text: string): string {
+  const parts = text.split(/((?:[^\s()"]|"(?:\\.|[^"\\])*"?)+)/u);
+  const kept = parts.filter((p) => !/^me[:：]/iu.test(p));
+  if (kept.length === parts.length) return text;
+  return kept
+    .join('')
+    .replace(/\(\s*\)/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
 }
 
-/** Sets the order: top-level `sort:` leaves are removed, and `sort:relevance` is appended when asked for (newest is the default). */
-export function withSort(ast: Expr | null, value: 'newest' | 'relevance'): Expr | null {
+function addressesOf(ast: Expr | null, type: 'feed' | 'in'): string[] {
+  if (!ast) return [];
+  if (ast.type === 'and' || ast.type === 'or') return [...new Set(ast.children.flatMap((c) => addressesOf(c, type)))];
+  if (ast.type === 'not') return addressesOf(ast.child, type);
+  return ast.type === 'predicate' && ast.predicate.type === type ? [ast.predicate.value as string] : [];
+}
+/** The addresses of the feeds an expression names (`31890:<hex>:<d>`). */
+export const feedsOf = (ast: Expr | null): string[] => addressesOf(ast, 'feed');
+/** The addresses of the lists of people an expression names (`30000:<hex>:<d>`). */
+export const listsOf = (ast: Expr | null): string[] => addressesOf(ast, 'in');
+
+const isSort = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'sort';
+
+const isSimilar = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'similar';
+
+/** The expression has `similar:` (grammar 6): a one-shot search in relevance order, never counted. */
+export function hasSimilar(ast: Expr | null): boolean {
+  return ast ? findModifier(ast, isSimilar) !== undefined : false;
+}
+
+const isPerAuthor = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'per_author';
+
+/** The expression has `per_author:` (grammar 7): pages may come back short, and counts ignore it. */
+export function hasPerAuthor(ast: Expr | null): boolean {
+  return ast ? findModifier(ast, isPerAuthor) !== undefined : false;
+}
+
+/** The order a top-level `sort:` asks for; when there is none, relevance with `similar:`, else newest. */
+export function sortOf(ast: Expr | null): Order {
+  const s = ast ? findModifier(ast, isSort) : undefined;
+  if (s?.type === 'predicate' && s.predicate.type === 'sort') return s.predicate.value;
+  return hasSimilar(ast) ? 'relevance' : 'newest';
+}
+
+/** Sets the order: top-level `sort:` leaves are removed, and another than newest (the default) is appended. */
+export function withSort(ast: Expr | null, value: Order): Expr | null {
   const base = ast ? stripModifier(ast, isSort) : null;
   const rest = base ? topChildren(base) : [];
-  if (value === 'relevance') rest.push(pred({ type: 'sort', value }));
+  if (value !== 'newest') rest.push(pred({ type: 'sort', value }));
   return fromChildren(rest);
 }

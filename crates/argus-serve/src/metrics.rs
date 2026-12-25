@@ -18,9 +18,15 @@ pub(crate) struct Metrics {
   pub live: Histogram,
   pub live_stages: CounterVec,
   pub live_cache: IntCounterVec,
+  pub following_lists: IntCounterVec,
+  pub feeds: IntCounterVec,
+  pub lists: IntCounterVec,
   pub registration_in_flight: IntGauge,
   live_publication: Mutex<LivePublication>,
   pub live_park_expired: IntCounter,
+  pub live_prefix_refused: IntCounter,
+  /// Authors on the bot list (`is:bot`); -1 until it is first loaded.
+  pub bot_authors: IntGauge,
   pub ws_live_park_closed: IntCounter,
   pub live_credits: IntGauge,
   pub initial_worker_unhealthy: IntGauge,
@@ -43,15 +49,24 @@ pub(crate) struct Metrics {
   pub registered: IntGauge,
   pub work: IntGaugeVec,
   http_stage: HistogramVec,
-  pub search_backend: IntGaugeVec,
   pub os_errors: IntCounterVec,
   relay_connections: IntCounterVec,
   relay_messages: IntCounterVec,
   relay_rejected: IntCounterVec,
   pub os_dropped_hits: IntCounter,
   pub os_overfetch_pages: IntCounter,
+  /// Query embeddings of semantic and hybrid searches (cache misses), seconds.
+  pub semantic_embed: Histogram,
+  /// Semantic and hybrid searches by result: `ok`, `cached` (query vector from the cache), `busy`
+  /// (no embedding permit in time), `unavailable` (the index has no vectors yet).
+  pub semantic_requests: IntCounterVec,
   pub os_rejected_documents: IntCounter,
   pub mirror_behind: IntGauge,
+  /// Search duration by path (`http`, `req`, `count`, `aggregate`), mode and operator class
+  /// ([`crate::heavy::Shape`]).
+  search_seconds: HistogramVec,
+  /// Searches by path, mode and outcome ([`crate::heavy::outcome`]).
+  search_outcomes: IntCounterVec,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -142,6 +157,53 @@ impl Metrics {
     for result in ["hit", "miss", "full"] {
       live_cache.with_label_values(&[result]);
     }
+    let following_lists = IntCounterVec::new(
+      opts(
+        "following_lists_total",
+        "Follow lists resolved for following: (hit: cached set, miss: read from a list, unknown: no list, too_large: refused)",
+      ),
+      &["result"],
+    )?;
+    for result in ["hit", "miss", "unknown", "too_large"] {
+      following_lists.with_label_values(&[result]);
+    }
+    let feeds = IntCounterVec::new(
+      opts(
+        "feeds_total",
+        "Named feeds read for feed: by result, and queries refused for feeds in a circle or too deep",
+      ),
+      &["result"],
+    )?;
+    for result in [
+      "ok",
+      "feed_not_found",
+      "invalid_feed",
+      "unsupported_feed",
+      "feed_too_large",
+      "feed_cycle",
+      "feed_too_deep",
+    ] {
+      feeds.with_label_values(&[result]);
+    }
+    let lists = IntCounterVec::new(
+      opts(
+        "lists_total",
+        "Lists resolved for in: (hit: cached set, miss: read from a list, not_found, empty: names nobody, too_large: refused)",
+      ),
+      &["result"],
+    )?;
+    for result in ["hit", "miss", "not_found", "empty", "too_large"] {
+      lists.with_label_values(&[result]);
+    }
+    let bot_authors = IntGauge::with_opts(opts(
+      "bot_authors",
+      "Authors whose newest profile says bot (is:bot, topics), -1 until first loaded",
+    ))?;
+    bot_authors.set(-1);
+    let live_prefix_refused = IntCounter::with_opts(opts(
+      "live_prefix_refused_total",
+      "Live subscriptions refused for the cap on distinct word prefixes",
+    ))?;
     let live_park_expired = IntCounter::with_opts(opts(
       "live_park_expired_total",
       "Live versions whose shared delivery wait limit expired",
@@ -241,13 +303,6 @@ impl Metrics {
       ]),
       &["class", "generation", "stage"],
     )?;
-    let search_backend = IntGaugeVec::new(
-      opts(
-        "search_backend_info",
-        "The search backend (always opensearch)",
-      ),
-      &["backend"],
-    )?;
     let os_errors = IntCounterVec::new(
       opts("os_errors_total", "Failed OpenSearch requests by kind"),
       &["kind"],
@@ -302,6 +357,21 @@ impl Metrics {
       "os_overfetch_pages_total",
       "Extra OpenSearch pages fetched because rechecks dropped hits",
     ))?;
+    let semantic_embed = hist(
+      "semantic_embed_seconds",
+      "Query embeddings of semantic and hybrid searches (cache misses)",
+      vec![0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.0],
+    )?;
+    let semantic_requests = IntCounterVec::new(
+      opts(
+        "semantic_requests_total",
+        "Semantic and hybrid searches by result",
+      ),
+      &["result"],
+    )?;
+    for result in ["ok", "cached", "busy", "unavailable"] {
+      semantic_requests.with_label_values(&[result]);
+    }
     let os_rejected_documents = IntCounter::with_opts(opts(
       "os_rejected_documents_total",
       "Live documents OpenSearch could not percolate (taken as matching no leaves)",
@@ -310,14 +380,39 @@ impl Metrics {
       "mirror_behind",
       "1 while search is unavailable or the index is behind the store beyond the lag limits",
     ))?;
+    let search_seconds = HistogramVec::new(
+      HistogramOpts::new(
+        "argus_serve_search_seconds",
+        "Search duration by path, mode and operator class (heavy-query monitoring)",
+      )
+      .buckets(vec![
+        0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0,
+      ]),
+      &["path", "mode", "class"],
+    )?;
+    let search_outcomes = IntCounterVec::new(
+      opts(
+        "search_outcomes_total",
+        "Searches by path, mode and outcome (ok, timeout, rejected, invalid, error)",
+      ),
+      &["path", "mode", "outcome"],
+    )?;
+    for path in ["http", "req", "count", "aggregate"] {
+      for outcome in ["ok", "timeout", "rejected", "invalid", "error"] {
+        search_outcomes.with_label_values(&[path, "keyword", outcome]);
+      }
+    }
     for collector in [
-      Box::new(search_backend.clone()) as Box<dyn prometheus::core::Collector>,
+      Box::new(search_seconds.clone()) as Box<dyn prometheus::core::Collector>,
+      Box::new(search_outcomes.clone()),
       Box::new(os_errors.clone()),
       Box::new(relay_connections.clone()),
       Box::new(relay_messages.clone()),
       Box::new(relay_rejected.clone()),
       Box::new(os_dropped_hits.clone()),
       Box::new(os_overfetch_pages.clone()),
+      Box::new(semantic_embed.clone()),
+      Box::new(semantic_requests.clone()),
       Box::new(os_rejected_documents.clone()),
       Box::new(mirror_behind.clone()),
       Box::new(queries.clone()),
@@ -327,8 +422,13 @@ impl Metrics {
       Box::new(live.clone()),
       Box::new(live_stages.clone()),
       Box::new(live_cache.clone()),
+      Box::new(following_lists.clone()),
+      Box::new(feeds.clone()),
+      Box::new(lists.clone()),
       Box::new(registration_in_flight.clone()),
       Box::new(live_park_expired.clone()),
+      Box::new(live_prefix_refused.clone()),
+      Box::new(bot_authors.clone()),
       Box::new(ws_live_park_closed.clone()),
       Box::new(live_credits.clone()),
       Box::new(initial_worker_unhealthy.clone()),
@@ -363,9 +463,14 @@ impl Metrics {
       live,
       live_stages,
       live_cache,
+      following_lists,
+      feeds,
+      lists,
       registration_in_flight,
       live_publication: Mutex::default(),
       live_park_expired,
+      live_prefix_refused,
+      bot_authors,
       ws_live_park_closed,
       live_credits,
       initial_worker_unhealthy,
@@ -388,16 +493,58 @@ impl Metrics {
       registered,
       work,
       http_stage,
-      search_backend,
       os_errors,
       relay_connections,
       relay_messages,
       relay_rejected,
       os_dropped_hits,
       os_overfetch_pages,
+      semantic_embed,
+      semantic_requests,
       os_rejected_documents,
       mirror_behind,
+      search_seconds,
+      search_outcomes,
     })
+  }
+
+  /// Records a finished search of `path` (heavy-query monitoring): its duration by mode and
+  /// operator class, its outcome (`failure`: status and code, None when it succeeded), and a log line of
+  /// its shape when it took [`crate::heavy::SLOW_SEARCH`] or more. Never terms, keys or content.
+  pub fn finish_search(
+    &self,
+    path: &'static str,
+    shape: &crate::heavy::Shape,
+    elapsed: Duration,
+    failure: Option<(u16, &'static str)>,
+  ) {
+    let (mode, class) = (shape.mode(), shape.class());
+    let outcome = crate::heavy::outcome(failure);
+    let code = failure.map(|(_, code)| code);
+    self
+      .search_seconds
+      .with_label_values(&[path, mode, class])
+      .observe(elapsed.as_secs_f64());
+    self
+      .search_outcomes
+      .with_label_values(&[path, mode, outcome])
+      .inc();
+    if elapsed >= crate::heavy::SLOW_SEARCH {
+      tracing::warn!(
+        phase = "slow_search",
+        path,
+        mode,
+        class,
+        outcome,
+        code = code.unwrap_or("ok"),
+        ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        filters = shape.filters(),
+        words = shape.words(),
+        quotes = shape.quotes(),
+        near = shape.near(),
+        operators = %shape.operators(),
+      );
+    }
   }
 
   pub fn record_search(&self, timing: SearchTiming, end_batch: Option<u64>) {

@@ -40,7 +40,7 @@ struct Inner {
   mapping: Option<u32>,
   pits: HashMap<String, Vec<Doc>>,
   next_pit: u64,
-  leaves: BTreeMap<LeafId, String>,
+  leaves: BTreeMap<LeafId, Value>,
   sentinel: Option<String>,
   resets: u64,
   /// Origins whose `_source` cannot be decoded: a feed that reaches one fails (`Decode`).
@@ -68,9 +68,61 @@ fn folded(text: &str) -> String {
     .collect()
 }
 
-/// A `match`/`match_phrase` clause on `content`: its text is a substring of the content. A text
-/// with nothing left after folding matches (`zero_terms_query: all`).
+/// A text clause on `content`:
+/// - `match`/`match_phrase`: its text is a substring of the content (a text with nothing left
+///   after folding matches, `zero_terms_query: all`);
+/// - `prefix`: a word of the content (letters and digits) starts with it;
+/// - `intervals`: its phrases are substrings as the rules combine them (gaps and order are not
+///   counted; a `not_contained_by` filter is not applied). The container tests check the real
+///   counting.
 fn text_matches(clause: &Value, content: &str) -> bool {
+  if let Some(body) = clause.get("prefix") {
+    let stem = body
+      .as_object()
+      .and_then(|fields| fields.values().next())
+      .and_then(|options| options.get("value").or(Some(options)))
+      .and_then(Value::as_str)
+      .unwrap_or_default();
+    return argus_text::normalize(content)
+      .split(|c: char| !c.is_alphanumeric())
+      .any(|word| word.starts_with(stem));
+  }
+  if let Some(body) = clause.get("more_like_this") {
+    // a word of the post (split at whitespace) in the content
+    let content = folded(content);
+    return body["like"]
+      .as_str()
+      .unwrap_or_default()
+      .split_whitespace()
+      .any(|word| content.contains(&folded(word)));
+  }
+  if let Some(body) = clause.get("intervals") {
+    let rule = body
+      .as_object()
+      .and_then(|fields| fields.values().next())
+      .unwrap_or(&Value::Null);
+    return interval_matches(rule, content);
+  }
+  phrase_matches(clause, content)
+}
+
+fn interval_matches(rule: &Value, content: &str) -> bool {
+  let Some((kind, body)) = rule.as_object().and_then(|object| object.iter().next()) else {
+    return false;
+  };
+  let rules = || body["intervals"].as_array().into_iter().flatten();
+  match kind.as_str() {
+    "match" => {
+      let query = folded(body["query"].as_str().unwrap_or_default());
+      folded(content).contains(&query)
+    }
+    "any_of" => rules().any(|rule| interval_matches(rule, content)),
+    "all_of" => rules().all(|rule| interval_matches(rule, content)),
+    _ => false,
+  }
+}
+
+fn phrase_matches(clause: &Value, content: &str) -> bool {
   let Some(query) = clause
     .as_object()
     .and_then(|object| object.values().next())
@@ -111,6 +163,15 @@ impl Doc {
       hit
     });
     (matched, score)
+  }
+
+  /// The query spans of the named leaves of `query` this document matches.
+  fn matched(&self, query: &Value) -> Vec<argus_query::Span> {
+    let content = self.event.content.expose();
+    let names = argus_os::eval::matched_names(query, &self.document, &mut |clause| {
+      text_matches(clause, content)
+    });
+    argus_os::matched_spans(names.iter().map(String::as_str))
   }
 }
 
@@ -319,10 +380,93 @@ impl Fake {
           key,
           event: source.then(|| doc.event.clone()),
           origin_seq: source.then_some(doc.origin_seq),
+          matched: doc.matched(&body["query"]),
         })
         .collect(),
       pit_id: pit.map(str::to_owned),
       took_ms: 0,
+    })
+  }
+
+  /// The counts of an `aggregate_body` (its histogram and kinds) over the matching documents.
+  /// The words (split at whitespace) of the newest matching posts that are in at least 2 of them,
+  /// most posts first: the fake of `significant_text` over a sampler.
+  pub async fn topics(
+    &self,
+    _index: &str,
+    body: &Value,
+  ) -> Result<(Vec<argus_os::topics::Topic>, u64), Error> {
+    self.call("topics").await?;
+    let inner = self.inner.lock().unwrap();
+    let mut docs: Vec<&Doc> = inner
+      .docs
+      .values()
+      .filter(|doc| doc.matches(&body["query"]).0)
+      .collect();
+    docs.sort_by_key(|doc| std::cmp::Reverse(doc.event.created_at));
+    docs.truncate(argus_os::topics::SAMPLE);
+    let mut counts = BTreeMap::<String, u64>::new();
+    for doc in &docs {
+      let words: std::collections::BTreeSet<&str> =
+        doc.event.content.expose().split_whitespace().collect();
+      for word in words {
+        *counts.entry(word.to_owned()).or_default() += 1;
+      }
+    }
+    let mut topics: Vec<_> = counts
+      .into_iter()
+      .filter(|(word, count)| *count >= 2 && argus_os::topics::keep(word))
+      .map(|(text, count)| argus_os::topics::Topic {
+        text,
+        count,
+        background: count,
+      })
+      .collect();
+    topics.sort_by(|a, b| b.count.cmp(&a.count).then(a.text.cmp(&b.text)));
+    topics.truncate(argus_os::topics::MAX_TOPICS);
+    Ok((topics, docs.len() as u64))
+  }
+
+  pub async fn aggregate(
+    &self,
+    _index: &str,
+    body: &Value,
+  ) -> Result<argus_os::aggregate::Aggregation, Error> {
+    self.call("aggregate").await?;
+    let inner = self.inner.lock().unwrap();
+    let histogram = &body["aggs"]["times"]["histogram"];
+    let number = |path: &str| histogram.pointer(path).and_then(Value::as_i64).unwrap_or(0);
+    let (width, offset) = (number("/interval"), number("/offset"));
+    let (min, max) = (
+      number("/extended_bounds/min"),
+      number("/extended_bounds/max"),
+    );
+    let start = |at: i64| (at - offset).div_euclid(width) * width + offset;
+    let mut times: Vec<(i64, u64)> = (0..=(start(max) - start(min)) / width)
+      .map(|i| (start(min) + i * width, 0))
+      .collect();
+    let mut kinds = BTreeMap::<u16, u64>::new();
+    for doc in inner
+      .docs
+      .values()
+      .filter(|doc| doc.matches(&body["query"]).0)
+    {
+      let at = i64::try_from(doc.event.created_at).unwrap();
+      times[usize::try_from((start(at) - start(min)) / width).unwrap()].1 += 1;
+      *kinds.entry(doc.event.kind).or_default() += 1;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let other_kinds = kinds
+      .iter()
+      .skip(argus_os::aggregate::MAX_KINDS)
+      .map(|(_, count)| count)
+      .sum();
+    kinds.truncate(argus_os::aggregate::MAX_KINDS);
+    Ok(argus_os::aggregate::Aggregation {
+      times,
+      kinds,
+      other_kinds,
     })
   }
 
@@ -345,6 +489,7 @@ impl Fake {
       .docs
       .values()
       .filter(|doc| doc.origin_seq > after && doc.origin_seq <= upto)
+      .filter(|doc| !argus_os::HIDDEN_KINDS.contains(&doc.event.kind))
       .map(|doc| FeedDoc {
         origin_seq: doc.origin_seq,
         event: doc.event.clone(),
@@ -358,6 +503,36 @@ impl Fake {
     {
       return Err(Error::Decode);
     }
+    Ok(docs)
+  }
+
+  /// Profiles as [`argus_os::Client::profiles`]; `bot_word` as a substring (the fake has no
+  /// analyzer).
+  pub async fn profiles(
+    &self,
+    after: u64,
+    upto: u64,
+    now: u64,
+    size: usize,
+    bot_word: bool,
+  ) -> Result<Vec<argus_os::Profile>, Error> {
+    self.call("profiles").await?;
+    let inner = self.inner.lock().unwrap();
+    let mut docs: Vec<_> = inner
+      .docs
+      .values()
+      .filter(|doc| doc.origin_seq > after && doc.origin_seq <= upto && doc.event.kind == 0)
+      .filter(|doc| argus_rules::expiration(&doc.event).is_none_or(|at| at > now))
+      .filter(|doc| !bot_word || doc.event.content.expose().contains("bot"))
+      .map(|doc| argus_os::Profile {
+        origin_seq: doc.origin_seq,
+        pubkey: doc.event.pubkey,
+        created_at: doc.event.created_at,
+        content: doc.event.content.expose().clone(),
+      })
+      .collect();
+    docs.sort_by_key(|doc| doc.origin_seq);
+    docs.truncate(size);
     Ok(docs)
   }
 
@@ -382,7 +557,11 @@ impl Fake {
     leaves: &'a [TextLeaf],
   ) -> Result<Option<&'a TextLeaf>, Error> {
     self.call("analyze").await?;
-    Ok(leaves.iter().find(|leaf| folded(&leaf.text).is_empty()))
+    Ok(
+      leaves
+        .iter()
+        .find(|leaf| leaf.analysed().iter().any(|text| folded(text).is_empty())),
+    )
   }
 
   pub async fn reset_live(&self) -> Result<LiveIndex, Error> {
@@ -398,7 +577,7 @@ impl Fake {
     })
   }
 
-  pub async fn put_leaves(&self, leaves: &[(LeafId, String)]) -> Result<(), Error> {
+  pub async fn put_leaves(&self, leaves: &[(LeafId, Value)]) -> Result<(), Error> {
     self.call("put_leaves").await?;
     let mut inner = self.inner.lock().unwrap();
     if inner.sentinel.is_none() {
@@ -408,8 +587,8 @@ impl Fake {
         reason: None,
       });
     }
-    for (id, text) in leaves {
-      inner.leaves.insert(id.clone(), text.clone());
+    for (id, query) in leaves {
+      inner.leaves.insert(id.clone(), query.clone());
     }
     Ok(())
   }
@@ -435,16 +614,13 @@ impl Fake {
       return Err(Error::SentinelMissing);
     }
     let mut result = Percolation::default();
-    for (id, text) in &inner.leaves {
-      let query = argus_os::leaf_query(text, false);
+    for (id, query) in &inner.leaves {
       let slots: Vec<usize> = documents
         .iter()
         .enumerate()
         .filter(|(_, document)| {
           let content = document["content"].as_str().unwrap_or_default();
-          argus_os::eval::matches(&query, document, &mut |clause| {
-            text_matches(clause, content)
-          })
+          argus_os::eval::matches(query, document, &mut |clause| text_matches(clause, content))
         })
         .map(|(slot, _)| slot)
         .collect();
@@ -477,6 +653,9 @@ fn the_fake_searches_pages_and_percolates() {
     let context = argus_os::Context {
       now: 1,
       keys: &keys,
+      following: &argus_os::NO_FOLLOWING,
+      bots: &argus_os::NO_BOTS,
+      similar: None,
     };
     let parsed = argus_query::parse("好き").unwrap();
     let translation =
@@ -508,7 +687,11 @@ fn the_fake_searches_pages_and_percolates() {
     let live = fake.reset_live().await.unwrap();
     let leaf = argus_os::leaf_id("猫");
     fake
-      .put_leaves(&[(leaf.clone(), "猫".into())])
+      .put_leaves(&[(
+        leaf.clone(),
+        argus_os::TextLeaf::phrase("猫", false, argus_query::Span { start: 0, end: 3 })
+          .stored_query(),
+      )])
       .await
       .unwrap();
     let docs = [

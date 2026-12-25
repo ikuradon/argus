@@ -203,7 +203,42 @@ pub(crate) struct Limits {
   pub queries: Workers,
   pub background_queries: Workers,
   pub ws_initial_queries: Arc<Semaphore>,
+  /// Counts API requests (`/api/aggregate`) at once: [`AGGREGATES`].
+  pub aggregates: Arc<Semaphore>,
+  /// The clients with a counts API request in progress (one each).
+  aggregate_ips: Mutex<std::collections::HashSet<IpAddr>>,
   pub live: LiveWorker,
+}
+
+/// The most counts API requests (`/api/aggregate`) answered at once, one per client.
+pub(crate) const AGGREGATES: usize = 2;
+
+/// A counts API request in progress: one of [`AGGREGATES`], and its client's only one.
+pub(crate) struct AggregateSlot {
+  _permit: OwnedSemaphorePermit,
+  ip: IpAddr,
+  limits: Arc<Limits>,
+}
+
+impl Drop for AggregateSlot {
+  fn drop(&mut self) {
+    self.limits.aggregate_ips.lock().unwrap().remove(&self.ip);
+  }
+}
+
+impl Limits {
+  /// A counts API slot for `ip`; None when all are taken or `ip` already holds one.
+  pub fn aggregate(self: &Arc<Self>, ip: IpAddr) -> Option<AggregateSlot> {
+    let permit = Arc::clone(&self.aggregates).try_acquire_owned().ok()?;
+    if !self.aggregate_ips.lock().unwrap().insert(ip) {
+      return None;
+    }
+    Some(AggregateSlot {
+      _permit: permit,
+      ip,
+      limits: Arc::clone(self),
+    })
+  }
 }
 
 impl Limits {
@@ -290,6 +325,8 @@ impl Limits {
       background_queries: Workers::new(4, 16),
       // Leave four admission slots for HTTP continuations.
       ws_initial_queries: Arc::new(Semaphore::new(16)),
+      aggregates: Arc::new(Semaphore::new(AGGREGATES)),
+      aggregate_ips: Mutex::default(),
       live: LiveWorker::default(),
     }))
   }

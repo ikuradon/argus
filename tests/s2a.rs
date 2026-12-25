@@ -291,6 +291,10 @@ fn archived(data: &Path, batch: u64) -> Option<(CommitPayload, Snap)> {
             argus_rules::IndexOp::Remove(id) => {
               docs.remove(&id);
             }
+            // No score spool and no reactions in these tests.
+            argus_rules::IndexOp::Annotate(_) | argus_rules::IndexOp::Steps { .. } => {
+              unreachable!()
+            }
           }
         }
         argus_rules::Operation::Meta(argus_rules::MetaOp::Position { source, position }) => {
@@ -299,7 +303,7 @@ fn archived(data: &Path, batch: u64) -> Option<(CommitPayload, Snap)> {
         argus_rules::Operation::Meta(argus_rules::MetaOp::Spool { source, position }) => {
           payload.spool.insert(source, position);
         }
-        argus_rules::Operation::Meta(_) => (),
+        argus_rules::Operation::Meta(_) | argus_rules::Operation::Reaction(_) => (),
       }
     }
     payload.max_seq = seq;
@@ -3087,4 +3091,103 @@ fn a_weekly_check_cut_short_is_a_failure_and_the_next_start_takes_the_full_path(
   assert!(phases(&again.logs(), "weekly_check_requested").is_empty());
   again.signal(libc::SIGTERM);
   assert_eq!(again.wait_exit(Duration::from_secs(30)).code(), Some(0));
+}
+
+/// The scores of `id` in a stopped store: the `ml` version and spam score, and the embedding
+/// version.
+fn scores(data: &Path, id: EventId) -> (Option<(String, u8)>, Option<String>) {
+  let store = Store::open(&data.join("events.redb"), |_| true).unwrap();
+  let reader = store.read().unwrap();
+  let stored = reader.stored(id).unwrap().unwrap();
+  let out = (stored.ml.map(|ml| (ml.version, ml.spam)), stored.emb_v);
+  drop(reader);
+  store.close().unwrap();
+  out
+}
+
+fn score_line(id: EventId, version: &str, spam: u8) -> String {
+  format!(
+    r#"{{"id":"{}","ml":{{"v":"{version}","spam":{spam},"nsfw":0}},"emb":null}}"#,
+    id.to_hex()
+  )
+}
+
+/// Design §5.5: ingest journals the score spool as annotations, resumes it at the
+/// committed offset after a kill -9, deletes each file it consumed whole, and keeps the store at
+/// schema 1 until the first score record.
+#[test]
+#[cfg(debug_assertions)]
+fn kill9_score_spool_resumes_at_committed_byte_offset() {
+  let env = Env::new("[scorer]\nspool_dir = \"score-spool-placeholder\"");
+  let scores_dir = env.data.join("score-spool");
+  fs::write(
+    &env.config,
+    fs::read_to_string(&env.config)
+      .unwrap()
+      .replace("score-spool-placeholder", scores_dir.to_str().unwrap()),
+  )
+  .unwrap();
+  let events: Vec<_> = (1..=3).map(|n| fixture(1, 1, n, vec![])).collect();
+  env.enter("backfill", "posts.jsonl", &events);
+  env.ingest();
+  assert!(scores_dir.is_dir(), "ingest creates the score spool");
+  assert_eq!(env.snapshot().0.schema_version, 1);
+  assert!(env.metrics().contains("argus_ingest_events_schema 1\n"));
+
+  // 600 records: more than one journal record of 500. Every one a new version, so every one
+  // applies; then an unknown id and a bad line.
+  let mut lines: Vec<String> = (0..600)
+    .map(|n| score_line(events[n % 3].id, &format!("laya-{n}"), (n % 100) as u8))
+    .collect();
+  lines.push(score_line(EventId::from_bytes([9; 32]), "laya-x", 1));
+  lines.push("not a record".into());
+  let file = scores_dir.join("00000000000000000001.jsonl");
+  fs::write(&file, lines.join("\n") + "\n").unwrap();
+  let (start, _) = env.snapshot();
+
+  kill_at(&env, "before_prune", &["ingest", "--once"]);
+  let (before, _) = env.snapshot();
+  let position = before.score_spool.clone().unwrap();
+  assert!(!position.complete && position.offset > 0);
+  assert_eq!(before.batch, start.batch + 1);
+  assert_eq!(before.schema_version, 2);
+  assert!(file.exists());
+  assert_eq!(scores(&env.data, events[2].id).0.unwrap().0, "laya-497");
+
+  env.ingest();
+  let (after, snap) = env.snapshot();
+  assert_eq!(after.batch, before.batch + 1);
+  assert!(after.score_spool.as_ref().unwrap().complete);
+  assert!(!file.exists());
+  assert_eq!(
+    scores(&env.data, events[2].id).0,
+    Some(("laya-599".into(), 99))
+  );
+  assert_eq!(scores(&env.data, events[0].id).0.unwrap().0, "laya-597");
+  assert_eq!(snap.num_docs(), 3);
+  // Annotations move documents (a new seq), never their origin.
+  for event in &events {
+    let (seq, origin, _) = snap.0[&event.id];
+    assert!(seq > origin);
+  }
+  let metrics = env.metrics();
+  assert!(
+    metrics.contains("argus_ingest_annotate_total{result=\"skipped_gone\"} 1"),
+    "{metrics}"
+  );
+  assert!(metrics.contains("argus_ingest_score_spool_rejected_total 1"));
+  assert!(metrics.contains("argus_ingest_score_spool_pending_bytes 0"));
+  assert!(metrics.contains("argus_ingest_events_schema 2\n"));
+
+  // Without the configuration the score spool is not read.
+  fs::write(
+    &file,
+    score_line(events[0].id, "laya-y", 5) + "\n" + &score_line(events[1].id, "laya-y", 5) + "\n",
+  )
+  .unwrap();
+  let config = fs::read_to_string(&env.config).unwrap();
+  let cut = config.find("[scorer]").unwrap();
+  fs::write(&env.config, &config[..cut]).unwrap();
+  env.ingest();
+  assert!(file.exists(), "not read without the configuration");
 }

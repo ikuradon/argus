@@ -1,4 +1,7 @@
+mod reactions;
 mod relay;
+pub mod score_spool;
+mod vanish;
 
 use std::{
   collections::{BTreeSet, btree_map::Entry},
@@ -8,7 +11,7 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use argus_artemis::{
   SourceMessage, SourceReceiver,
   spool::{Spool, ensure_directory},
@@ -17,16 +20,24 @@ use argus_minos::Pipeline;
 use argus_nostr::{EventId, Sensitive};
 use argus_obs::{Config, Metrics, SourceTransport, shutdown};
 use argus_panoptes::{
-  BACKUP_RETRY_SECONDS, Backup, BackupSchedule, Changes, EventsCopy, Options, Recovery, Startup,
-  Writer, newest_export, write_metrics,
+  BACKUP_RETRY_SECONDS, Backup, BackupSchedule, Changes, EventsCopy, Options, ReactionKey,
+  Recovery, Startup, Writer, newest_export, write_metrics,
 };
-use argus_proto::{ReconcileRequest, Rejection, SourceAction, SourceId, Verdict, Via};
-use argus_rules::{Denylist, records_invalid};
+use argus_proto::{Judged, ReconcileRequest, Rejection, SourceAction, SourceId, Verdict, Via};
+use argus_rules::{Denylist, VANISH_KIND, records_invalid};
+use score_spool::ScoreSpool;
 use tokio::sync::mpsc::error::TryRecvError;
+
+/// Stored events read each second for replies when the counting of reactions begins.
+const REPLY_SCAN_EVENTS: u32 = 5000;
 
 const IDLE: Duration = Duration::from_millis(25);
 const DAY: u64 = 86_400;
 const LIVE_BATCHES_BEFORE_SPOOL: usize = 8;
+/// Score records in one journal record (design §5.3).
+const SCORE_RECORDS: usize = 500;
+/// Event batches in a row after which the score spool gets a turn of its own.
+const EVENT_BATCHES_BEFORE_SCORES: usize = 8;
 
 pub fn run(
   config: &Config,
@@ -85,6 +96,7 @@ pub fn run(
   let mut mirror = if normal && config.opensearch.mirror_enabled() {
     let handle = argus_mirror::start(argus_mirror::Options {
       url: config.opensearch.url.clone(),
+      credentials_file: config.opensearch.credentials_file.clone(),
       timeout: Duration::from_millis(config.opensearch.timeout_ms),
       db: writer.database(),
       root: root.clone(),
@@ -132,6 +144,44 @@ pub fn run(
       spool.acknowledge(position)?;
     }
   }
+  let score_spool = match config.score_spool_dir() {
+    Some(directory) => {
+      let directory = ensure_directory(&config.data_dir, directory)?;
+      ensure!(
+        score_spool_apart(
+          &directory,
+          &ensure_directory(&config.data_dir, &config.data_dir)?,
+          &spools
+        ),
+        "score spool directory must be apart from the data directory and every spool directory"
+      );
+      let spool = ScoreSpool::new(&directory);
+      if let Some(position) = &writer.payload().score_spool {
+        spool.acknowledge(position)?;
+      }
+      Some(spool)
+    }
+    None => {
+      ensure!(
+        writer
+          .payload()
+          .score_spool
+          .as_ref()
+          .is_none_or(|position| position.complete),
+        "partially consumed score spool is not configured"
+      );
+      None
+    }
+  };
+  if config.reactions.enabled {
+    let file = config
+      .reactions
+      .secret_file
+      .as_deref()
+      .context("reactions.secret_file is not set")?;
+    let text = std::fs::read_to_string(file).context("read reactions.secret_file")?;
+    writer.set_reaction_key(ReactionKey::parse(&text)?, &denylist, &metrics)?;
+  }
   let runtime = relay::Runtime::new(config, Arc::clone(&metrics));
   if runtime.has_relays() && !once {
     let (output, input) = argus_artemis::channel(config.artemis_capacity);
@@ -159,6 +209,7 @@ pub fn run(
   };
   let mut next_spool = 0;
   let mut live_only_batches = 0;
+  let mut batches_since_scores = 0;
   let mut maintenance_due = Instant::now();
   let mut schedule = BackupSchedule::new(backup_retry_seconds());
   // The export running beside the writer. Declared after the writer, so it is dropped, and so
@@ -176,6 +227,10 @@ pub fn run(
   let batch_time = Duration::from_millis(config.batch_millis.get());
   let upkeep_period = Duration::from_secs(config.maintenance_seconds.get());
 
+  let mut vanish = vanish::Requests::new(config);
+  let relay_sources: Vec<SourceId> = runtime.relay_ids();
+  vanish.watch(&relay_sources, runtime.now(), &metrics);
+  let mut settle_due = Instant::now();
   let mut maintenance_clock = runtime.now();
   loop {
     if shutdown::requested() {
@@ -230,34 +285,47 @@ pub fn run(
     if runtime.metrics_changed() {
       write_metrics(root, &metrics)?;
     }
-    let more_maintenance =
-      if Instant::now() >= maintenance_due || runtime.manual_clock() && now != maintenance_clock {
-        match config.denylist() {
-          Ok(list) if list != denylist => {
-            pipeline = pipeline_for(config, &list);
-            denylist = list;
-            tracing::info!(phase = "denylist_reloaded");
-          }
-          // Keep applying the last valid file, including expiry.
-          Err(error) => tracing::warn!(%error, "denylist reload failed"),
-          Ok(_) => (),
+    let more_maintenance = if Instant::now() >= maintenance_due
+      || runtime.manual_clock() && now != maintenance_clock
+      || writer.vanish_pending()
+    {
+      match config.denylist() {
+        Ok(list) if list != denylist => {
+          pipeline = pipeline_for(config, &list);
+          denylist = list;
+          writer.forget_reactions(denylist.keys().map(|pubkey| (pubkey, u64::MAX)), &metrics)?;
+          tracing::info!(phase = "denylist_reloaded");
         }
-        let more = writer.maintain(
-          &denylist,
-          pipeline.version(),
-          now,
-          limit,
-          &shutdown::requested,
-          &metrics,
-        )?;
-        if !more {
-          maintenance_due = Instant::now() + upkeep_period;
-          maintenance_clock = now;
-        }
-        more
-      } else {
-        false
-      };
+        // Keep applying the last valid file, including expiry.
+        Err(error) => tracing::warn!(%error, "denylist reload failed"),
+        Ok(_) => (),
+      }
+      let more = writer.maintain(
+        &denylist,
+        pipeline.version(),
+        now,
+        limit,
+        &shutdown::requested,
+        &metrics,
+      )?;
+      if !more {
+        maintenance_due = Instant::now() + upkeep_period;
+        maintenance_clock = now;
+      }
+      more
+    } else {
+      false
+    };
+
+    if config.reactions.enabled && Instant::now() >= settle_due {
+      settle_due = Instant::now() + Duration::from_secs(1);
+      writer.settle_reactions(
+        &relay_sources,
+        config.reactions.documents_per_second.get(),
+        REPLY_SCAN_EVENTS,
+        &metrics,
+      )?;
+    }
 
     let mut batch = Changes::default();
     let mut upstream = UpstreamMessages::new(now, last_live);
@@ -368,7 +436,12 @@ pub fn run(
     } else {
       live_only_batches + 1
     };
-    let did_work = count > 0 || consumed_spool;
+    let mut did_work = count > 0 || consumed_spool;
+    // When no event batch was ready (design §5.3), or after a run of event batches, so live
+    // traffic cannot starve it. Not held by the startup fence: annotations add no events.
+    let score_turn = !did_work || batches_since_scores >= EVENT_BATCHES_BEFORE_SCORES;
+    // Before the events they came with, whichever lane brought them.
+    batch.vanish = vanish.honoured(upstream.vanish.drain(..), &metrics);
     if did_work {
       commit_batch(
         &mut writer,
@@ -378,6 +451,31 @@ pub fn run(
         &spools,
         runtime.has_relays(),
       )?;
+      batches_since_scores += 1;
+    }
+    let chunk = match &score_spool {
+      Some(spool) if score_turn => {
+        let chunk = spool.read(writer.payload().score_spool.as_ref(), SCORE_RECORDS)?;
+        batches_since_scores = 0;
+        chunk.map(|chunk| (spool, chunk))
+      }
+      _ => None,
+    };
+    if let Some((spool, chunk)) = chunk {
+      if chunk.rejected != 0 {
+        metrics
+          .ingest_score_spool_rejected_total
+          .inc_by(chunk.rejected as u64);
+        tracing::warn!(
+          count = chunk.rejected,
+          "invalid score spool records skipped"
+        );
+      }
+      writer.annotate(chunk.records, chunk.position, &metrics)?;
+      if let Some(position) = &writer.payload().score_spool {
+        spool.acknowledge(position)?;
+      }
+      did_work = true;
     }
     // Set when a removal gave up after a shutdown request: the flushes and bootstrap marks queued
     // behind it are not answered, so no worker takes the removal for committed.
@@ -423,6 +521,19 @@ pub fn run(
               let _ = reply.send(resolution);
             }
           }
+        }
+        // After the deletion requests received before them, so that one taken back stays out.
+        SourceMessage::Reactions {
+          source,
+          reactions,
+          progress,
+        } => writer.count_reactions(&source, reactions, progress, &denylist, &metrics)?,
+        SourceMessage::ReactionCursor { source, reply } => {
+          let _ = reply.send(writer.reaction_state()?.progress.remove(&source));
+        }
+        SourceMessage::VanishRead { source } => {
+          vanish.read(&source, &writer, now, &metrics)?;
+          write_metrics(root, &metrics)?;
         }
         // A removal of kind 5 events reads the source's kind 5 rows of its window; after a
         // shutdown request that read gives up, and the IDs stay until a later pass.
@@ -562,6 +673,10 @@ pub fn run(
         Ok::<_, std::io::Error>(sum + spool.pending()?)
       })?;
       metrics.ingest_spool_pending.set(pending as i64);
+      if let Some(spool) = &score_spool {
+        let bytes = spool.pending_bytes(writer.payload().score_spool.as_ref())?;
+        metrics.ingest_score_spool_pending_bytes.set(bytes as i64);
+      }
       if let Some(received) = last_live {
         metrics
           .ingest_last_event_age_seconds
@@ -679,6 +794,8 @@ struct UpstreamMessages {
   /// Copies the judge rejected for their ID or signature without a durable `Invalid` row:
   /// each leaves an in-memory hint for its claimed ID on its relay (`Runtime::note_rejected`).
   hinted: Vec<(SourceId, EventId)>,
+  /// Requests to vanish (kind 62), judged: they never go into the batch as events.
+  vanish: Vec<Judged>,
 }
 
 impl UpstreamMessages {
@@ -689,6 +806,7 @@ impl UpstreamMessages {
       requests: Vec::new(),
       staged_ready: false,
       hinted: Vec::new(),
+      vanish: Vec::new(),
     }
   }
 }
@@ -742,6 +860,7 @@ fn apply(
     }
     SourceMessage::Event(event) | SourceMessage::Live(event) => {
       match pipeline.evaluate(event, upstream.now, metrics) {
+        Ok(judged) if judged.sourced.event.kind == VANISH_KIND => upstream.vanish.push(judged),
         Ok(judged) => {
           if matches!(
             judged.verdict,
@@ -790,6 +909,15 @@ fn apply(
     }
     message => upstream.requests.push(message),
   }
+}
+
+/// The score spool's files are deleted once read: it is never the data directory, and it neither
+/// is, holds nor lies inside a spool of events.
+fn score_spool_apart(directory: &Path, data_dir: &Path, spools: &[Spool]) -> bool {
+  directory != data_dir
+    && spools.iter().all(|spool| {
+      !directory.starts_with(&spool.directory) && !spool.directory.starts_with(directory)
+    })
 }
 
 fn spools(config: &Config) -> Result<Vec<Spool>> {
@@ -871,4 +999,38 @@ fn writer_request_finished(
     outcome = if answered { "answered" } else { "stopped" },
     ms = started.elapsed().as_millis() as u64
   );
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::PathBuf;
+
+  use super::*;
+
+  #[test]
+  fn the_score_spool_stays_apart_from_the_event_spools() {
+    let spool = |directory: &str| Spool {
+      id: Sensitive::new("s".into()),
+      directory: PathBuf::from(directory),
+    };
+    let spools = [spool("/data/spool"), spool("/data/relay")];
+    let data = Path::new("/data");
+    assert!(score_spool_apart(
+      Path::new("/data/score-spool"),
+      data,
+      &spools
+    ));
+    assert!(!score_spool_apart(data, data, &spools));
+    assert!(!score_spool_apart(Path::new("/data/spool"), data, &spools));
+    assert!(!score_spool_apart(
+      Path::new("/data/spool/scores"),
+      data,
+      &spools
+    ));
+    assert!(!score_spool_apart(
+      Path::new("/data/x"),
+      data,
+      &[spool("/data/x/inner")]
+    ));
+  }
 }

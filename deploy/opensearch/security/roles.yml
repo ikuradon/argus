@@ -1,0 +1,136 @@
+# What each account of OpenSearch may do (docs/operations.md §11). Lists of actions, no wildcard over `*`: whatever is
+# not here is refused. `accounts.sh apply` sends a change to a running OpenSearch.
+_meta:
+  type: roles
+  config_version: 2
+
+# The mirror inside `argus ingest`, and `argus mirror --rollback`: owns the event indexes and its state.
+argus_ingest:
+  cluster_permissions:
+    - 'indices:data/write/bulk'
+  index_permissions:
+    # The alias is asked for by its name, which OpenSearch takes as a question about every index.
+    - index_patterns: ['*']
+      allowed_actions: ['indices:admin/aliases/get']
+    - index_patterns: ['argus-events', 'argus-events-v*', 'argus-mirror-state']
+      allowed_actions:
+        - 'indices:admin/create'
+        - 'indices:admin/delete'
+        - 'indices:admin/get'
+        - 'indices:admin/aliases'
+        - 'indices:admin/mappings/get'
+        - 'indices:admin/mapping/put'
+        - 'indices:admin/refresh*'
+        - 'indices:admin/settings/update'
+        - 'indices:monitor/settings/get'
+        - 'indices:data/read/get'
+        - 'indices:data/read/search'
+        - 'indices:data/read/point_in_time/create'
+        - 'indices:data/read/point_in_time/delete'
+        - 'indices:data/write/bulk*'
+        - 'indices:data/write/index'
+        - 'indices:data/write/delete'
+
+# `argus serve`: reads the events and the state, and owns the index of the live subscriptions.
+argus_serve:
+  cluster_permissions:
+    - 'indices:data/write/bulk'
+    - 'cluster:monitor/tasks/lists'
+  index_permissions:
+    # The alias is asked for by its name, which OpenSearch takes as a question about every index.
+    - index_patterns: ['*']
+      allowed_actions: ['indices:admin/aliases/get']
+    - index_patterns: ['argus-events', 'argus-events-v*']
+      allowed_actions:
+        - 'indices:admin/analyze'
+        - 'indices:admin/mappings/get'
+        - 'indices:monitor/settings/get'
+        - 'indices:data/read/get'
+        - 'indices:data/read/search'
+        - 'indices:data/read/point_in_time/create'
+        - 'indices:data/read/point_in_time/delete'
+    - index_patterns: ['argus-mirror-state']
+      allowed_actions: ['indices:data/read/get']
+    - index_patterns: ['argus-live']
+      allowed_actions:
+        - 'indices:admin/create'
+        - 'indices:admin/delete'
+        - 'indices:admin/analyze'
+        - 'indices:admin/refresh*'
+        - 'indices:monitor/settings/get'
+        - 'indices:data/read/search'
+        - 'indices:data/write/bulk*'
+        - 'indices:data/write/index'
+        - 'indices:data/write/delete'
+
+# `argus scorer`: searches the events and reads how far the mirror is.
+argus_scorer:
+  index_permissions:
+    - index_patterns: ['argus-events', 'argus-events-v*']
+      allowed_actions: ['indices:data/read/search', 'indices:admin/mappings/get']
+    - index_patterns: ['argus-mirror-state']
+      allowed_actions: ['indices:data/read/get']
+
+# The healthcheck of the container.
+argus_monitor:
+  cluster_permissions: ['cluster:monitor/health']
+
+# The server of OpenSearch Dashboards itself: its saved objects, and what it asks at a start.
+argus_dashboards_server:
+  cluster_permissions:
+    - 'cluster:monitor/nodes/info'
+    - 'cluster:monitor/main'
+    - 'cluster:monitor/health'
+    - 'cluster:monitor/state'
+    - 'indices:data/write/bulk'
+    - 'indices:data/read/mget'
+    - 'indices:data/read/scroll'
+    - 'indices:data/read/scroll/clear'
+  index_permissions:
+    # As for ingest.
+    - index_patterns: ['*']
+      allowed_actions: ['indices:admin/aliases/get']
+    - index_patterns: ['.argus-dashboards', '.argus-dashboards_*']
+      allowed_actions:
+        - 'indices:admin/create'
+        - 'indices:admin/get'
+        - 'indices:admin/aliases'
+        - 'indices:admin/mappings/get'
+        - 'indices:admin/mapping/put'
+        - 'indices:admin/refresh*'
+        - 'indices:data/read/*'
+        - 'indices:data/write/bulk*'
+        - 'indices:data/write/index'
+        - 'indices:data/write/update'
+        - 'indices:data/write/update/byquery'
+        - 'indices:data/write/delete'
+
+# Who opens Dashboards (the one group of the provider): searches the events and keeps saved objects.
+argus_dashboards_user:
+  cluster_permissions:
+    - 'cluster:monitor/main'
+    - 'cluster:monitor/health'
+    - 'indices:data/write/bulk'
+    - 'indices:data/read/mget'
+  index_permissions:
+    - index_patterns: ['argus-events', 'argus-events-v*']
+      allowed_actions:
+        - 'indices:data/read/search'
+        - 'indices:data/read/field_caps*'
+    - index_patterns: ['.argus-dashboards', '.argus-dashboards_*']
+      allowed_actions:
+        - 'indices:data/read/*'
+        - 'indices:admin/refresh*'
+        # A new field of an object, as the write brings it.
+        - 'indices:admin/mapping/put'
+        - 'indices:data/write/bulk*'
+        - 'indices:data/write/index'
+        - 'indices:data/write/update'
+        - 'indices:data/write/delete'
+
+# The operator, from inside the container only.
+argus_admin:
+  cluster_permissions: ['*', 'restapi:admin/*']
+  index_permissions:
+    - index_patterns: ['*']
+      allowed_actions: ['*']

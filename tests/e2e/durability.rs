@@ -1,11 +1,11 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   fs,
-  process::Command,
 };
 
 use argus_nostr::{Event, Sensitive};
-use argus_panoptes::CommitPayload;
+use argus_obs::Metrics;
+use argus_panoptes::{CommitPayload, Options, Recovery, Startup, Writer};
 use argus_rules::{IndexOp, MetaOp, Operation};
 use serde_json::json;
 
@@ -106,7 +106,7 @@ fn crash(phase: &str, change: Change) {
         .iter()
         .filter_map(|op| match op {
           Operation::Index(i) => Some(i),
-          Operation::Meta(_) => None,
+          Operation::Meta(_) | Operation::Reaction(_) => None,
         })
         .collect();
       assert_eq!(index.len(), 1);
@@ -326,24 +326,23 @@ fn restore_events_ends_by_itself_and_gives_the_store_back() {
   let second = signer.event(1, env.now - 10, 1, vec![]);
   env.spool(&[env.sourced(&first, "local-spool", env.now)]);
   env.launch(&[], None, &["--once"], None).wait_success();
-  let config = env.root().join("migrate.toml");
-  fs::write(
-    &config,
-    format!(
-      "data_dir = {:?}\nbackup_dir = {:?}\n",
-      env.data,
-      env.root().join("backup")
-    ),
+  // The daily copy, taken of the stopped store.
+  let metrics = Metrics::new(["local-spool".into()], []).unwrap();
+  let Startup::Ready(writer) = Writer::open(
+    Options {
+      root: env.data.clone(),
+      backup: env.root().join("backup"),
+    },
+    Recovery::Normal,
+    &metrics,
   )
-  .unwrap();
-  let copied = Command::new(env!("CARGO_BIN_EXE_argus"))
-    .arg("--config")
-    .arg(&config)
-    .args(["events-migrate", "--copy-only"])
-    .env_remove("ARGUS_DATA_DIR")
-    .output()
-    .unwrap();
-  assert!(copied.status.success(), "{copied:?}");
+  .unwrap() else {
+    panic!("the writer entered safe mode");
+  };
+  let copy = writer.start_events_copy(|| false).unwrap();
+  wait("the events copy", || copy.is_finished().then_some(()));
+  assert!(copy.finish(&metrics).is_some());
+  writer.close().unwrap();
   // After the copy: only the journal archive holds this commit.
   env.spool(&[env.sourced(&second, "local-spool", env.now)]);
   env.launch(&[], None, &["--once"], None).wait_success();

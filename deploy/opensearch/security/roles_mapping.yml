@@ -1,0 +1,11 @@
+_meta:
+  type: rolesmapping
+  config_version: 2
+# The accounts of accounts.sh, one role each. The group of the provider is in config.yml.
+argus_ingest: { reserved: true, users: ['argus-ingest'] }
+argus_serve: { reserved: true, users: ['argus-serve'] }
+argus_scorer: { reserved: true, users: ['argus-scorer'] }
+argus_monitor: { reserved: true, users: ['argus-monitor'] }
+argus_dashboards_server: { reserved: true, users: ['argus-dashboards'] }
+argus_dashboards_user: { reserved: true, users: ['argus-emergency'], backend_roles: ['@GROUP@'] }
+argus_admin: { reserved: true, users: ['argus-admin'] }

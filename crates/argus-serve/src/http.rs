@@ -458,16 +458,21 @@ async fn route(
   if path == "/" {
     return match *request.method() {
       Method::GET if nip11_accept(request.headers()) => Ok(nip11(server)),
-      Method::GET => asset(server, path, request.headers()),
+      Method::GET => asset(server, path, request.uri().query(), request.headers()),
       Method::OPTIONS => Ok(cors(response(StatusCode::NO_CONTENT, None, Bytes::new()))),
       _ => Err(METHOD),
     };
   }
-  if matches!(path, "/api/query/parse" | "/api/search") {
+  if matches!(
+    path,
+    "/api/query/parse" | "/api/search" | "/api/aggregate" | "/api/topics"
+  ) {
     if request.method() != Method::POST {
       return Err(METHOD);
     }
     let parse = path == "/api/query/parse";
+    let aggregate = path == "/api/aggregate";
+    let topics = path == "/api/topics";
     let request_permit = Arc::clone(&server.limits.http_requests)
       .try_acquire_owned()
       .map_err(|_| Failure::BUSY)?;
@@ -487,6 +492,7 @@ async fn route(
     preflight(&body)?;
     drop(body_permit);
     let started = Instant::now();
+    let mut shape = crate::heavy::Shape::default();
     let result = async {
       if parse {
         return Ok(response(
@@ -495,9 +501,25 @@ async fn route(
           api::parse(&body)?.into(),
         ));
       }
+      if topics {
+        let _activity = server.metrics.begin_http_search();
+        return Ok(response(
+          StatusCode::OK,
+          Some("application/json"),
+          api::topics(server, &body, ip).await?.into(),
+        ));
+      }
+      if aggregate {
+        let _activity = server.metrics.begin_http_search();
+        return Ok(response(
+          StatusCode::OK,
+          Some("application/json"),
+          api::aggregate(server, &body, &mut shape, ip).await?.into(),
+        ));
+      }
 
       let _activity = server.metrics.begin_http_search();
-      let page = api::search(server, &body).await?;
+      let page = api::search(server, &body, &mut shape).await?;
       timeout(WORK, tcp.writable())
         .await
         .map_err(|_| TIMEOUT)?
@@ -528,6 +550,23 @@ async fn route(
     server
       .metrics
       .query_result(result.as_ref().err().map_or("ok", |error| error.code));
+    if !parse {
+      server.metrics.finish_search(
+        if topics {
+          "topics"
+        } else if aggregate {
+          "aggregate"
+        } else {
+          "http"
+        },
+        &shape,
+        started.elapsed(),
+        result
+          .as_ref()
+          .err()
+          .map(|error| (error.status, error.code)),
+      );
+    }
     return result;
   }
   if matches!(path, "/api" | "/metrics")
@@ -536,7 +575,7 @@ async fn route(
   {
     return Err(NOT_FOUND);
   }
-  asset(server, path, request.headers())
+  asset(server, path, request.uri().query(), request.headers())
 }
 
 pub(crate) async fn metrics(listener: TcpListener, server: Arc<Server>) -> anyhow::Result<()> {
@@ -654,8 +693,18 @@ fn is_static(request: &Request<Incoming>, upgrade: bool) -> bool {
     && !(path == "/" && nip11_accept(request.headers()))
 }
 
-fn asset(server: &Server, path: &str, headers: &hyper::HeaderMap) -> Result<Reply> {
-  match web::serve(path, headers, server.limits.config.public_origin.as_deref()) {
+fn asset(
+  server: &Server,
+  path: &str,
+  query: Option<&str>,
+  headers: &hyper::HeaderMap,
+) -> Result<Reply> {
+  match web::serve(
+    path,
+    query,
+    headers,
+    server.limits.config.public_origin.as_deref(),
+  ) {
     web::Served::Reply(reply) => Ok(reply),
     web::Served::NotFound => Err(NOT_FOUND),
     web::Served::NotAcceptable => Err(NOT_ACCEPTABLE),
@@ -760,7 +809,17 @@ fn nip11(server: &Server) -> Reply {
     NIP11_DESCRIPTION
   };
   let description = format!(
-    "{base} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance."
+    "{base} Search results are newest first (created_at descending); add sort:relevance to the search to order them by relevance.{}{}",
+    if config.feeds {
+      " A named feed (kind 31890) is searched with feed:naddr1..."
+    } else {
+      ""
+    },
+    if config.lists {
+      " in:naddr1... finds posts by the public members of a follow set (kind 30000) or starter pack (kind 39089)."
+    } else {
+      ""
+    }
   );
   // one figure a client can rely on for either side
   let max_subscriptions = if server.upstream.is_some() {
@@ -773,7 +832,7 @@ fn nip11(server: &Server) -> Reply {
   let mut info = serde_json::json!({
       "name": "Argus",
       "description": description,
-      "supported_nips": [1, 11, 45, 50],
+      "supported_nips": [1, 11, 40, 45, 50],
       "version": env!("CARGO_PKG_VERSION"),
       "limitation": {
           "max_limit": config.max_limit,
@@ -782,6 +841,9 @@ fn nip11(server: &Server) -> Reply {
           "max_total_subscriptions": config.max_total_subscriptions,
           "max_subscriptions_per_ip": server.limits.subscriptions_per_ip,
           "search_live_opt_in": false,
+          "reaction_counts": config.reaction_counts,
+          "feeds": config.feeds,
+          "lists": config.lists,
           "search_live_access": config.live_access,
           "subscription_memory_per_ip": config.subscription_memory_per_ip,
           "max_filters": config.max_filters,

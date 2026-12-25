@@ -98,6 +98,31 @@ pub struct Metrics {
   pub ingest_commit_seconds: Histogram,
   pub ingest_spool_pending: IntGauge,
   pub ingest_spool_rejected_total: IntCounter,
+  /// Bytes of score spool files not yet consumed (design §5.5: 0 before a rollback of the scorer).
+  pub ingest_score_spool_pending_bytes: IntGauge,
+  pub ingest_score_spool_rejected_total: IntCounter,
+  /// Score records by what their annotation did (`applied`, `skipped_gone`, `skipped_same`).
+  pub ingest_annotate_total: IntCounterVec,
+  /// Requests to vanish (NIP-62) the sources hold, as last read, by what they name:
+  /// `all_relays`, `own`, `source` (honoured), `other` (not for Argus), `rejected`.
+  pub ingest_vanish_requests: IntGaugeVec,
+  /// Stored events the honoured requests would remove (dry run) or still have to (apply).
+  pub ingest_vanish_pending_events: IntGauge,
+  pub ingest_vanish_removed_total: IntCounter,
+  /// When every request each source holds was last read.
+  pub ingest_vanish_last_read_timestamp_seconds: IntGaugeVec,
+  /// Reactions read, by what became of them: `counted`, `repeated`, `no_post`, `refused`. Totals
+  /// only: nothing of a reaction or a person is ever a label.
+  pub ingest_reactions_total: IntCounterVec,
+  /// Documents whose reaction counts changed since their steps were set.
+  pub ingest_reactions_due: IntGauge,
+  /// Sources whose past reactions are not read to the end yet.
+  pub ingest_reactions_past_unread: IntGauge,
+  /// Documents rewritten because a count crossed a step.
+  pub ingest_reaction_steps_total: IntCounter,
+  /// The format of events.redb (`CommitPayload::schema_version`): 2 once a score spool record was
+  /// committed, after which a release before the score spool cannot open the store.
+  pub ingest_events_schema: IntGauge,
   pub ingest_pre_rejected_total: IntCounter,
   pub ingest_last_event_age_seconds: IntGauge,
   index_docs: IntGaugeVec,
@@ -181,6 +206,84 @@ impl Metrics {
       "Malformed or oversized spool records",
     )?;
     registry.register(Box::new(ingest_spool_rejected_total.clone()))?;
+    let ingest_score_spool_pending_bytes = IntGauge::new(
+      "ingest_score_spool_pending_bytes",
+      "Bytes of score spool files not yet consumed",
+    )?;
+    registry.register(Box::new(ingest_score_spool_pending_bytes.clone()))?;
+    let ingest_score_spool_rejected_total = IntCounter::new(
+      "ingest_score_spool_rejected_total",
+      "Malformed or oversized score spool records",
+    )?;
+    registry.register(Box::new(ingest_score_spool_rejected_total.clone()))?;
+    let ingest_annotate_total = IntCounterVec::new(
+      Opts::new(
+        "ingest_annotate_total",
+        "Score records by what their annotation did",
+      ),
+      &["result"],
+    )?;
+    registry.register(Box::new(ingest_annotate_total.clone()))?;
+    for result in ["applied", "skipped_gone", "skipped_same"] {
+      ingest_annotate_total.with_label_values(&[result]);
+    }
+    let ingest_vanish_requests = IntGaugeVec::new(
+      Opts::new(
+        "ingest_vanish_requests",
+        "Requests to vanish (NIP-62) read from the sources, by what they name",
+      ),
+      &["result"],
+    )?;
+    registry.register(Box::new(ingest_vanish_requests.clone()))?;
+    for result in ["all_relays", "own", "source", "other", "rejected"] {
+      ingest_vanish_requests.with_label_values(&[result]);
+    }
+    let ingest_vanish_pending_events = IntGauge::new(
+      "ingest_vanish_pending_events",
+      "Stored events the honoured requests to vanish cover",
+    )?;
+    registry.register(Box::new(ingest_vanish_pending_events.clone()))?;
+    let ingest_vanish_removed_total = IntCounter::new(
+      "ingest_vanish_removed_total",
+      "Events removed for requests to vanish",
+    )?;
+    registry.register(Box::new(ingest_vanish_removed_total.clone()))?;
+    let ingest_vanish_last_read_timestamp_seconds = IntGaugeVec::new(
+      Opts::new(
+        "ingest_vanish_last_read_timestamp_seconds",
+        "When every request to vanish of a source was last read",
+      ),
+      &["source"],
+    )?;
+    registry.register(Box::new(ingest_vanish_last_read_timestamp_seconds.clone()))?;
+    let ingest_reactions_total = IntCounterVec::new(
+      Opts::new(
+        "ingest_reactions_total",
+        "Reactions read, by what became of them",
+      ),
+      &["result"],
+    )?;
+    registry.register(Box::new(ingest_reactions_total.clone()))?;
+    for result in ["counted", "repeated", "no_post", "refused"] {
+      ingest_reactions_total.with_label_values(&[result]);
+    }
+    let ingest_reactions_due = IntGauge::new(
+      "ingest_reactions_due",
+      "Documents whose reaction counts wait to be compared with their steps",
+    )?;
+    registry.register(Box::new(ingest_reactions_due.clone()))?;
+    let ingest_reactions_past_unread = IntGauge::new(
+      "ingest_reactions_past_unread",
+      "Sources whose past reactions are not read to the end",
+    )?;
+    registry.register(Box::new(ingest_reactions_past_unread.clone()))?;
+    let ingest_reaction_steps_total = IntCounter::new(
+      "ingest_reaction_steps_total",
+      "Documents rewritten because a reaction count crossed a step",
+    )?;
+    registry.register(Box::new(ingest_reaction_steps_total.clone()))?;
+    let ingest_events_schema = IntGauge::new("ingest_events_schema", "The format of events.redb")?;
+    registry.register(Box::new(ingest_events_schema.clone()))?;
     let ingest_pre_rejected_total = IntCounter::new(
       "ingest_pre_rejected_total",
       "Events rejected before judgement",
@@ -405,6 +508,18 @@ impl Metrics {
       ingest_commit_seconds,
       ingest_spool_pending,
       ingest_spool_rejected_total,
+      ingest_score_spool_pending_bytes,
+      ingest_score_spool_rejected_total,
+      ingest_annotate_total,
+      ingest_vanish_requests,
+      ingest_vanish_pending_events,
+      ingest_vanish_removed_total,
+      ingest_vanish_last_read_timestamp_seconds,
+      ingest_reactions_total,
+      ingest_reactions_due,
+      ingest_reactions_past_unread,
+      ingest_reaction_steps_total,
+      ingest_events_schema,
       ingest_pre_rejected_total,
       ingest_last_event_age_seconds,
       index_docs,
@@ -459,16 +574,20 @@ impl Metrics {
   }
 
   /// The kinds `argus_index_docs` has a label for.
-  pub const COUNTED_KINDS: [u16; 6] = [0, 1, 20, 42, 1111, 30023];
+  pub const COUNTED_KINDS: [u16; 10] = [0, 1, 3, 20, 42, 1111, 30000, 30023, 31890, 39089];
 
   pub fn count_kind(&self, kind: u16, count: usize) {
     let label = match kind {
       0 => "profile",
       1 => "note",
+      3 => "follow",
       20 => "media",
       42 => "channel",
       1111 => "comment",
+      30000 => "follow_set",
       30023 => "article",
+      31890 => "feed",
+      39089 => "starter_pack",
       _ => return,
     };
     self

@@ -402,6 +402,207 @@
    "kind": 1,
    "tags": [],
    "created_at": 1768000000
+  },
+  {
+   "key": "x1",
+   "content": "東京にある大きなタワーを見た",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x2",
+   "content": "タワーから東京を見下ろす",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x3",
+   "content": "東京タワー",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x4",
+   "content": "大阪の高いタワー",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x5",
+   "content": "東京は晴れ",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x6",
+   "content": "relays and nostrum later",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x7",
+   "content": "nos is short",
+   "kind": 1,
+   "tags": [],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x8",
+   "content": "タグ付き",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "NOSTR"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x9",
+   "content": "タグ付き二",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "nostrich"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "x10",
+   "content": "タグ付き三",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "nost"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "m1",
+   "content": "七版甲 https://img.example.net/七.PNG https://img.example.net/8.webp #りんご",
+   "kind": 1,
+   "tags": [
+    [
+     "title",
+     "七版の見出し"
+    ],
+    [
+     "g",
+     "xn76urx4dzxy"
+    ],
+    [
+     "client",
+     "Ｍｙ Client",
+     "31990:x"
+    ],
+    [
+     "nonce",
+     "1",
+     "0"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "m2",
+   "content": "七版乙 ああああああああああああああああああああああああああああああああああああああああ",
+   "kind": 1,
+   "tags": [
+    [
+     "t",
+     "りんご"
+    ],
+    [
+     "subject",
+     "別の見出し"
+    ],
+    [
+     "g",
+     "xn76u"
+    ],
+    [
+     "proxy",
+     "https://bridge.example.net/1",
+     "rss"
+    ],
+    [
+     "l",
+     "ja",
+     "ISO-639-1"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "m3",
+   "content": "七版丙 ＃ﾘﾝｺﾞ https://example.net:8080/a/b?c=1",
+   "kind": 1,
+   "tags": [
+    [
+     "q",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    [
+     "emoji",
+     "Neko",
+     "https://img.example.net/n.gif"
+    ],
+    [
+     "content-warning",
+     "x"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "m4",
+   "content": "七版丁 https://sub.example.net/a",
+   "kind": 1,
+   "tags": [
+    [
+     "i",
+     "geo:xn7d"
+    ],
+    [
+     "q",
+     "30023:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:x"
+    ],
+    [
+     "imeta",
+     "url https://img.example.net/s",
+     "m audio/ogg",
+     "alt 林檎の歌"
+    ]
+   ],
+   "created_at": 1768000000
+  },
+  {
+   "key": "m5",
+   "content": "",
+   "kind": 20,
+   "tags": [
+    [
+     "alt",
+     "七版戊 描写だけの絵"
+    ],
+    [
+     "imeta",
+     "url https://img.example.net/p",
+     "m image/png"
+    ]
+   ],
+   "created_at": 1768000000
   }
  ],
  "cases": [
@@ -483,7 +684,11 @@
   {
    "q": "東京",
    "expect": [
-    "d12"
+    "d12",
+    "x1",
+    "x2",
+    "x3",
+    "x5"
    ],
    "note": "§7.8 spec 11"
   },
@@ -564,11 +769,16 @@
     "a3",
     "d4",
     "d7",
+    "m1",
+    "m2",
+    "m4",
+    "m5",
     "r2",
     "r3",
     "r6",
     "r7",
-    "r8"
+    "r8",
+    "x4"
    ],
    "note": "a one-CJK-character leaf matches through content.uni"
   },
@@ -590,11 +800,16 @@
     "a3",
     "d4",
     "d7",
+    "m1",
+    "m2",
+    "m4",
+    "m5",
     "r2",
     "r3",
     "r6",
     "r7",
-    "r8"
+    "r8",
+    "x4"
    ],
    "note": "one katakana character folds to hiragana"
   },
@@ -612,7 +827,7 @@
     "q10",
     "q9"
    ],
-   "note": "FE0F folded on both sides (changed from the tantivy path)"
+   "note": "FE0F folded on both sides"
   },
   {
    "q": "\"λόγοσ\"",
@@ -630,16 +845,18 @@
   {
    "q": "猫 t:Nostr",
    "expect": [
-    "a1"
+    "a1",
+    "a2"
    ],
-   "note": "t: is case-sensitive"
+   "note": "t: matches in any case (grammar 6)"
   },
   {
    "q": "猫 t:nostr",
    "expect": [
+    "a1",
     "a2"
    ],
-   "note": "t: is case-sensitive"
+   "note": "t: matches in any case (grammar 6)"
   },
   {
    "q": "猫 from:989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f",
@@ -1007,6 +1224,511 @@
     "s6"
    ],
    "note": "U+3322 is センチ"
+  },
+  {
+   "q": "\"東京 タワー\"~3",
+   "expect": [
+    "x2",
+    "x3"
+   ],
+   "note": "grammar 6: the parts in any order, at most 3 tokens between (x2 is reversed with 2 between)"
+  },
+  {
+   "q": "東京 AROUND 6 タワー",
+   "expect": [
+    "x1",
+    "x2",
+    "x3"
+   ],
+   "note": "x1 has 6 tokens between"
+  },
+  {
+   "q": "東京 AROUND 5 タワー",
+   "expect": [
+    "x2",
+    "x3"
+   ],
+   "note": "grammar 6"
+  },
+  {
+   "q": "東京 BEFORE タワー",
+   "expect": [
+    "x1",
+    "x3"
+   ],
+   "note": "ordered, any distance"
+  },
+  {
+   "q": "東京 BEFORE 2 タワー",
+   "expect": [
+    "x3"
+   ],
+   "note": "grammar 6"
+  },
+  {
+   "q": "タワー BEFORE 東京",
+   "expect": [
+    "x2"
+   ],
+   "note": "grammar 6"
+  },
+  {
+   "q": "(東京 OR 大阪) AROUND 3 タワー",
+   "expect": [
+    "x2",
+    "x3",
+    "x4"
+   ],
+   "note": "an OR group as a side"
+  },
+  {
+   "q": "{東京 大阪} AROUND 3 \"高い タワー\"",
+   "expect": [
+    "x4"
+   ],
+   "note": "a phrase as a side"
+  },
+  {
+   "q": "東京 -AROUND 2 タワー",
+   "expect": [
+    "d12",
+    "x1",
+    "x5"
+   ],
+   "note": "a 東京 with no タワー within 2 tokens"
+  },
+  {
+   "q": "nost*",
+   "expect": [
+    "d8",
+    "g1",
+    "g2",
+    "q1",
+    "q13",
+    "q2",
+    "r6",
+    "x6"
+   ],
+   "note": "Latin word prefix on content.gram"
+  },
+  {
+   "q": "nostr* -nostrich",
+   "expect": [
+    "d8",
+    "g1",
+    "g2",
+    "q1",
+    "q2",
+    "r6",
+    "x6"
+   ],
+   "note": "grammar 6"
+  },
+  {
+   "q": "t:nostr",
+   "expect": [
+    "a1",
+    "a2",
+    "x8"
+   ],
+   "note": "any case"
+  },
+  {
+   "q": "t:NOS*",
+   "expect": [
+    "d8",
+    "a1",
+    "a2",
+    "x8",
+    "x9",
+    "x10"
+   ],
+   "note": "hashtag prefix, any case"
+  },
+  {
+   "q": "タグ付き二 OR t:nostri*",
+   "expect": [
+    "x9"
+   ],
+   "note": "grammar 6"
+  },
+  {
+   "q": "七版",
+   "expect": [
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "note": "content and alt texts"
+  },
+  {
+   "q": "t:りんご",
+   "expect": [
+    "m1",
+    "m2"
+   ],
+   "note": "inline and tagged hashtags"
+  },
+  {
+   "q": "t:リンゴ",
+   "expect": [
+    "m3"
+   ],
+   "note": "half width in the text"
+  },
+  {
+   "q": "t:りんご*",
+   "expect": [
+    "m1",
+    "m2"
+   ],
+   "note": "prefix of inline and tagged hashtags"
+  },
+  {
+   "q": "描写だけの絵",
+   "expect": [
+    "m5"
+   ],
+   "note": "alt tag"
+  },
+  {
+   "q": "林檎の歌",
+   "expect": [
+    "m4"
+   ],
+   "note": "alt of an imeta"
+  },
+  {
+   "q": "\"丁 林檎\"~10",
+   "expect": [],
+   "note": "a proximity does not cross two texts"
+  },
+  {
+   "q": "見出し",
+   "expect": [
+    "m1",
+    "m2"
+   ],
+   "note": "a title is found as body text"
+  },
+  {
+   "q": "title:見出し",
+   "expect": [
+    "m1",
+    "m2"
+   ],
+   "note": "mapping 7: m4's whole cell is touched by the circle"
+  },
+  {
+   "q": "title:\"七版の見出し\"",
+   "expect": [
+    "m1"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "title:七版",
+   "expect": [
+    "m1"
+   ],
+   "note": "not in the content"
+  },
+  {
+   "q": "subject:別の",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 -title:見出し",
+   "expect": [
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 has:hashtag",
+   "expect": [
+    "m1",
+    "m2",
+    "m3"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 has:audio",
+   "expect": [
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "has:cw",
+   "expect": [
+    "m3"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "has:emoji",
+   "expect": [
+    "m3"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "emoji:neko",
+   "expect": [
+    "m3"
+   ],
+   "note": "any case"
+  },
+  {
+   "q": "emoji:nek",
+   "expect": [],
+   "note": "mapping 7"
+  },
+  {
+   "q": "client:\"my client\"",
+   "expect": [
+    "m1"
+   ],
+   "note": "width and case folded"
+  },
+  {
+   "q": "via:RSS",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 is:bridged",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 -is:bridged",
+   "expect": [
+    "m1",
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "is:quote",
+   "expect": [
+    "m3",
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "quote:abababababababababababababababababababababababababababababababab",
+   "expect": [
+    "m3"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "quote:a:30023:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:x",
+   "expect": [
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "label:JA",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "label:iso-639-1/ja",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "label:en",
+   "expect": [],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 images:>=2",
+   "expect": [
+    "m1"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 images:1",
+   "expect": [
+    "m5"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 images:0",
+   "expect": [
+    "m2",
+    "m3",
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 images:>=200",
+   "expect": [],
+   "note": "beyond the field"
+  },
+  {
+   "q": "七版 len:>=42",
+   "expect": [
+    "m1",
+    "m2",
+    "m3"
+   ],
+   "note": "characters as written"
+  },
+  {
+   "q": "七版 len:0",
+   "expect": [
+    "m5"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 len:44..44",
+   "expect": [
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "七版 len:<=999999999",
+   "expect": [
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "pow:0",
+   "expect": [
+    "m1"
+   ],
+   "note": "only posts with a target"
+  },
+  {
+   "q": "pow:>=20",
+   "expect": [],
+   "note": "mapping 7"
+  },
+  {
+   "q": "geo:xn76u",
+   "expect": [
+    "m1",
+    "m2"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "geo:XN7",
+   "expect": [
+    "m1",
+    "m2",
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "geo:xn76urx4dzxy",
+   "expect": [
+    "m1"
+   ],
+   "note": "as exact as the post"
+  },
+  {
+   "q": "geo:xn76urx4~50m",
+   "expect": [
+    "m1"
+   ],
+   "note": "a small circle"
+  },
+  {
+   "q": "geo:xn76u~20km",
+   "expect": [
+    "m1",
+    "m2",
+    "m4"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "geo:u4pru~20km",
+   "expect": [],
+   "note": "mapping 7"
+  },
+  {
+   "q": "url:img.example.net",
+   "expect": [
+    "m1",
+    "m4",
+    "m5"
+   ],
+   "note": "a host alone, imeta included"
+  },
+  {
+   "q": "url:example.net",
+   "expect": [
+    "m3"
+   ],
+   "note": "not its subdomains"
+  },
+  {
+   "q": "url:https://img.example.net/七",
+   "expect": [
+    "m1"
+   ],
+   "note": "start of a path"
+  },
+  {
+   "q": "url:example.net:8080/a/",
+   "expect": [
+    "m3"
+   ],
+   "note": "mapping 7"
+  },
+  {
+   "q": "url:example.net/a",
+   "expect": [],
+   "note": "the port is part of it"
+  },
+  {
+   "q": "七版 per_author:10",
+   "expect": [
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5"
+   ],
+   "note": "thins an answer, not the matches"
   }
  ]
 }

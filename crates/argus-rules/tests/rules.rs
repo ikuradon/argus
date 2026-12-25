@@ -48,6 +48,7 @@ fn index_ops(ops: impl IntoIterator<Item = Operation>) -> BTreeMap<EventId, Inde
       Operation::Index(IndexOp::Remove(id)) => {
         live.remove(&id);
       }
+      Operation::Index(IndexOp::Annotate(_) | IndexOp::Steps { .. }) | Operation::Reaction(_) => (),
       Operation::Meta(_) => (),
     }
   }
@@ -208,7 +209,7 @@ fn expiration_and_kind_allowlist_include_protected_posts() {
   batch.apply(Input::Expire(expiring.sourced.event.id), 30);
   let protected = event(2, 1, 5, 20, vec![vec!["-".into()]]);
   apply(&mut batch, &protected, 30);
-  for kind in FORBIDDEN_KINDS.into_iter().chain([999, 3, 40, 41]) {
+  for kind in FORBIDDEN_KINDS.into_iter().chain([999, 2, 40, 41]) {
     assert!(!is_ingest_kind(kind));
     let dropped = event(3, kind, 5, 20, vec![]);
     apply(&mut batch, &dropped, 30);

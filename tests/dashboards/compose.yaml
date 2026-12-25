@@ -1,0 +1,33 @@
+# Over deploy/compose.yaml for tests/dashboards/run.sh: a disposable OpenSearch, and what a deployment has outside this
+# project: a reverse proxy with the routes of the labels, and an OpenID provider (a false one).
+services:
+  opensearch:
+    volumes:
+      # Where the healthcheck writes: no directory of the host.
+      - type: bind
+        source: ${ARGUS_DASHBOARDS_TEST_WORK}/metrics
+        target: /run/argus-opensearch
+
+  idp:
+    profiles: [dashboards]
+    image: ${ARGUS_DASHBOARDS_IMAGE:-argus-dashboards:3.10.0-sso}
+    pull_policy: never
+    entrypoint: [/usr/share/opensearch-dashboards/node/bin/node, /repo/tests/dashboards/idp.mjs]
+    volumes:
+      - ../:/repo:ro
+      - ${ARGUS_DASHBOARDS_TEST_WORK}/key.pem:/run/key.pem:ro
+    networks: [dashboards-sso]
+
+  traefik:
+    profiles: [dashboards]
+    image: ${ARGUS_DASHBOARDS_TRAEFIK_IMAGE:-traefik:v3.7.14}
+    command:
+      - --providers.file.filename=/routes.yaml
+      - --entrypoints.websecure.address=:443
+      - --accesslog=true
+      - --log.level=WARN
+    # Made by run.sh from the labels of dashboards.
+    volumes: ['${ARGUS_DASHBOARDS_TEST_WORK}/routes.yaml:/routes.yaml:ro']
+    networks:
+      dashboards-edge:
+        ipv4_address: ${ARGUS_DASHBOARDS_PROXY_IP}

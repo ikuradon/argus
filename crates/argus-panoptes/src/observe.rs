@@ -20,22 +20,48 @@ use crate::{
 /// A document: the event with its sources and judgement, its `seq` and `origin_seq`.
 pub type Document = (IndexedEvent, u64, u64);
 
+/// The scores of a document: its `ml` version and scores, and its embedding version.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scores {
+  pub ml: Option<crate::store::encoding::Ml>,
+  pub emb_v: Option<String>,
+  /// The steps of its reaction counts.
+  pub steps: argus_rules::Steps,
+}
+
 /// The store at one batch.
 pub struct Observed {
   pub payload: CommitPayload,
   pub documents: BTreeMap<EventId, Document>,
+  /// The scores of the documents that have any.
+  pub scores: BTreeMap<EventId, Scores>,
 }
 
 fn read(db: &impl ReadableDatabase) -> Result<Observed> {
   let reader = Reader::of(db)?;
   let payload = reader.payload()?;
   let mut documents = BTreeMap::new();
+  let mut scores = BTreeMap::new();
   for id in reader.sorted_ids()? {
     let id = EventId::from_bytes(id);
     let stored = reader.stored(id)?.context("a listed document is missing")?;
+    if stored.ml.is_some() || stored.emb_v.is_some() || stored.steps != [0; 4] {
+      scores.insert(
+        id,
+        Scores {
+          ml: stored.ml,
+          emb_v: stored.emb_v,
+          steps: stored.steps,
+        },
+      );
+    }
     documents.insert(id, (stored.indexed, stored.seq, stored.origin_seq));
   }
-  Ok(Observed { payload, documents })
+  Ok(Observed {
+    payload,
+    documents,
+    scores,
+  })
 }
 
 impl Observed {
@@ -57,6 +83,47 @@ impl Observed {
               }
               IndexOp::Remove(id) => {
                 self.documents.remove(&id);
+                self.scores.remove(&id);
+              }
+              IndexOp::Steps { id, steps } => {
+                self.payload.schema_version = store::SCHEMA_REACTIONS;
+                let Some((_, stored_seq, _)) = self.documents.get_mut(&id) else {
+                  continue;
+                };
+                if std::mem::replace(&mut self.scores.entry(id).or_default().steps, steps) != steps
+                {
+                  *stored_seq = seq;
+                }
+              }
+              IndexOp::Annotate(record) => {
+                self.payload.schema_version = self.payload.schema_version.max(store::SCHEMA_SCORES);
+                let Some((_, stored_seq, _)) = self.documents.get_mut(&record.id) else {
+                  continue;
+                };
+                let scores = self.scores.entry(record.id).or_default();
+                let mut changed = false;
+                if let Some(ml) = record.ml
+                  && scores
+                    .ml
+                    .as_ref()
+                    .is_none_or(|stored| stored.version != ml.v)
+                {
+                  scores.ml = Some(crate::store::encoding::Ml {
+                    version: ml.v,
+                    spam: ml.spam,
+                    nsfw: ml.nsfw,
+                  });
+                  changed = true;
+                }
+                if let Some(emb) = record.emb
+                  && scores.emb_v.as_ref() != Some(&emb.v)
+                {
+                  scores.emb_v = Some(emb.v);
+                  changed = true;
+                }
+                if changed {
+                  *stored_seq = seq;
+                }
               }
             }
           }
@@ -65,6 +132,13 @@ impl Observed {
           }
           Operation::Meta(MetaOp::Spool { source, position }) => {
             self.payload.spool.insert(source, position);
+          }
+          Operation::Meta(MetaOp::ScoreSpool { position }) => {
+            self.payload.score_spool = Some(position);
+            self.payload.schema_version = self.payload.schema_version.max(store::SCHEMA_SCORES);
+          }
+          Operation::Reaction(_) => {
+            self.payload.schema_version = store::SCHEMA_REACTIONS;
           }
           Operation::Meta(_) => {}
         }
@@ -100,6 +174,7 @@ pub fn observe(root: &Path, backup: &Path) -> Result<Option<Observed>> {
     None => Observed {
       payload: CommitPayload::default(),
       documents: BTreeMap::new(),
+      scores: BTreeMap::new(),
     },
   };
   let records = match &observed.payload.store_id {
@@ -126,6 +201,7 @@ pub fn observe_at(root: &Path, backup: &Path, batch: u64) -> Result<Option<Obser
     None => Observed {
       payload: CommitPayload::default(),
       documents: BTreeMap::new(),
+      scores: BTreeMap::new(),
     },
   };
   let records = match &observed.payload.store_id {
@@ -164,6 +240,7 @@ impl Follower {
       None => Observed {
         payload: CommitPayload::default(),
         documents: BTreeMap::new(),
+        scores: BTreeMap::new(),
       },
     };
     let tail = archive::Tail::new(

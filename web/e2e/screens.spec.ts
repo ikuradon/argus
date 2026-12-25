@@ -13,15 +13,23 @@ const sizes = { desktop: { width: 1100, height: 760 }, mobile: { width: 390, hei
 
 const schemes = ['light', 'dark'] as const;
 
+// the browser's language and the texts the steps look for
+const languages = { ja: { locale: 'ja-JP', details: '詳細' }, en: { locale: 'en-US', details: 'Details' } } as const;
+
 let serial = 0;
-for (const [name, size] of Object.entries(sizes))
-  for (const scheme of schemes) {
+const cases = Object.entries(languages).flatMap(([lang, own]) =>
+  Object.entries(sizes).flatMap(([name, size]) => schemes.map((scheme) => ({ lang, ...own, name, size, scheme })))
+);
+for (const { lang, locale, details, name, size, scheme } of cases)
+  test.describe(`${lang}`, () => {
+    test.use({ locale });
     // the stack is shared by the tests of a worker: every test publishes its own live event
     const n = 3 + 10 * serial++;
     test(`screens (${name}, ${scheme})`, async ({ page, app, stack }) => {
+      test.slow(); // eight pictures in one go
       await page.setViewportSize(size);
       await page.emulateMedia({ colorScheme: scheme });
-      const shot = (n: string) => page.screenshot({ path: `${dir}/${name}-${scheme}-${n}.png` });
+      const shot = (n: string) => page.screenshot({ path: `${dir}/${lang}-${name}-${scheme}-${n}.png` });
       await app.goto(page, '', { names: true, images: true });
       await expect(page.getByTestId('intro')).toBeVisible();
       await shot('1-empty');
@@ -32,7 +40,7 @@ for (const [name, size] of Object.entries(sizes))
       await shot('2-results');
 
       // the first card has a link in its middle: open it with its own button
-      await page.getByTestId('result-item').first().getByRole('button', { name: '詳細' }).click();
+      await page.getByTestId('result-item').first().getByRole('button', { name: details }).click();
       await expect(page.getByTestId('detail')).toBeVisible();
       await shot('3-detail');
       await page.keyboard.press('Escape');
@@ -56,5 +64,13 @@ for (const [name, size] of Object.entries(sizes))
       await searchBox(page).press('Enter');
       await expect(page.getByTestId('error')).toBeVisible();
       await shot('6-error');
+
+      await page.getByTestId('live-switch').blur();
+      await page.locator('.actions button').last().click();
+      await expect(page.getByTestId('help')).toBeVisible();
+      await shot('7-help');
+      await page.getByTestId('help').locator('a[href="#api"]').click();
+      await expect(page.getByTestId('api-doc').locator('h1')).toBeVisible();
+      await shot('8-api');
     });
-  }
+  });

@@ -215,40 +215,177 @@ fn html_attribute(text: &str) -> String {
     .replace('>', "&gt;")
 }
 
+/// The longest expression a card link carries (the grammar's byte limit).
+const CARD_QUERY_BYTES: usize = 1024;
+/// Characters of the expression shown in a card's title.
+const CARD_TITLE_CHARS: usize = 80;
+
+/// The expression of a card link (`/?q=…`, what the WebUI's share button copies), for the link
+/// preview's title: decoded, at most 1,024 bytes, with control, format (bidi, zero-width) and
+/// line-breaking characters turned into single spaces. `None` without a usable `q`.
+/// Unicode general category Cf (format: bidi controls, zero-width, soft hyphen, tags, …) as of
+/// Unicode 16, plus the line and paragraph separators: invisible in a preview, so not kept.
+fn format_char(c: char) -> bool {
+  matches!(
+    c,
+    '\u{ad}'
+      | '\u{600}'..='\u{605}'
+      | '\u{61c}'
+      | '\u{6dd}'
+      | '\u{70f}'
+      | '\u{890}'..='\u{891}'
+      | '\u{8e2}'
+      | '\u{180e}'
+      | '\u{200b}'..='\u{200f}'
+      | '\u{2028}'..='\u{202e}'
+      | '\u{2060}'..='\u{2064}'
+      | '\u{2066}'..='\u{206f}'
+      | '\u{feff}'
+      | '\u{fff9}'..='\u{fffb}'
+      | '\u{110bd}'
+      | '\u{110cd}'
+      | '\u{13430}'..='\u{1343f}'
+      | '\u{1bca0}'..='\u{1bca3}'
+      | '\u{1d173}'..='\u{1d17a}'
+      | '\u{e0001}'
+      | '\u{e0020}'..='\u{e007f}'
+  )
+}
+
+fn card_query(query: Option<&str>) -> Option<String> {
+  let (_, raw) = url::form_urlencoded::parse(query?.as_bytes()).find(|(key, _)| key == "q")?;
+  if raw.len() > CARD_QUERY_BYTES {
+    return None;
+  }
+  let cleaned: String = raw
+    .chars()
+    .map(|c| {
+      if c.is_control() || c.is_whitespace() || format_char(c) {
+        ' '
+      } else {
+        c
+      }
+    })
+    .collect();
+  let words: Vec<&str> = cleaned.split(' ').filter(|w| !w.is_empty()).collect();
+  (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Replaces the `content` of the first `<meta {key} content="…"` in the page.
+fn set_meta(page: &mut String, key: &str, value: &str) {
+  let head = format!("<meta {key} content=\"");
+  let Some(at) = page.find(&head) else { return };
+  let start = at + head.len();
+  let Some(len) = page[start..].find('"') else {
+    return;
+  };
+  page.replace_range(start..start + len, &html_attribute(value));
+}
+
 /// `index.html` with `og:url` and `og:image` filled from the public origin (already validated by
 /// `ws_origin`), and its ETag. `None` when the page has no marker (the stub). The page is small, so
 /// this one representation is sent uncompressed: nothing is compressed at run time.
-fn index_for_origin(html: &[u8], origin: &str) -> Option<(Bytes, String)> {
-  use sha2::{Digest, Sha256};
+///
+/// A card link (`/?q=…`) gets the expression as its title (page, `og:title`, description): never
+/// any post, profile or result count, so a link preview shows only what the sharer wrote.
+fn index_for_origin(html: &[u8], origin: &str, query: Option<&str>) -> Option<(Bytes, String)> {
   let text = std::str::from_utf8(html).ok()?;
   if !text.contains(OG_MARKER) {
     return None;
   }
+  let card = card_query(query);
+  let url = match &card {
+    Some(q) => format!(
+      "{origin}/?q={}",
+      url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>()
+    ),
+    None => format!("{origin}/"),
+  };
   let origin = html_attribute(origin);
+  let url = html_attribute(&url);
   let tags = format!(
-    "<meta property=\"og:url\" content=\"{origin}/\" />\n    \
+    "<meta property=\"og:url\" content=\"{url}\" />\n    \
      <meta property=\"og:image\" content=\"{origin}/og.jpg\" />\n    \
      <meta property=\"og:image:width\" content=\"1200\" />\n    \
      <meta property=\"og:image:height\" content=\"630\" />"
   );
-  let page = text.replacen(OG_MARKER, &tags, 1);
-  let digest = Sha256::digest(page.as_bytes());
-  let etag = digest
+  let mut page = text.replacen(OG_MARKER, &tags, 1);
+  if let Some(q) = card {
+    let shown: String = if q.chars().count() > CARD_TITLE_CHARS {
+      q.chars().take(CARD_TITLE_CHARS).chain(['…']).collect()
+    } else {
+      q
+    };
+    let title = format!("「{shown}」の検索 — Argus");
+    let description =
+      format!("Argus（Nostr の日本語全文検索）で「{shown}」を検索した結果を開きます。");
+    set_meta(&mut page, "property=\"og:title\"", &title);
+    set_meta(&mut page, "property=\"og:description\"", &description);
+    set_meta(&mut page, "name=\"description\"", &description);
+    if let (Some(open), Some(close)) = (page.find("<title>"), page.find("</title>"))
+      && open < close
+    {
+      page.replace_range(open + "<title>".len()..close, &html_attribute(&title));
+    }
+  }
+  let etag = etag_of(page.as_bytes(), "o");
+  Some((Bytes::from(page), etag))
+}
+
+/// The OpenSearch description (browser search engine registration), for a public origin only:
+/// its URLs must be absolute. The browser opens `/?q=…`, which the page turns into `#q=…` at once.
+fn opensearch(origin: &str) -> Bytes {
+  let origin = html_attribute(origin);
+  Bytes::from(format!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\" \
+     xmlns:moz=\"http://www.mozilla.org/2006/browser/search/\">\n  \
+     <ShortName>Argus</ShortName>\n  \
+     <Description>Nostr の投稿を日本語で全文検索</Description>\n  \
+     <InputEncoding>UTF-8</InputEncoding>\n  \
+     <Image width=\"180\" height=\"180\" type=\"image/png\">{origin}/apple-touch-icon.png</Image>\n  \
+     <Url type=\"text/html\" method=\"get\" template=\"{origin}/?q={{searchTerms}}\"/>\n  \
+     <Url type=\"application/opensearchdescription+xml\" rel=\"self\" template=\"{origin}/opensearch.xml\"/>\n  \
+     <moz:SearchForm>{origin}/</moz:SearchForm>\n\
+     </OpenSearchDescription>\n"
+  ))
+}
+
+const OPENSEARCH_PATH: &str = "/opensearch.xml";
+const OPENSEARCH_MIME: &str = "application/opensearchdescription+xml; charset=utf-8";
+
+fn etag_of(body: &[u8], prefix: &str) -> String {
+  use sha2::{Digest, Sha256};
+  Sha256::digest(body)
     .iter()
     .take(8)
-    .fold(String::from("\"o"), |mut out, byte| {
+    .fold(format!("\"{prefix}"), |mut out, byte| {
       use std::fmt::Write as _;
       let _ = write!(out, "{byte:02x}");
       out
     })
-    + "\"";
-  Some((Bytes::from(page), etag))
+    + "\""
 }
 
-pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>) -> Served {
+pub(crate) fn serve(
+  path: &str,
+  query: Option<&str>,
+  headers: &HeaderMap,
+  public_origin: Option<&str>,
+) -> Served {
   let wanted = if path == "/" { "/index.html" } else { path };
   if path == "/index.html" {
     return Served::NotFound;
+  }
+  if path == OPENSEARCH_PATH {
+    return match public_origin.filter(|origin| ws_origin(origin).is_ok()) {
+      Some(origin) => {
+        let body = opensearch(origin);
+        let etag = etag_of(&body, "s");
+        generated(headers, public_origin, body, &etag, OPENSEARCH_MIME)
+      }
+      None => Served::NotFound,
+    };
   }
   let Some(asset) = ASSETS.iter().find(|asset| asset.path == wanted) else {
     return Served::NotFound;
@@ -259,7 +396,7 @@ pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>
   // The page with the absolute link-preview tags, when there is a public origin.
   let page = public_origin
     .filter(|_| wanted == "/index.html")
-    .and_then(|origin| index_for_origin(asset.identity.bytes, origin));
+    .and_then(|origin| index_for_origin(asset.identity.bytes, origin, query));
   let compressed = page.is_none();
   let Some(coding) = choose_from(
     headers,
@@ -321,6 +458,48 @@ pub(crate) fn serve(path: &str, headers: &HeaderMap, public_origin: Option<&str>
     if let Some(encoding) = encoding {
       builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
     }
+  }
+  let (status, body) = if not_modified {
+    (StatusCode::NOT_MODIFIED, Bytes::new())
+  } else {
+    (StatusCode::OK, body)
+  };
+  match builder.status(status).body(Full::new(body)) {
+    Ok(reply) => Served::Reply(reply),
+    Err(_) => Served::NotFound,
+  }
+}
+
+/// A page made at run time (the OpenSearch description): sent uncompressed with the static headers.
+fn generated(
+  headers: &HeaderMap,
+  public_origin: Option<&str>,
+  body: Bytes,
+  etag: &str,
+  mime: &'static str,
+) -> Served {
+  let Ok(policy) = csp(public_origin) else {
+    return Served::NotFound;
+  };
+  if choose_from(headers, false, false).is_none() {
+    return Served::NotAcceptable;
+  }
+  let not_modified = matches_etag(headers, etag);
+  let mut builder = Response::builder()
+    .header(header::CACHE_CONTROL, "no-cache")
+    .header(header::ETAG, etag)
+    .header(header::VARY, "Accept-Encoding")
+    .header(header::CONTENT_SECURITY_POLICY, policy)
+    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+    .header(header::REFERRER_POLICY, "no-referrer")
+    .header("cross-origin-opener-policy", "same-origin")
+    .header("cross-origin-resource-policy", "same-origin")
+    .header(
+      "permissions-policy",
+      "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+    );
+  if !not_modified {
+    builder = builder.header(header::CONTENT_TYPE, mime);
   }
   let (status, body) = if not_modified {
     (StatusCode::NOT_MODIFIED, Bytes::new())
@@ -493,7 +672,7 @@ mod tests {
   #[test]
   fn index_gets_absolute_preview_tags_only_with_a_public_origin() {
     let html = b"<head>\n    <!--argus:og-->\n</head>";
-    let (page, etag) = index_for_origin(html, "https://search.example").unwrap();
+    let (page, etag) = index_for_origin(html, "https://search.example", None).unwrap();
     let page = std::str::from_utf8(&page).unwrap();
     assert!(
       page.contains("<meta property=\"og:image\" content=\"https://search.example/og.jpg\" />")
@@ -502,17 +681,125 @@ mod tests {
     assert!(!page.contains("argus:og"));
     assert!(etag.starts_with("\"o") && etag.ends_with('"') && etag.len() == 19);
     // another origin, another page and tag
-    let (_, other) = index_for_origin(html, "https://other.example").unwrap();
+    let (_, other) = index_for_origin(html, "https://other.example", None).unwrap();
     assert_ne!(etag, other);
     // attribute text is escaped even though ws_origin never lets such an origin through
-    let (odd, _) = index_for_origin(html, "https://a.example\"><script>").unwrap();
+    let (odd, _) = index_for_origin(html, "https://a.example\"><script>", None).unwrap();
     assert!(
       std::str::from_utf8(&odd)
         .unwrap()
         .contains("a.example&quot;&gt;&lt;script&gt;/og.jpg")
     );
     // no marker (the stub): nothing to fill
-    assert!(index_for_origin(b"<p>stub</p>", "https://search.example").is_none());
+    assert!(index_for_origin(b"<p>stub</p>", "https://search.example", None).is_none());
+  }
+
+  #[test]
+  fn card_links_carry_only_the_expression_into_the_preview() {
+    let html = "<head>\n    <title>Argus — Nostr 検索</title>\n    \
+                <meta name=\"description\" content=\"既定の説明\" />\n    \
+                <meta property=\"og:title\" content=\"Argus — Nostr 検索\" />\n    \
+                <meta property=\"og:description\" content=\"既定の説明\" />\n    \
+                <!--argus:og-->\n</head>";
+    let page = |query: Option<&str>| {
+      let (bytes, etag) =
+        index_for_origin(html.as_bytes(), "https://search.example", query).unwrap();
+      (String::from_utf8(bytes.to_vec()).unwrap(), etag)
+    };
+    let (plain, plain_tag) = page(None);
+    assert!(plain.contains("<title>Argus — Nostr 検索</title>"));
+    assert!(plain.contains("content=\"https://search.example/\""));
+    let (card, card_tag) = page(Some("q=%E7%8C%AB+%22a%22+%3Cb%3E%26&x=1"));
+    assert_ne!(plain_tag, card_tag);
+    let title = "「猫 &quot;a&quot; &lt;b&gt;&amp;」の検索 — Argus";
+    assert!(card.contains(&format!("<title>{title}</title>")), "{card}");
+    assert!(card.contains(&format!(
+      "<meta property=\"og:title\" content=\"{title}\" />"
+    )));
+    assert!(
+      card.contains("<meta name=\"description\" content=\"Argus（Nostr の日本語全文検索）で「猫")
+    );
+    assert!(!card.contains("既定の説明"));
+    assert!(card.contains(
+      "<meta property=\"og:url\" content=\"https://search.example/?q=%E7%8C%AB+%22a%22+%3Cb%3E%26\" />"
+    ));
+    // controls, bidi and zero-width characters become spaces; long expressions are cut
+    assert_eq!(
+      card_query(Some("q=a%0A%E2%80%AEb%E2%80%8B%20c")).as_deref(),
+      Some("a b c")
+    );
+    // every format character (Arabic letter mark, soft hyphen, tag characters, …) as well
+    assert_eq!(
+      card_query(Some("q=a%D8%9Cb%C2%ADc%F3%A0%80%81d%EF%BF%B9e")).as_deref(),
+      Some("a b c d e")
+    );
+    // the first q counts; an invalid percent sequence is kept as text, never a panic
+    assert_eq!(card_query(Some("q=one&q=two")).as_deref(), Some("one"));
+    assert_eq!(card_query(Some("q=%E7%8C&x")).as_deref(), Some("\u{fffd}"));
+    assert_eq!(card_query(Some("q=%zz")).as_deref(), Some("%zz"));
+    let (long, _) = page(Some(&format!("q={}", "%E7%8C%AB".repeat(100))));
+    assert!(long.contains(&format!("「{}…」", "猫".repeat(80))));
+    // no q, an empty or whitespace q, or one over the grammar's byte limit: the plain page
+    for query in ["x=1", "q=", "q=%20%0A", &format!("q={}", "a".repeat(1025))] {
+      assert_eq!(page(Some(query)).1, plain_tag, "{query}");
+    }
+    assert!(
+      page(Some(&format!("q={}", "a".repeat(1024))))
+        .0
+        .contains("aaa…」")
+    );
+  }
+
+  #[test]
+  fn opensearch_description_needs_a_public_origin() {
+    assert!(matches!(
+      serve("/opensearch.xml", None, &headers(&[]), None),
+      Served::NotFound
+    ));
+    let Served::Reply(reply) = serve(
+      "/opensearch.xml",
+      None,
+      &headers(&[("accept-encoding", "br, gzip")]),
+      Some("https://search.example"),
+    ) else {
+      panic!("no description");
+    };
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+      reply.headers()[header::CONTENT_TYPE],
+      "application/opensearchdescription+xml; charset=utf-8"
+    );
+    assert!(reply.headers().get(header::CONTENT_ENCODING).is_none());
+    assert!(
+      reply
+        .headers()
+        .contains_key(header::CONTENT_SECURITY_POLICY)
+    );
+    let etag = reply.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert_eq!(etag, etag_of(&opensearch("https://search.example"), "s"));
+    let body = String::from_utf8(opensearch("https://search.example").to_vec()).unwrap();
+    assert!(body.contains("template=\"https://search.example/?q={searchTerms}\""));
+    assert!(body.contains("<ShortName>Argus</ShortName>"));
+    let mut again = HeaderMap::new();
+    again.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+    let Served::Reply(cached) = serve(
+      "/opensearch.xml",
+      None,
+      &again,
+      Some("https://search.example"),
+    ) else {
+      panic!("no reply");
+    };
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert!(matches!(
+      serve(
+        "/opensearch.xml",
+        None,
+        &headers(&[("accept-encoding", "identity;q=0")]),
+        Some("https://search.example")
+      ),
+      Served::NotAcceptable
+    ));
   }
 
   #[test]

@@ -1,12 +1,25 @@
 <script lang="ts">
+  import { t } from '../lib/i18n/index.svelte';
   import { chipsOf, getAt, rawFragment, replaceAt, type Chip } from '../lib/queryops';
   import { serialize } from '../lib/serialize';
   import type { Expr } from '../lib/types';
 
-  let { ast, stale, onchange }: { ast: Expr | null; stale: boolean; onchange: (text: string) => void } = $props();
+  let {
+    ast,
+    stale,
+    onchange,
+    listName
+  }: {
+    ast: Expr | null;
+    stale: boolean;
+    onchange: (text: string) => void;
+    /** How a list of people (`in:`) is shown; its address is what is edited. */
+    listName: (address: string) => string;
+  } = $props();
   let editing = $state<string | null>(null);
   let draft = $state('');
   const chips = $derived(chipsOf(ast));
+  const shown = (c: Chip) => (c.list === undefined ? c.text : listName(c.list));
   const key = (c: Chip) => c.path.join('.');
 
   function remove(c: Chip) {
@@ -57,7 +70,7 @@
       <input
         type="text"
         bind:value={draft}
-        aria-label="{c.label}を編集"
+        aria-label={t().chips.edit(c.label)}
         onkeydown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
@@ -68,7 +81,7 @@
           }
         }}
       />
-      <button type="button" onclick={() => commit(c)}>決定</button>
+      <button type="button" onclick={() => commit(c)}>{t().chips.done}</button>
     {:else if c.branches}
       <ul class="chips nested">
         {#each c.branches as b (key(b))}{@render chip(b, true)}{/each}
@@ -79,13 +92,18 @@
         data-edit
         disabled={c.opaque || stale}
         onclick={() => edit(c)}
-        aria-label="{c.label} {c.text} を編集"
+        aria-label={t().chips.edit(c.label, shown(c))}
       >
-        {c.text}
+        {#if c.list === undefined}{c.text}{:else}<bdi>{shown(c)}</bdi>{/if}
       </button>
     {/if}
     {#if !c.opaque}
-      <button type="button" disabled={stale} onclick={() => remove(c)} aria-label="{c.label} {c.text} を条件から外す">
+      <button
+        type="button"
+        disabled={stale}
+        onclick={() => remove(c)}
+        aria-label={t().chips.remove(`${c.label} ${shown(c)}`)}
+      >
         ×
       </button>
     {/if}
@@ -94,7 +112,7 @@
 
 {#if chips.length > 0}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <ul class="chips" aria-label="検索条件" data-testid="chips" onkeydown={arrows}>
+  <ul class="chips" aria-label={t().chips.list} data-testid="chips" onkeydown={arrows}>
     {#each chips as c (key(c))}{@render chip(c, false)}{/each}
   </ul>
 {/if}

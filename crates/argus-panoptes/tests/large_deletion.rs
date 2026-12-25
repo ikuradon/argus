@@ -243,6 +243,7 @@ fn batch(source: &SourceId) -> Changes {
     complete: false,
   };
   Changes {
+    vanish: Default::default(),
     events: vec![
       accepted(EARLY_NOTE, 1, vec![], source),
       accepted(

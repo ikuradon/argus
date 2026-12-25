@@ -13,6 +13,7 @@ use std::{
 };
 
 use argus_os::{MirrorState, SourceState};
+use argus_query::{Expr, ExprKind, ParsedQuery, Predicate, Span};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -24,6 +25,15 @@ pub(crate) const WORK: Duration = Duration::from_secs(5);
 pub(crate) const CURSOR: Duration = Duration::from_secs(120);
 /// The oldest event index mapping serve reads: version 4 keeps the event in `_source`.
 pub(crate) const MIN_MAPPING: u32 = 4;
+/// The first mapping with the fields of grammar 7 (`len:`, `title:`, ...).
+pub(crate) const GRAMMAR_7_MAPPING: u32 = 7;
+/// An operator the searched index has no fields for (its rebuild has not ended, or it went back):
+/// an answer without results would look right.
+pub(crate) const UNSUPPORTED_OPERATOR: Failure = Failure::new(
+  422,
+  "unsupported_operator",
+  "unsupported: the search index does not have this operator yet",
+);
 /// How often the state is read.
 const POLL: Duration = Duration::from_millis(250);
 /// How often the alias and its mapping are read again while the index stays the same.
@@ -83,27 +93,37 @@ impl View {
   }
 }
 
+/// The searched index, its mapping version, the index uuid of the mirror state it was read with, and
+/// when.
+type Mapping = (String, Option<u32>, Option<String>, Instant);
+
 /// The polled view and its watchers.
 pub(crate) struct Views {
   index: Index,
   lag: Lag,
+  /// Whether reactions are counted.
+  counts: bool,
   metrics: Arc<Metrics>,
   current: watch::Sender<Option<Arc<View>>>,
   /// When a poll last read the state.
   polled: Mutex<Option<Instant>>,
+  /// The mapping version of the index behind the alias, as last read (0: none or unknown).
+  mapping: std::sync::atomic::AtomicU32,
   /// A pinned evaluation time (Unix seconds) for [`Self::now`]; 0 is the system clock.
   #[cfg(test)]
   pub clock: std::sync::atomic::AtomicU64,
 }
 
 impl Views {
-  pub fn new(index: Index, lag: Lag, metrics: Arc<Metrics>) -> Self {
+  pub fn new(index: Index, lag: Lag, counts: bool, metrics: Arc<Metrics>) -> Self {
     Self {
       index,
       lag,
+      counts,
       metrics,
       current: watch::channel(None).0,
       polled: Mutex::new(None),
+      mapping: Default::default(),
       #[cfg(test)]
       clock: Default::default(),
     }
@@ -120,6 +140,39 @@ impl Views {
       }
     }
     unix_now()
+  }
+
+  /// The mapping version of the searched index, as last read; 0 when there is none.
+  pub fn mapping_version(&self) -> u32 {
+    self.mapping.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  /// [`UNSUPPORTED_OPERATOR`] when `queries` have an operator the searched index has no fields for,
+  /// or one of reaction counts while they are not counted: no answer as if nobody had reacted.
+  pub fn require_operators<'a>(
+    &self,
+    queries: impl IntoIterator<Item = &'a ParsedQuery>,
+  ) -> Result<()> {
+    // without an index the search answers `search_unavailable`
+    let old = (1..GRAMMAR_7_MAPPING).contains(&self.mapping_version());
+    let unsupported = |predicate: &Predicate| {
+      (old && predicate.needs_mapping_7()) || (!self.counts && predicate.needs_reaction_counts())
+    };
+    match queries
+      .into_iter()
+      .find_map(|query| missing(&query.ast, &unsupported))
+    {
+      Some(span) => Err(UNSUPPORTED_OPERATOR.at(span)),
+      None => Ok(()),
+    }
+  }
+
+  /// The same for an order given beside the query.
+  pub fn require_order(&self, sort: argus_os::Sort) -> Result<()> {
+    if !self.counts && matches!(sort, argus_os::Sort::Top | argus_os::Sort::Hot) {
+      return Err(UNSUPPORTED_OPERATOR);
+    }
+    Ok(())
   }
 
   /// The view searches use now.
@@ -165,14 +218,16 @@ impl Views {
     });
   }
 
-  /// One poll; `mapping` is the last checked (index, version), refreshed when the alias moves.
-  async fn poll(&self, mapping: &mut Option<(String, Option<u32>, Instant)>) {
+  /// One poll; `mapping` is the last checked mapping, read again when the alias moves.
+  async fn poll(&self, mapping: &mut Option<Mapping>) {
     let read = async {
       let state = self.index.state().await?;
       let source = self.index.source().await?;
+      // the mirror state names the index it follows: another one means that the alias moved
+      let uuid = state.as_ref().map(|state| state.index_uuid.clone());
       let due = mapping
         .as_ref()
-        .is_none_or(|(_, _, at)| at.elapsed() >= MAPPING_POLL);
+        .is_none_or(|(_, _, seen, at)| *seen != uuid || at.elapsed() >= MAPPING_POLL);
       if due {
         let index = self.index.alias_target().await?;
         let version = match &index {
@@ -182,7 +237,7 @@ impl Views {
         let index = index.unwrap_or_default();
         let changed = mapping
           .as_ref()
-          .is_none_or(|(old, old_version, _)| *old != index || *old_version != version);
+          .is_none_or(|(old, old_version, ..)| *old != index || *old_version != version);
         if changed && version.is_none_or(|version| version < MIN_MAPPING) {
           tracing::warn!(
             phase = "search_index_too_old",
@@ -193,7 +248,10 @@ impl Views {
              mirror has rebuilt it"
           );
         }
-        *mapping = Some((index, version, Instant::now()));
+        self
+          .mapping
+          .store(version.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        *mapping = Some((index, version, uuid, Instant::now()));
       }
       Ok::<_, argus_os::Error>((state, source))
     };
@@ -202,7 +260,7 @@ impl Views {
         *self.polled.lock().unwrap() = Some(Instant::now());
         let usable = mapping
           .as_ref()
-          .and_then(|(_, version, _)| *version)
+          .and_then(|(_, version, ..)| *version)
           .is_some_and(|version| version >= MIN_MAPPING);
         let view = state.filter(|_| usable).map(|state| View {
           behind: self.lag.behind(&state, source.as_ref(), self.now()),
@@ -242,6 +300,18 @@ impl Views {
   pub async fn poll_now(&self) {
     let mut mapping = None;
     self.poll(&mut mapping).await;
+  }
+}
+
+/// The first operator of `expr` that needs [`GRAMMAR_7_MAPPING`].
+/// The first predicate of `expr` that `unsupported` names.
+pub(crate) fn missing(expr: &Expr, unsupported: &dyn Fn(&Predicate) -> bool) -> Option<Span> {
+  match &expr.kind {
+    ExprKind::And { children } | ExprKind::Or { children } => children
+      .iter()
+      .find_map(|child| missing(child, unsupported)),
+    ExprKind::Not { child } => missing(child, unsupported),
+    ExprKind::Predicate { predicate } => unsupported(predicate).then_some(expr.span),
   }
 }
 

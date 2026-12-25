@@ -1,0 +1,187 @@
+rule_files:
+  - scorer-alerts.yaml
+evaluation_interval: 1m
+tests:
+  # A healthy scorer and a spool that drains raise nothing.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-scorer"}'
+        values: '1x60'
+      - series: 'argus_scorer_up{job="argus-scorer"}'
+        values: '1x60'
+      - series: 'argus_scorer_heartbeat_timestamp_seconds{job="argus-scorer"}'
+        values: '0+60x60'
+      - series: 'argus_scorer_flood_cap_total{job="argus-scorer",lane="new"}'
+        values: '0x60'
+      - series: 'argus_scorer_paused{job="argus-scorer",reason="spool"}'
+        values: '0x60'
+      - series: 'argus_ingest_score_spool_pending_bytes{job="argus-ingest"}'
+        values: '4096 0 4096 0x57'
+      - series: 'argus_ingest_annotate_total{job="argus-ingest",result="applied"}'
+        values: '0+20x60'
+      - series: 'argus_ingest_annotate_total{job="argus-ingest",result="skipped_same"}'
+        values: '0x60'
+      - series: 'argus_ingest_score_spool_rejected_total{job="argus-ingest"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgusScorerDown
+      - eval_time: 50m
+        alertname: ArgusScorerStalled
+      - eval_time: 50m
+        alertname: ArgusScorerNewLaneFlooded
+      - eval_time: 50m
+        alertname: ArgusScorerSpoolFull
+      - eval_time: 50m
+        alertname: ArgusScoreSpoolStuck
+  # Busy but healthy: the spool is never empty while ingest keeps taking records.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_score_spool_pending_bytes{job="argus-ingest"}'
+        values: '8192x60'
+      - series: 'argus_ingest_annotate_total{job="argus-ingest",result="applied"}'
+        values: '0+100x60'
+      - series: 'argus_ingest_score_spool_rejected_total{job="argus-ingest"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: ArgusScoreSpoolStuck
+  # The scorer is gone from the scrape, then ingest stops taking the spool.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-scorer"}'
+        values: '0x60'
+      - series: 'argus_ingest_score_spool_pending_bytes{job="argus-ingest"}'
+        values: '8192x60'
+      - series: 'argus_ingest_annotate_total{job="argus-ingest",result="applied"}'
+        values: '0+50x10 500x50'
+      - series: 'argus_ingest_score_spool_rejected_total{job="argus-ingest"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ArgusScorerDown
+      - eval_time: 11m
+        alertname: ArgusScorerDown
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+            exp_annotations:
+              summary: The scorer has not been running for ten minutes; new posts stay unscored
+      - eval_time: 38m
+        alertname: ArgusScoreSpoolStuck
+      - eval_time: 41m
+        alertname: ArgusScoreSpoolStuck
+        exp_alerts:
+          - exp_labels:
+              job: argus-ingest
+            exp_annotations:
+              summary: Ingest has not consumed the score spool for 30 minutes; see the ingest log
+  # Never scraped at all.
+  - interval: 1m
+    input_series:
+      - series: 'argus_ingest_score_spool_pending_bytes{job="argus-ingest"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: ArgusScorerDown
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+            exp_annotations:
+              summary: The scorer has not been running for ten minutes; new posts stay unscored
+  # Up, but the loop stopped at 10 minutes and the spool filled at 5 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-scorer"}'
+        values: '1x70'
+      - series: 'argus_scorer_up{job="argus-scorer"}'
+        values: '1x70'
+      - series: 'argus_scorer_heartbeat_timestamp_seconds{job="argus-scorer"}'
+        values: '0+60x10 600x60'
+      - series: 'argus_scorer_paused{job="argus-scorer",reason="spool"}'
+        values: '0x5 1x65'
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: ArgusScorerStalled
+      - eval_time: 37m
+        alertname: ArgusScorerStalled
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+            exp_annotations:
+              summary: The scorer loop has not moved for 25 minutes; new posts stay unscored
+      - eval_time: 34m
+        alertname: ArgusScorerSpoolFull
+      - eval_time: 36m
+        alertname: ArgusScorerSpoolFull
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+              reason: spool
+            exp_annotations:
+              summary: The score spool has been full for 30 minutes; the scorer is paused
+      - eval_time: 37m
+        alertname: ArgusScorerDown
+  # A single jump of the flood cap raises nothing.
+  - interval: 1m
+    input_series:
+      - series: 'argus_scorer_flood_cap_total{job="argus-scorer",lane="new"}'
+        values: '0x60 1x360'
+    alert_rule_test:
+      - eval_time: 6h10m
+        alertname: ArgusScorerNewLaneFlooded
+  # The flood cap jumps every minute for seven hours.
+  - interval: 1m
+    input_series:
+      - series: 'argus_scorer_flood_cap_total{job="argus-scorer",lane="new"}'
+        values: '0+1x420'
+    alert_rule_test:
+      - eval_time: 5h50m
+        alertname: ArgusScorerNewLaneFlooded
+      - eval_time: 6h10m
+        alertname: ArgusScorerNewLaneFlooded
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+              lane: new
+            exp_annotations:
+              summary: The scorer's new lane has fallen behind the incoming posts for six hours
+  # Three starts within an hour (the counter drops to 0 each time); a steady counter raises nothing.
+  - interval: 1m
+    input_series:
+      - series: 'argus_scorer_posts_total{job="argus-scorer",lane="new",result="scored"}'
+        values: '0+5x10 0+5x10 0+5x10 0+5x10'
+      - series: 'argus_scorer_posts_total{job="argus-scorer",lane="backlog",result="scored"}'
+        values: '0+5x43'
+      - series: 'argus_scorer_posts_total{job="argus-scorer",lane="new",result="error"}'
+        values: '0x43'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ArgusScorerRestarting
+      - eval_time: 35m
+        alertname: ArgusScorerRestarting
+        exp_alerts:
+          - exp_labels:
+              job: argus-scorer
+              lane: new
+              result: scored
+            exp_annotations:
+              summary: The scorer restarted at least three times within an hour; see its log
+      - eval_time: 40m
+        alertname: ArgusScorerErrors
+  # Every post fails.
+  - interval: 1m
+    input_series:
+      - series: 'argus_scorer_posts_total{job="argus-scorer",lane="backlog",result="error"}'
+        values: '0+16x60'
+      - series: 'argus_scorer_posts_total{job="argus-scorer",lane="backlog",result="scored"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ArgusScorerErrors
+      - eval_time: 35m
+        alertname: ArgusScorerErrors
+        exp_alerts:
+          - exp_labels: {}
+            exp_annotations:
+              summary: More than 20% of the scorer's posts have failed for 30 minutes

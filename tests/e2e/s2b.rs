@@ -10,12 +10,14 @@ mod large_event;
 mod malformed;
 mod persist;
 mod proxy;
+mod reactions;
 mod recovery;
 mod regression;
 mod relay;
 mod s2c;
 mod search;
 mod shutdown_scan;
+mod vanish;
 mod walk;
 mod wire;
 mod workload;
@@ -1082,7 +1084,7 @@ fn kind5_bootstrap_precedes_posts_and_reconcile_uses_redb_originals() {
     !b.proxy.frames()[wire..]
       .iter()
       .any(|f| f.direction == Request && id_query_has(&f.body, delete.id)),
-    "a recorded kind 5 must not be treated as missing because it is absent from Tantivy"
+    "a recorded kind 5 must not be treated as missing because it is absent from events.redb"
   );
 
   let wire = env.a.proxy.mark();

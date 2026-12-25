@@ -220,7 +220,7 @@ fn parse_row(line: &str, version: u64) -> Result<Vec<MetaOp>, Error> {
     MetaOp::IdTombstone { .. } | MetaOp::AddressTombstone { .. } | MetaOp::Replacement { .. } => {
       Ok(vec![op])
     }
-    MetaOp::Kind5 { seen: true, .. } if version >= 2 => Ok(vec![op]),
+    MetaOp::Kind5 { seen: true, .. } | MetaOp::Vanish { .. } if version >= 2 => Ok(vec![op]),
     MetaOp::Exclusion {
       exclusion: Some(exclusion),
       ..

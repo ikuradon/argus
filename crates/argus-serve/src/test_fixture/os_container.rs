@@ -45,6 +45,7 @@ fn client_with_timeout(url: &str, timeout: Duration) -> Client {
     url: url.into(),
     timeout,
     connect_timeout: Duration::from_secs(1),
+    credentials: None,
   })
   .unwrap()
 }
@@ -67,6 +68,8 @@ fn config() -> ServeConfig {
     requests_per_minute: 1_000_000,
     request_burst: 100_000,
     http_connections_per_ip: 64,
+    feeds: true,
+    public_origin: Some("https://search.example.com".into()),
     ..ServeConfig::default()
   }
 }
@@ -88,6 +91,15 @@ impl OsFixture {
 
   /// [`Self::new`] with serve's own client (e.g. the production timeout).
   async fn with_client(url: &str, client: Client, lag: Lag) -> Self {
+    Self::build(url, client, lag, false).await
+  }
+
+  /// [`Self::new`] with semantic search on ([`crate::semantic::Semantic::fake`]).
+  async fn semantic(url: &str) -> Self {
+    Self::build(url, os_client(url), LAG, true).await
+  }
+
+  async fn build(url: &str, client: Client, lag: Lag, semantic: bool) -> Self {
     let serial = SERIAL.lock().await;
     // The fixture's own writes may index MiBs of symbols at once.
     let admin = client_with_timeout(url, Duration::from_secs(120));
@@ -111,6 +123,10 @@ impl OsFixture {
     let config = ServeConfig {
       mirror_lag_limit_seconds: lag.seconds,
       mirror_lag_limit_seq: lag.seq,
+      semantic: argus_proto::SemanticConfig {
+        enabled: semantic,
+        ..Default::default()
+      },
       ..config()
     };
     Self {
@@ -164,13 +180,15 @@ impl OsFixture {
           .selected()
           .is_ok_and(|view| view.batch == self.generation && view.max_seq == max_seq)
         {
-          return;
+          break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
       }
     })
     .await
     .unwrap();
+    // the bot list follows the batch (serve steps it every few seconds)
+    self.gate.app.bots.step(&self.gate.app).await.unwrap();
   }
 
   /// Index `events` in OpenSearch (not the state).
@@ -204,6 +222,43 @@ impl OsFixture {
         ),
         "{item:?}"
       );
+    }
+    self.admin.refresh(INDEX).await.unwrap();
+  }
+
+  /// Index `docs` in OpenSearch with the embedding (version, text) the scorer would give them:
+  /// the vector is [`crate::semantic::fake_vector`] of the text.
+  async fn index_embedded(&self, docs: &[Embedded<'_>]) {
+    let ops: Vec<_> = docs
+      .iter()
+      .map(|(event, origin, embedding)| {
+        let vector = embedding.map(|(_, text)| crate::semantic::fake_vector(text));
+        BulkOp::Index {
+          id: event.id,
+          version: *origin,
+          document: argus_os::scored_document(
+            &argus_rules::IndexedEvent {
+              event: event.clone(),
+              sources: Default::default(),
+              judge_version: 0,
+              annotations: Default::default(),
+            },
+            *origin,
+            *origin,
+            None,
+            embedding.map(|(version, _)| argus_os::Embedding {
+              version,
+              vector: vector.as_deref(),
+            }),
+            [0; 4],
+          )
+          .unwrap(),
+        }
+      })
+      .collect();
+    let items = self.admin.bulk(INDEX, &ops).await.unwrap();
+    for item in items {
+      assert!(matches!(item.outcome, BulkOutcome::Done), "{item:?}");
     }
     self.admin.refresh(INDEX).await.unwrap();
   }
@@ -265,6 +320,9 @@ impl OsFixture {
     }
   }
 }
+
+/// An event, its origin, and the embedding (version, text) the scorer gave it.
+type Embedded<'a> = (Event, u64, Option<(&'a str, &'a str)>);
 
 /// The mirror state document of the fixture's store.
 fn mirror_state(uuid: &str, generation: u64, max_seq: u64, updated_at: u64) -> MirrorState {
@@ -859,6 +917,7 @@ async fn os_percolate_splits_a_large_step() {
   let leaf = |text: &str| argus_os::TextLeaf {
     text: text.into(),
     quote: false,
+    kind: argus_os::LeafKind::Phrase,
     span: argus_query::Span {
       start: 0,
       end: text.len(),
@@ -1314,6 +1373,7 @@ async fn os_closed_registrations_leave_no_leaves() {
   let warm = argus_os::TextLeaf {
     text: "warm".into(),
     quote: false,
+    kind: argus_os::LeafKind::Phrase,
     span: argus_query::Span { start: 0, end: 4 },
   };
   drop(os.acquire(&[warm]).await.unwrap());
@@ -1420,6 +1480,7 @@ async fn os_queued_registrations_are_stored_by_one_bulk() {
       },
       text,
       quote: false,
+      kind: argus_os::LeafKind::Phrase,
     }
   };
   let flush = os.leaves.hold_flush().await;
@@ -1556,7 +1617,7 @@ async fn release(occupied: Occupied) {
 }
 
 /// The page is fetched, but no query worker frees up to recheck it before the request deadline:
-/// on the OpenSearch path that is 503 `search_unavailable` (tantivy answers 422).
+/// 503 `search_unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn os_search_waiting_past_its_deadline_for_a_worker_is_unavailable() {
@@ -1573,7 +1634,7 @@ async fn os_search_waiting_past_its_deadline_for_a_worker_is_unavailable() {
 }
 
 /// The NIP-50 initial search on OpenSearch, when no background worker frees up to recheck its page
-/// before the request deadline: CLOSED `error: search unavailable` (tantivy: too expensive).
+/// before the request deadline: CLOSED `error: search unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn os_initial_search_waiting_past_its_deadline_for_a_worker_is_unavailable() {
@@ -2006,4 +2067,1004 @@ async fn os_offset_pages_and_count() {
   )
   .await;
   assert_eq!(none["hits"], json!([]), "{none}");
+}
+
+/// `following:` on OpenSearch: the HTTP search, the REQ initial results and live delivery take the
+/// authors of the newest list, a fifth list in one REQ is refused with `CLOSED`, and the live feed
+/// never carries a follow list (a page of `size` documents is `size` posts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_following_and_the_feed_without_lists() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let followed = signed("", 1, now, &[], [9; 32]).pubkey.to_hex();
+  let list = signed("", 3, now - 100, &[&["p", &followed]], [8; 32]);
+  let owner = list.pubkey.to_hex();
+  let posts = vec![
+    (list.clone(), 2),
+    (signed("omega one", 1, now - 30, &[], [9; 32]), 3),
+    (signed("omega other", 1, now - 20, &[], [10; 32]), 4),
+    (signed("omega two", 1, now - 10, &[], [9; 32]), 5),
+  ];
+  fixture.publish(2, &posts).await;
+  let (status, page) = os_page(
+    fixture.gate.addr,
+    json!({"q": format!("omega following:{owner}")}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  let hits: Vec<Value> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| hit["event"]["id"].clone())
+    .collect();
+  assert_eq!(hits, [json!(posts[3].0.id), json!(posts[1].0.id)]);
+
+  // The feed skips the list: two documents after position 1 are the two posts after it.
+  let feed = fixture.admin.feed(1, 5, 2).await.unwrap();
+  assert_eq!(
+    feed.iter().map(|doc| doc.origin_seq).collect::<Vec<_>>(),
+    [3, 4]
+  );
+
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  let stranger = |n: u8| signed("", 1, now, &[], [30 + n; 32]).pubkey.to_hex();
+  ws.send(Message::text(
+    json!(["REQ", "follow", {"search": format!("omega following:{owner} live:true")}]).to_string(),
+  ))
+  .await
+  .unwrap();
+  // Five lists over three filters: one more than a request resolves.
+  ws.send(Message::text(
+    json!([
+      "REQ",
+      "many",
+      {"search": format!("omega following:{} following:{}", stranger(1), stranger(2))},
+      {"search": format!("omega following:{} following:{}", stranger(3), stranger(4))},
+      {"search": format!("omega following:{}", stranger(5))},
+    ])
+    .to_string(),
+  ))
+  .await
+  .unwrap();
+  let replies = collect(&mut ws, LONG, |seen| {
+    ended(seen.get("follow")) && ended(seen.get("many"))
+  })
+  .await;
+  assert_eq!(
+    ids(&replies["follow"]),
+    [posts[3].0.id, posts[1].0.id],
+    "{:?}",
+    replies["follow"]
+  );
+  assert_eq!(replies["many"][0][0], "CLOSED", "{:?}", replies["many"]);
+  assert!(
+    replies["many"][0][2]
+      .as_str()
+      .unwrap()
+      .contains("too many follow lists"),
+    "{:?}",
+    replies["many"]
+  );
+  let live = vec![
+    (signed("omega three", 1, now - 5, &[], [9; 32]), 6),
+    (signed("omega stranger", 1, now - 4, &[], [10; 32]), 7),
+    (signed("", 3, now - 3, &[&["p", &followed]], [11; 32]), 8),
+  ];
+  fixture.publish(3, &live).await;
+  fixture.delivered(3).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  assert_eq!(ids(&more["follow"]), [live[0].0.id]);
+}
+
+// --- bots (is:bot) ------------------------------------------------------------------------------
+
+/// `is:bot` on OpenSearch: the authors whose newest profile says `"bot": true` (NIP-24), from
+/// serve's list. HTTP and the REQ initial results take the list; a live subscription reads the
+/// list of the moment, so an author who drops the flag is no longer a bot for later posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_bots_in_search_and_live() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let (bot, person) = ([12; 32], [13; 32]);
+  let posts = vec![
+    (
+      signed(r#"{"name":"b","bot":true}"#, 0, now - 100, &[], bot),
+      2,
+    ),
+    (
+      signed(r#"{"name":"p","bot":false}"#, 0, now - 100, &[], person),
+      3,
+    ),
+    (signed("omega bot one", 1, now - 30, &[], bot), 4),
+    (signed("omega person one", 1, now - 20, &[], person), 5),
+  ];
+  fixture.publish(2, &posts).await;
+  assert_eq!(
+    metric(&fixture.gate.scrape().await, "argus_serve_bot_authors"),
+    Some(1.0)
+  );
+  let addr = fixture.gate.addr;
+  let page = |q: &str| os_page(addr, json!({"q": q}));
+  let only_ids = |page: &Value| -> Vec<Value> {
+    page["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|hit| hit["event"]["id"].clone())
+      .collect()
+  };
+  let (status, bots) = page("omega is:bot").await;
+  assert_eq!(status, 200, "{bots}");
+  assert_eq!(only_ids(&bots), [json!(posts[2].0.id)]);
+  let (_, people) = page("omega -is:bot").await;
+  assert_eq!(only_ids(&people), [json!(posts[3].0.id)]);
+
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  for (name, q) in [
+    ("only", "omega is:bot live:true"),
+    ("not", "omega -is:bot live:true"),
+  ] {
+    ws.send(Message::text(
+      json!(["REQ", name, {"search": q}]).to_string(),
+    ))
+    .await
+    .unwrap();
+  }
+  let replies = collect(&mut ws, LONG, |seen| {
+    ended(seen.get("only")) && ended(seen.get("not"))
+  })
+  .await;
+  assert_eq!(ids(&replies["only"]), [posts[2].0.id]);
+  assert_eq!(ids(&replies["not"]), [posts[3].0.id]);
+  // live, the bot still flagged
+  let first = vec![(signed("omega bot two", 1, now - 10, &[], bot), 6)];
+  fixture.publish(3, &first).await;
+  fixture.delivered(3).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  assert_eq!(ids(&more["only"]), [first[0].0.id]);
+  assert!(
+    more.get("not").is_none_or(|seen| ids(seen).is_empty()),
+    "{more:?}"
+  );
+  // the author drops the flag (a newer profile): later posts are no bot's
+  fixture
+    .publish(4, &[(signed(r#"{"name":"b"}"#, 0, now - 5, &[], bot), 7)])
+    .await;
+  assert_eq!(
+    metric(&fixture.gate.scrape().await, "argus_serve_bot_authors"),
+    Some(0.0)
+  );
+  let later = vec![(signed("omega bot three", 1, now - 2, &[], bot), 8)];
+  fixture.publish(5, &later).await;
+  fixture.delivered(5).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  assert_eq!(ids(&more["not"]), [later[0].0.id]);
+  assert!(
+    more.get("only").is_none_or(|seen| ids(seen).is_empty()),
+    "{more:?}"
+  );
+  let (_, bots) = page("omega is:bot").await;
+  assert_eq!(only_ids(&bots), Vec::<Value>::new());
+}
+
+/// `per_author:` keeps the first posts of each author on every path: an HTTP page, the REQ initial
+/// results and, for an hour of one subscription, live delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_per_author_on_every_path() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let (loud, quiet) = ([12; 32], [13; 32]);
+  let mut posts: Vec<_> = (0..30u64)
+    .map(|n| {
+      let text = format!("omega loud {n}");
+      (signed(&text, 1, now - 100 + n, &[], loud), 2 + n)
+    })
+    .collect();
+  posts.push((signed("omega quiet", 1, now - 200, &[], quiet), 40));
+  fixture.publish(2, &posts).await;
+  let want = [posts[29].0.id, posts[28].0.id, posts[30].0.id];
+  let (status, page) = os_page(
+    fixture.gate.addr,
+    json!({"q": "omega per_author:2", "limit": 3}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  let got: Vec<Value> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| hit["event"]["id"].clone())
+    .collect();
+  assert_eq!(got, want.map(|id| json!(id)));
+
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  ws.send(Message::text(
+    json!(["REQ", "s", {"search": "omega per_author:2 live:true", "limit": 3}]).to_string(),
+  ))
+  .await
+  .unwrap();
+  let replies = collect(&mut ws, LONG, |seen| ended(seen.get("s"))).await;
+  assert_eq!(ids(&replies["s"]), want);
+  // live: two of each author, over all steps (what the first page showed is not counted)
+  let texts = ["one", "two", "three"];
+  let step: Vec<_> = texts
+    .into_iter()
+    .flat_map(|n| [(n, loud), (n, quiet)])
+    .zip(41..)
+    .map(|((n, author), seq)| {
+      let text = format!("omega live {n}");
+      (signed(&text, 1, now - 60 + seq, &[], author), seq)
+    })
+    .collect();
+  fixture.publish(3, &step[..2]).await;
+  fixture.delivered(3).await;
+  fixture.publish(4, &step[2..]).await;
+  fixture.delivered(4).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  let got: HashSet<EventId> = ids(&more["s"]).into_iter().collect();
+  assert_eq!(got.len(), 4, "{more:?}");
+  for author in [0, 1] {
+    let of_author = step.iter().skip(author).step_by(2);
+    assert_eq!(
+      of_author
+        .filter(|(event, _)| got.contains(&event.id))
+        .count(),
+      2
+    );
+  }
+}
+
+/// While the searched index has mapping 6, the operators of grammar 7 answer `unsupported_operator`
+/// on every path instead of an empty result, and everything else goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_an_older_index_refuses_the_new_operators() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  // an index of the release before: no fields of mapping 7, documents without them
+  let mut body = argus_os::mapping::events_index_body();
+  body["mappings"]["_meta"][argus_os::mapping::MAPPING_VERSION_KEY] = json!(6);
+  fixture.admin.delete_index(INDEX).await.unwrap();
+  fixture.admin.create_index(INDEX, body).await.unwrap();
+  fixture.admin.swap_alias(INDEX).await.unwrap();
+  fixture.uuid = fixture.admin.index_uuid(INDEX).await.unwrap().unwrap();
+  let post = (event("omega", 1, unix_now() - 9, &[&["t", "x"]]), 2);
+  fixture.publish(2, std::slice::from_ref(&post)).await;
+  assert_eq!(fixture.gate.app.views.mapping_version(), 6);
+  let addr = fixture.gate.addr;
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  for (q, span) in [
+    ("omega len:>=1", (6, 13)),
+    ("omega -(kappa OR title:x)", (17, 24)),
+    ("is:quote", (0, 8)),
+    ("has:cw omega", (0, 6)),
+    ("geo:xn7", (0, 7)),
+  ] {
+    let (status, body) = os_page(addr, json!({"q": q})).await;
+    assert_eq!(
+      (status, &body["code"], &body["span"]),
+      (
+        422,
+        &json!("unsupported_operator"),
+        &json!({"start": span.0, "end": span.1})
+      ),
+      "{q}: {body}"
+    );
+    let (status, body) = http_post(
+      addr,
+      "/api/aggregate",
+      json!({"q": q}),
+      &[
+        ("X-Forwarded-For", "192.0.2.9"),
+        ("Content-Type", "application/json"),
+      ],
+    )
+    .await;
+    assert_eq!(
+      (status, &body["code"]),
+      (422, &json!("unsupported_operator")),
+      "{q}: {body}"
+    );
+    for frame in [
+      json!(["REQ", "r", {"search": q}]),
+      json!(["REQ", "r", {"search": format!("({q}) live:true")}]),
+      json!(["COUNT", "r", {"search": q}]),
+    ] {
+      ws.send(Message::text(frame.to_string())).await.unwrap();
+      let replies = collect(&mut ws, LONG, |seen| ended(seen.get("r"))).await;
+      let reason = replies["r"][0][2].as_str().unwrap();
+      assert!(reason.starts_with("unsupported: "), "{frame}: {reason}");
+    }
+  }
+  for q in ["omega", "t:x", "omega per_author:1", "has:url OR omega"] {
+    let (status, body) = os_page(addr, json!({"q": q})).await;
+    assert_eq!(status, 200, "{q}: {body}");
+    assert_eq!(body["hits"][0]["event"]["id"], json!(post.0.id), "{q}");
+  }
+}
+
+/// `/api/topics` leaves out the posts of bot authors: a templated bot that posts a word often
+/// does not make it a topic (the background, the whole index, keeps them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_topics_leave_out_bots() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let (bot, person) = ([12; 32], [13; 32]);
+  let mut events = vec![(
+    signed(r#"{"name":"b","bot":true}"#, 0, now - 900, &[], bot),
+    2,
+  )];
+  events.extend((0..40).map(|i| {
+    (
+      signed(&format!("速報のお知らせ {i}"), 1, now - 600 + i, &[], bot),
+      3 + i,
+    )
+  }));
+  events.extend((0..40).map(|i| {
+    (
+      signed(
+        &format!("ザップが届いた {i}"),
+        1,
+        now - 500 + i,
+        &[],
+        person,
+      ),
+      100 + i,
+    )
+  }));
+  // older posts, the background only
+  events.extend((0..400).map(|i| {
+    (
+      signed("今日は良い天気です", 1, now - 3 * 86_400 + i, &[], person),
+      200 + i,
+    )
+  }));
+  fixture.publish(2, &events).await;
+  let (status, answer) = crate::test_fixture::http_post(
+    fixture.gate.addr,
+    "/api/topics",
+    json!({"range": "24h", "size": 20}),
+    &[
+      ("X-Forwarded-For", "192.0.2.50"),
+      ("Content-Type", "application/json"),
+    ],
+  )
+  .await;
+  assert_eq!(status, 200, "{answer}");
+  // only the person's 40 posts are sampled
+  assert_eq!(answer["sampled"], 40, "{answer}");
+  let words = answer["topics"].to_string();
+  assert!(words.contains("ザップ"), "{answer}");
+  assert!(!words.contains("速報"), "{answer}");
+}
+
+// --- similar: by words (grammar 6) -------------------------------------------------------------
+
+/// Without vectors `similar:` is `more_like_this` with the post's text (read from `_source`): the
+/// posts sharing its words, best first, never the post itself; with other operators as filters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_similar_by_words() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let base = event("窓辺で猫が昼寝している日曜日", 1, 1_700_000_010, &[]);
+  let close = event("窓辺の猫が昼寝している", 1, 1_700_000_011, &[]);
+  let some = event("猫が窓辺にいる", 42, 1_700_000_012, &[]);
+  let far = event("駅前のラーメン屋に行った", 1, 1_700_000_013, &[]);
+  let filler: Vec<(Event, u64)> = (0..6)
+    .map(|i| {
+      (
+        event(&format!("今日のラーメン {i}"), 1, 1_700_000_020 + i, &[]),
+        6 + i,
+      )
+    })
+    .collect();
+  let mut events = vec![
+    (base.clone(), 2),
+    (close.clone(), 3),
+    (some.clone(), 4),
+    (far.clone(), 5),
+  ];
+  events.extend(filler);
+  fixture.publish(2, &events).await;
+  let q = format!("similar:{}", base.id.to_hex());
+  let hits = fixture.search_all(json!({"q": q, "limit": 10})).await;
+  let got: Vec<EventId> = hits.iter().map(|(event, _)| event.id).collect();
+  assert_eq!(got.first(), Some(&close.id), "{got:?}");
+  assert!(got.contains(&some.id), "{got:?}");
+  assert!(!got.contains(&base.id) && !got.contains(&far.id), "{got:?}");
+  assert!(hits.iter().all(|(_, score)| score.is_number()));
+  let filtered = fixture
+    .search_all(json!({"q": format!("{q} kind:42"), "limit": 10}))
+    .await;
+  assert_eq!(
+    filtered
+      .iter()
+      .map(|(event, _)| event.id)
+      .collect::<Vec<_>>(),
+    [some.id]
+  );
+}
+
+// --- recent topics (add-ons D) -----------------------------------------------------------------
+
+/// `/api/topics` on the real mapping: `significant_text` reads `event.content` from `_source`
+/// (`content` is not stored) over the posts of the range and finds the word they share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_topics_from_recent_posts() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let plain = [
+    "今日は良い天気です",
+    "ラーメンを食べた",
+    "仕事が終わった",
+    "電車が遅れている",
+  ];
+  let mut events: Vec<(Event, u64)> = (0..120)
+    .map(|i| {
+      let text = if i % 3 == 0 {
+        format!("ザップが届いた{i}、{}", plain[i % 4])
+      } else {
+        plain[i % 4].to_owned()
+      };
+      (event(&text, 1, now - 600 + i as u64, &[]), 2 + i as u64)
+    })
+    .collect();
+  // older posts are the background only
+  events.extend((0..120).map(|i| {
+    (
+      event(plain[i % 4], 1, now - 3 * 86_400 + i as u64, &[]),
+      200 + i as u64,
+    )
+  }));
+  fixture.publish(2, &events).await;
+  let (status, answer) = crate::test_fixture::http_post(
+    fixture.gate.addr,
+    "/api/topics",
+    json!({"range": "24h", "size": 5}),
+    &[
+      ("X-Forwarded-For", "192.0.2.46"),
+      ("Content-Type", "application/json"),
+    ],
+  )
+  .await;
+  assert_eq!(status, 200, "{answer}");
+  assert_eq!(answer["sampled"], 120, "{answer}");
+  let words: Vec<&str> = answer["topics"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|topic| topic["text"].as_str().unwrap())
+    .collect();
+  assert!(words.contains(&"ザップ"), "{answer}");
+}
+
+/// Words of one post only do not crowd out the shared ones (every answer would be empty).
+/// Each newest post has five words found nowhere else, the most significant words there are; a
+/// shard sends only its `shard_size` best candidates, so without `shard_min_doc_count` they are all
+/// such words and the final `min_doc_count` leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_topics_are_not_crowded_out_by_single_post_words() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  // a letters-only word per (post, slot): "qx" + base-26 digits
+  let unique = |n: usize| -> String {
+    let mut word = String::from("qx");
+    let mut n = n + 26 * 26;
+    while n > 0 {
+      word.push(char::from(b'a' + (n % 26) as u8));
+      n /= 26;
+    }
+    word
+  };
+  let mut events: Vec<(Event, u64)> = (0..200)
+    .map(|i| {
+      let words = (0..5)
+        .map(|j| unique(i * 5 + j))
+        .collect::<Vec<_>>()
+        .join(" ");
+      let shared = if i % 4 == 0 {
+        "ザップが届いた"
+      } else {
+        "今日は良い天気です"
+      };
+      (
+        event(&format!("{shared} {words}"), 1, now - 600 + i as u64, &[]),
+        2 + i as u64,
+      )
+    })
+    .collect();
+  // An older background of 4000 posts, a fifth of them with the shared words: these stay
+  // significant in the sample (a quarter there) but score below words seen once in the whole
+  // index, as on a real index of millions of posts.
+  events.extend((0..4_000).map(|i| {
+    let text = if i % 5 == 0 {
+      "ザップが届いた"
+    } else {
+      "今日は良い天気です"
+    };
+    (
+      event(text, 1, now - 3 * 86_400 + i as u64, &[]),
+      300 + i as u64,
+    )
+  }));
+  fixture.publish(2, &events).await;
+  let (status, answer) = crate::test_fixture::http_post(
+    fixture.gate.addr,
+    "/api/topics",
+    json!({"range": "24h", "size": 5}),
+    &[
+      ("X-Forwarded-For", "192.0.2.48"),
+      ("Content-Type", "application/json"),
+    ],
+  )
+  .await;
+  assert_eq!(status, 200, "{answer}");
+  assert_eq!(answer["sampled"], 200, "{answer}");
+  assert!(answer["topics"].to_string().contains("ザップ"), "{answer}");
+  // control: the premise holds, the same body without the shard minimum finds nothing
+  let mut body = argus_os::topics::topics_body(
+    unix_now(),
+    now - 86_400,
+    u64::MAX >> 1,
+    2_000,
+    &argus_os::PubkeySet::default(),
+  );
+  let words = &mut body["aggs"]["sample"]["aggs"]["words"]["significant_text"];
+  assert!(
+    words
+      .as_object_mut()
+      .unwrap()
+      .remove("shard_min_doc_count")
+      .is_some()
+  );
+  let (topics, sampled) = fixture.admin.topics(INDEX, &body).await.unwrap();
+  assert_eq!(sampled, 200);
+  assert!(topics.is_empty(), "{topics:?}");
+}
+
+/// Each range shows its own posts: 1h samples the last hour, 7d samples the week, not the newest
+/// posts again (on a busy index the newest 200 were the same for every range). The posts of the
+/// hour and of days ago each share a word of their own, over a background older than the week;
+/// the older posts are indexed first, in their own segment, as in a grown index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_topics_ranges_show_their_own_posts() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let posts =
+    |shared: &str, every: usize, n: usize, oldest: u64, first: u64| -> Vec<(Event, u64)> {
+      (0..n)
+        .map(|i| {
+          let text = if i % every == 0 {
+            shared
+          } else {
+            "今日は良い天気です"
+          };
+          let at = now - oldest + (i as u64 * oldest / n as u64 / 2);
+          (event(text, 1, at, &[]), first + i as u64)
+        })
+        .collect()
+    };
+  // background: 20 to 10 days old, outside every range
+  fixture
+    .publish(2, &posts("今日は良い天気です", 1, 2_000, 20 * 86_400, 2))
+    .await;
+  fixture.admin.refresh(INDEX).await.unwrap();
+  // the week: 600 posts six to three days old, a quarter with 雪だるま
+  fixture
+    .publish(3, &posts("雪だるまを作った", 4, 600, 6 * 86_400, 3_000))
+    .await;
+  fixture.admin.refresh(INDEX).await.unwrap();
+  // the hour: 200 posts, a quarter with ザップ
+  fixture
+    .publish(4, &posts("ザップが届いた", 4, 200, 3_000, 4_000))
+    .await;
+  fixture.admin.refresh(INDEX).await.unwrap();
+  let mut answers = Vec::new();
+  for (range, ip) in [("1h", "192.0.2.47"), ("7d", "192.0.2.49")] {
+    let (status, answer) = crate::test_fixture::http_post(
+      fixture.gate.addr,
+      "/api/topics",
+      json!({"range": range, "size": 20}),
+      &[
+        ("X-Forwarded-For", ip),
+        ("Content-Type", "application/json"),
+      ],
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["sampled"], 200, "{answer}");
+    answers.push(answer["topics"].to_string());
+  }
+  // the hour: its own word only
+  assert!(answers[0].contains("ザップ"), "{}", answers[0]);
+  assert!(!answers[0].contains("\"雪\""), "{}", answers[0]);
+  // the week: a random sample of its 800 posts, mostly the older ones (about 37 with 雪だるま,
+  // which Sudachi reads as 雪 and だるま; the word filter drops the short kana)
+  assert!(answers[1].contains("\"雪\""), "{}", answers[1]);
+}
+
+// --- semantic search -------------------------------------------------------------------------
+
+/// `mode:semantic` ranks the posts with this embedding version by similarity (one page, at most
+/// K, the operators and the wire filter applied), `kind:0` searches profiles instead, and
+/// `mode:hybrid` pages the keyword hits first and then the semantic hits that are not keyword
+/// hits. Over a REQ both are one-shot; COUNT has no semantic mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_semantic_and_hybrid_search() {
+  let url = os_url();
+  let mut fixture = OsFixture::semantic(&url).await;
+  const V: &str = "fake-ruri";
+  let keyword = event("猫 keyword", 1, 1_700_000_010, &[]);
+  // Similar to "猫", less so the more other words they have.
+  let similar: Vec<(Event, String)> = (0..4)
+    .map(|i| {
+      let extra = (0..=i)
+        .map(|j| format!("w{j}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+      (
+        event(&format!("ねこ n{i}"), 1, 1_700_000_020 + i, &[]),
+        format!("猫 {extra}"),
+      )
+    })
+    .collect();
+  let far = event("とり", 1, 1_700_000_030, &[]);
+  let old = event("ねこ old", 1, 1_700_000_031, &[]);
+  let plain = event("ねこ plain", 1, 1_700_000_032, &[]);
+  let profile = event(r#"{"name":"p","about":"ねこ"}"#, 0, 1_700_000_040, &[]);
+  let mut docs = vec![(keyword.clone(), 2, Some((V, "猫")))];
+  for (n, (event, text)) in similar.iter().enumerate() {
+    docs.push((event.clone(), 3 + n as u64, Some((V, text.as_str()))));
+  }
+  docs.extend([
+    (far.clone(), 7, Some((V, "鳥"))),
+    // Another model's vectors and a post without one are never semantic hits.
+    (old.clone(), 8, Some(("old-ruri", "猫"))),
+    (plain.clone(), 9, None),
+    (profile.clone(), 10, Some((V, "猫"))),
+  ]);
+  fixture.index_embedded(&docs).await;
+  fixture.generation = 2;
+  fixture.write_state(10, unix_now()).await;
+  fixture.seen(10).await;
+  let similar: Vec<EventId> = similar.iter().map(|(event, _)| event.id).collect();
+  let ids_of = |hits: &[(Event, Value)]| hits.iter().map(|(e, _)| e.id).collect::<Vec<_>>();
+
+  // One page by similarity, scores falling; no cursor.
+  let (status, page) = os_page(
+    fixture.gate.addr,
+    json!({"q": "猫 mode:semantic", "limit": 10}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  assert!(page["next_cursor"].is_null());
+  let hits: Vec<(Event, Value)> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| {
+      (
+        serde_json::from_value(hit["event"].clone()).unwrap(),
+        hit["score"].clone(),
+      )
+    })
+    .collect();
+  let mut want = vec![keyword.id];
+  want.extend(&similar);
+  want.push(far.id);
+  assert_eq!(ids_of(&hits), want);
+  let scores: Vec<f64> = hits.iter().map(|(_, s)| s.as_f64().unwrap()).collect();
+  assert!(scores.windows(2).all(|p| p[0] >= p[1]), "{scores:?}");
+  let (status, page) = os_page(
+    fixture.gate.addr,
+    json!({"q": "猫 mode:semantic", "limit": 3}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(page["hits"].as_array().unwrap().len(), 3);
+  assert!(page["next_cursor"].is_null());
+  // grammar 6: `similar:` ranks by the post's own text (re-embedded), the post left out; a REQ
+  // answers it once
+  let similar_q = format!("similar:{}", keyword.id.to_hex());
+  let (status, page) = os_page(fixture.gate.addr, json!({"q": similar_q, "limit": 10})).await;
+  assert_eq!(status, 200, "{page}");
+  let got: Vec<EventId> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| hit["event"]["id"].as_str().unwrap().parse().unwrap())
+    .collect();
+  assert_eq!(got, want[1..]);
+
+  // Newest first, the operators and the wire filter.
+  let newest = fixture
+    .search_all(json!({"q": "猫 mode:semantic sort:newest"}))
+    .await;
+  let mut reversed = want.clone();
+  reversed.reverse();
+  assert_eq!(ids_of(&newest), reversed);
+  let since = fixture
+    .search_all(json!({"filter": {"search": "猫 mode:semantic", "since": 1_700_000_022}}))
+    .await;
+  assert_eq!(ids_of(&since), [similar[2], similar[3], far.id]);
+  let without = fixture
+    .search_all(json!({"q": "猫 -とり mode:semantic"}))
+    .await;
+  assert!(!ids_of(&without).contains(&far.id));
+  assert_eq!(ids_of(&without).len(), want.len() - 1);
+
+  // Profiles alone.
+  let profiles = fixture
+    .search_all(json!({"q": "猫 kind:0 mode:semantic"}))
+    .await;
+  assert_eq!(ids_of(&profiles), [profile.id]);
+
+  // Hybrid: the keyword hit, then the semantic hits without it, over cursor pages.
+  let hybrid = fixture
+    .search_all(json!({"q": "猫 mode:hybrid", "limit": 2}))
+    .await;
+  assert_eq!(ids_of(&hybrid), want);
+  assert!(hybrid[0].1.is_null(), "a keyword hit in newest order");
+  // The keyword hits fill their last page exactly (1 of limit 1): the semantic hits still follow,
+  // in both orders, and no PIT is left open.
+  for input in [
+    json!({"q": "猫 mode:hybrid", "limit": 1}),
+    json!({"q": "猫 mode:hybrid sort:relevance", "limit": 1}),
+  ] {
+    let paged = fixture.search_all(input.clone()).await;
+    assert_eq!(ids_of(&paged), want, "{input}");
+  }
+  assert_eq!(fixture.os().open_pits(), 0);
+  // A semantic search in relevance order opens no PIT.
+  let (status, page) = os_page(
+    fixture.gate.addr,
+    json!({"q": "猫 mode:semantic sort:relevance", "limit": 3}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(fixture.os().open_pits(), 0);
+
+  // REQ: one-shot, `offset:` past the keyword hits skips into the semantic ones.
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  let mut req = async |sub: &str, q: &str, limit: u64| -> (Vec<EventId>, Value) {
+    ws.send(Message::text(
+      json!(["REQ", sub, {"search": q, "limit": limit}]).to_string(),
+    ))
+    .await
+    .unwrap();
+    let replies = collect(&mut ws, LONG, |seen| {
+      seen
+        .get(sub)
+        .is_some_and(|m| m.iter().any(|m| m[0] == "CLOSED"))
+    })
+    .await;
+    let closed = replies[sub].iter().find(|m| m[0] == "CLOSED").unwrap()[2].clone();
+    (ids(&replies[sub]), closed)
+  };
+  let (got, closed) = req("s", "猫 mode:semantic", 3).await;
+  assert_eq!(got, want[..3]);
+  assert_eq!(closed, json!("live updates only in keyword mode"));
+  let (got, _) = req("h", "猫 mode:hybrid", 3).await;
+  assert_eq!(got, want[..3]);
+  let (got, _) = req("o", "猫 mode:hybrid offset:2", 2).await;
+  assert_eq!(got, want[2..4]);
+  let (got, _) = req("p", "猫 kind:0 mode:semantic", 5).await;
+  assert_eq!(got, [profile.id]);
+  ws.send(Message::text(
+    json!(["COUNT", "c", {"search": "猫 mode:semantic"}]).to_string(),
+  ))
+  .await
+  .unwrap();
+  let reply = collect(&mut ws, LONG, |seen| seen.contains_key("c")).await;
+  assert_eq!(
+    reply["c"],
+    vec![json!(["CLOSED", "c", "unsupported: search mode"])]
+  );
+  // Old and vectorless documents stay keyword hits.
+  let (status, page) = os_page(fixture.gate.addr, json!({"q": "ねこ"})).await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(page["hits"].as_array().unwrap().len(), 7);
+  let _ = (old, plain);
+}
+
+/// Add-ons D highlighting on OpenSearch: `matched_queries` give each hit the query spans of the
+/// text leaves it matched (proximity and prefix leaves too); a negated leaf is never listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_hits_list_the_leaves_they_matched() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let both = event("東京タワーとnostrの話", 1, 1_700_000_010, &[]);
+  let one = event("nostrichです", 1, 1_700_000_011, &[]);
+  let none = event("大阪の話", 1, 1_700_000_012, &[]);
+  fixture
+    .publish(2, &[(both.clone(), 2), (one.clone(), 3), (none.clone(), 4)])
+    .await;
+  // 東京 AROUND 2 タワー: 1..26, nost*: 30..35
+  let q = "(東京 AROUND 2 タワー OR nost*) -大阪";
+  let (status, page) = os_page(fixture.gate.addr, json!({"q": q, "limit": 10})).await;
+  assert_eq!(status, 200, "{page}");
+  let matched: std::collections::HashMap<String, Value> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| {
+      (
+        hit["event"]["id"].as_str().unwrap().to_owned(),
+        hit["matched"].clone(),
+      )
+    })
+    .collect();
+  assert_eq!(matched.len(), 2, "{page}");
+  assert_eq!(
+    matched[&both.id.to_hex()],
+    json!([{"start": 1, "end": 26}, {"start": 30, "end": 35}])
+  );
+  assert_eq!(matched[&one.id.to_hex()], json!([{"start": 30, "end": 35}]));
+}
+
+/// A bare word finds its synonyms in a search, a COUNT, the counts over time and live, the answer
+/// names them, and a quoted word finds itself alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_synonyms_on_every_path() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let written = event("今日は寿司", 1, now - 30, &[]);
+  let other = event("Sushi tonight", 1, now - 20, &[]);
+  let none = event("今日は天ぷら", 1, now - 10, &[]);
+  fixture
+    .publish(2, &[(written.clone(), 2), (other.clone(), 3), (none, 4)])
+    .await;
+  let addr = fixture.gate.addr;
+  let named = json!([{"span": {"start": 0, "end": 6}, "words": ["鮨", "sushi"]}]);
+  for sort in ["newest", "relevance"] {
+    let (status, page) = os_page(addr, json!({"q": "寿司", "sort": sort})).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["synonyms"], named);
+    let hits = page["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{page}");
+    for hit in hits {
+      assert_eq!(hit["matched"], json!([{"start": 0, "end": 6}]));
+    }
+  }
+  let (_, page) = os_page(addr, json!({"q": "\"寿司\""})).await;
+  assert_eq!(page["hits"].as_array().unwrap().len(), 1, "{page}");
+  assert!(page.get("synonyms").is_none(), "{page}");
+  // a negated word hides only itself
+  let (_, page) = os_page(addr, json!({"q": "kind:1 -寿司"})).await;
+  assert_eq!(page["hits"].as_array().unwrap().len(), 2, "{page}");
+
+  let headers = [
+    ("X-Forwarded-For", "192.0.2.1"),
+    ("Content-Type", "application/json"),
+  ];
+  let (status, parsed) = http_post(addr, "/api/query/parse", json!({"q": "寿司"}), &headers).await;
+  assert_eq!(status, 200, "{parsed}");
+  assert_eq!(parsed["synonyms"], named);
+  assert_eq!(parsed["canonical"], "寿司");
+  assert_eq!(parsed["ast"]["type"], "predicate");
+  let (status, counts) = http_post(addr, "/api/aggregate", json!({"q": "寿司"}), &headers).await;
+  assert_eq!(status, 200, "{counts}");
+  assert_eq!(counts["synonyms"], named);
+  assert_eq!(counts["kinds"], json!([[1, 2]]));
+
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  for frame in [
+    json!(["COUNT", "c", {"search": "寿司"}]),
+    json!(["REQ", "s", {"search": "寿司"}]),
+    json!(["REQ", "q", {"search": "\"寿司\""}]),
+  ] {
+    ws.send(Message::text(frame.to_string())).await.unwrap();
+  }
+  let replies = collect(&mut ws, LONG, |seen| {
+    seen.contains_key("c") && ended(seen.get("s")) && ended(seen.get("q"))
+  })
+  .await;
+  assert_eq!(replies["c"][0][2]["count"], 2, "{replies:?}");
+  assert_eq!(ids(&replies["s"]), [other.id, written.id]);
+  assert_eq!(ids(&replies["q"]), [written.id]);
+  let fresh = event("鮨屋にいる", 1, now, &[]);
+  fixture.publish(3, &[(fresh.clone(), 5)]).await;
+  fixture.delivered(3).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  assert_eq!(ids(&more["s"]), [fresh.id]);
+  assert!(!more.contains_key("q"), "{more:?}");
+}
+
+/// Named feeds by their address as the index has it (long and odd `d` tags, two of them), their
+/// words on every path and live, and the feed itself only when asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_named_feeds_on_every_path() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let long = "猫".repeat(100);
+  let feed = |ds: &[&str], search: &str, at: u64| {
+    let definition = json!(["search", search]).to_string();
+    let mut tags: Vec<Vec<&str>> = ds.iter().map(|d| vec!["d", d]).collect();
+    tags.push(vec!["feed", &definition]);
+    tags.push(vec!["description", "寿司の投稿"]);
+    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+    signed("", 31890, at, &tags, [31; 32])
+  };
+  let wanted = event("今日は寿司", 1, now - 30, &[]);
+  let other = event("今日は天ぷら", 1, now - 20, &[]);
+  let feeds = [
+    feed(&["my \"feed\" (1)"], "寿司", now - 50),
+    feed(&[&long], "寿司", now - 50),
+    feed(&["x"], "寿司", now - 50),
+    // its first `d` counts
+    feed(&["y", "x"], "天ぷら", now - 40),
+  ];
+  let author = feeds[0].pubkey.to_hex();
+  let mut events = vec![(wanted.clone(), 2), (other, 3)];
+  events.extend((4..).zip(feeds.clone()).map(|(seq, feed)| (feed, seq)));
+  fixture.publish(2, &events).await;
+  let addr = fixture.gate.addr;
+  let found = async |q: String| {
+    let (status, page) = os_page(addr, json!({"q": q})).await;
+    assert_eq!(status, 200, "{q}: {page}");
+    page["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|hit| hit["event"]["id"].as_str().unwrap().to_owned())
+      .collect::<Vec<_>>()
+  };
+  for d in [
+    "\"a:31890:KEY:my \\\"feed\\\" (1)\"",
+    "a:31890:KEY:LONG",
+    "a:31890:KEY:x",
+  ] {
+    let term = format!("feed:{}", d.replace("KEY", &author).replace("LONG", &long));
+    assert_eq!(found(term).await, [wanted.id.to_hex()], "{d}");
+  }
+  assert_eq!(found("寿司".into()).await, [wanted.id.to_hex()]);
+  assert_eq!(found("寿司 kind:31890".into()).await.len(), 4);
+
+  let x = format!("feed:a:31890:{author}:x");
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  for frame in [
+    json!(["COUNT", "c", {"search": x}]),
+    json!(["COUNT", "all", {"search": "寿司"}]),
+    json!(["REQ", "s", {"search": format!("{x} -東京")}]),
+  ] {
+    ws.send(Message::text(frame.to_string())).await.unwrap();
+  }
+  let replies = collect(&mut ws, LONG, |seen| {
+    seen.contains_key("c") && seen.contains_key("all") && ended(seen.get("s"))
+  })
+  .await;
+  assert_eq!(replies["c"][0][2]["count"], 1, "{replies:?}");
+  assert_eq!(replies["all"][0][2]["count"], 1, "{replies:?}");
+  assert_eq!(ids(&replies["s"]), [wanted.id]);
+  let fresh = event("鮨と sushi", 1, now, &[]);
+  let away = event("東京の寿司", 1, now, &[]);
+  let another = feed(&["z"], "寿司", now);
+  fixture
+    .publish(3, &[(fresh.clone(), 10), (away, 11), (another, 12)])
+    .await;
+  fixture.delivered(3).await;
+  let more = collect(&mut ws, Duration::from_millis(500), |_| false).await;
+  assert_eq!(ids(&more["s"]), [fresh.id]);
 }

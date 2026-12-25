@@ -1,6 +1,6 @@
 import { hexToNpub } from './bech32';
 import { fromChildren, keyed, rawFragment, topChildren, wordFragment } from './queryops';
-import { dateText, serialize } from './serialize';
+import { authorText, dateText, serialize } from './serialize';
 import type { Expr, Predicate } from './types';
 
 export type FieldName =
@@ -9,6 +9,7 @@ export type FieldName =
   | 'phrases'
   | 'exclude'
   | 'from'
+  | 'following'
   | 'to'
   | 'reply'
   | 'kinds'
@@ -17,6 +18,16 @@ export type FieldName =
   | 'until'
   | 'has'
   | 'site'
+  | 'url'
+  | 'title'
+  | 'quote'
+  | 'len'
+  | 'geo'
+  | 'client'
+  | 'language'
+  | 'bots'
+  | 'likes'
+  | 'perAuthor'
   | 'sort';
 
 export interface Item {
@@ -31,7 +42,7 @@ export interface Item {
 
 export type FormModel = Record<FieldName, Item[]>;
 
-export const SINGLE: FieldName[] = ['since', 'until', 'site', 'sort'];
+export const SINGLE: FieldName[] = ['since', 'until', 'site', 'len', 'language', 'bots', 'likes', 'perAuthor', 'sort'];
 /** Fields whose items are the branches of one OR group (several kinds AND-ed would match nothing). */
 export const GROUPED: FieldName[] = ['anyOf', 'kinds'];
 export const ORDER: FieldName[] = [
@@ -40,6 +51,7 @@ export const ORDER: FieldName[] = [
   'phrases',
   'exclude',
   'from',
+  'following',
   'to',
   'reply',
   'kinds',
@@ -48,6 +60,16 @@ export const ORDER: FieldName[] = [
   'until',
   'has',
   'site',
+  'url',
+  'title',
+  'quote',
+  'len',
+  'geo',
+  'client',
+  'language',
+  'bots',
+  'likes',
+  'perAuthor',
   'sort'
 ];
 
@@ -57,11 +79,15 @@ export function emptyForm(): FormModel {
 
 const word = (e: Expr): string | null =>
   e.type === 'predicate' && e.predicate.type === 'word' ? e.predicate.value : null;
+/** `is:bot` (the field's `only`), the field's `exclude` under a negation. */
+const isBot = (e: Expr): boolean => e.type === 'predicate' && e.predicate.type === 'is' && e.predicate.value === 'bot';
 const kindOf = (e: Expr): string | null =>
   e.type === 'predicate' && e.predicate.type === 'kind' ? String(e.predicate.value) : null;
 
-function refText(p: Extract<Predicate, { type: 'mention' | 'reply' }>): string {
+function refText(p: Extract<Predicate, { type: 'mention' | 'reply' | 'quoting' }>): string {
   const r = p.value;
+  if (r.type === 'me') return 'me';
+  if (r.type === 'nip05') return `${r.value.name}@${r.value.domain}`;
   return r.type === 'pubkey' || r.type === 'event' ? r.value : `${r.type === 'address' ? 'a' : 'i'}:${r.value}`;
 }
 
@@ -91,9 +117,13 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
         case 'from':
           owned = put(
             'from',
-            p.value.type === 'pubkey'
-              ? (hexToNpub(p.value.value) ?? p.value.value)
-              : `${p.value.value.name}@${p.value.value.domain}`
+            p.value.type === 'pubkey' ? (hexToNpub(p.value.value) ?? p.value.value) : authorText(p.value)
+          );
+          break;
+        case 'following':
+          owned = put(
+            'following',
+            p.value.type === 'pubkey' ? (hexToNpub(p.value.value) ?? p.value.value) : authorText(p.value)
           );
           break;
         case 'mention':
@@ -120,8 +150,33 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
         case 'site':
           owned = put('site', p.value);
           break;
+        case 'url':
+        case 'title':
+        case 'client':
+          owned = put(p.type, p.value);
+          break;
+        case 'quoting':
+          owned = put('quote', refText(p));
+          break;
+        case 'len':
+        case 'geo':
+          // the value as the expression writes it (`>=280`, `xn76u~5km`)
+          owned = put(p.type, serialize(node).slice(p.type.length + 1));
+          break;
+        case 'reactions':
+          if (p.value.count === 'likes') owned = put('likes', serialize(node).slice(6));
+          break;
+        case 'per_author':
+          owned = put('perAuthor', String(p.value));
+          break;
+        case 'language':
+          owned = put('language', p.value);
+          break;
         case 'sort':
           owned = put('sort', p.value);
+          break;
+        case 'is':
+          if (p.value === 'bot') owned = put('bots', 'only');
           break;
         default:
           break;
@@ -131,6 +186,8 @@ export function toForm(ast: Expr | null): { form: FormModel; opaque: number } {
       if (w !== null) {
         form.exclude.push({ text: w, original: w, slot, node });
         owned = true;
+      } else if (isBot(node.child)) {
+        owned = put('bots', 'exclude');
       }
     } else if (node.type === 'or') {
       for (const [field, read] of [
@@ -165,6 +222,8 @@ function fragmentFor(field: FieldName, text: string): Expr | null {
       return rawFragment('-' + wordFragment(t).fragment);
     case 'from':
       return rawFragment(keyed('from', t));
+    case 'following':
+      return rawFragment(keyed('following', t));
     case 'to':
       return rawFragment(keyed('to', t));
     case 'reply':
@@ -181,9 +240,25 @@ function fragmentFor(field: FieldName, text: string): Expr | null {
     case 'has':
       return rawFragment(keyed('has', t));
     case 'site':
-      return rawFragment(keyed('site', t));
+    case 'url':
+    case 'title':
+    case 'quote':
+    case 'client':
+      return rawFragment(keyed(field, t));
+    case 'len':
+    case 'geo':
+      // `100 .. 500`, `xn76u ~ 5km`: no spaces inside the value
+      return rawFragment(keyed(field, t.replace(/\s+/g, '')));
+    case 'likes':
+      return rawFragment(keyed('likes', t));
+    case 'perAuthor':
+      return rawFragment(keyed('per_author', t));
+    case 'language':
+      return rawFragment(keyed('language', t));
     case 'sort':
       return rawFragment(keyed('sort', t));
+    case 'bots':
+      return t === 'only' ? rawFragment('is:bot') : t === 'exclude' ? rawFragment('-is:bot') : null;
   }
 }
 

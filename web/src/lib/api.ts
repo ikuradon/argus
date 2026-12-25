@@ -25,7 +25,8 @@ function retryAfter(headers: Headers): number | undefined {
   return Math.min(seconds * 1000, RETRY_CAP_MS);
 }
 
-async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
+/** A JSON POST to the page's own origin; failures are `ApiError`s with a fixed code. */
+export async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
   let reply: Response;
   try {
     reply = await fetch(path, {
@@ -106,6 +107,9 @@ export async function loadLimitation(signal?: AbortSignal): Promise<{ limitation
         max_subid_length: num(l.max_subid_length, DEFAULTS.max_subid_length, 16, 256),
         max_message_length: num(l.max_message_length, DEFAULTS.max_message_length, 1024, 4 * 1024 * 1024),
         search_live_opt_in: l.search_live_opt_in === true,
+        reaction_counts: l.reaction_counts === true,
+        feeds: l.feeds === true,
+        lists: l.lists === true,
         search_live_access: typeof l.search_live_access === 'string' ? l.search_live_access : 'unknown',
         ws_max_lifetime: num(l.ws_max_lifetime, DEFAULTS.ws_max_lifetime, 60, 86400)
       }

@@ -20,6 +20,5 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-argus-index.workspace = true
 argus-proto.workspace = true
 tempfile.workspace = true

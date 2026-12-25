@@ -5,41 +5,317 @@
 //! `content` as a scoring `should` (requirements-v2 §7.8, `jk2/kq2.py`). A leaf with no tokens on
 //! both sides is rejected before searching ([`crate::Client::find_empty_leaf`]).
 //!
-//! Attribute keys become term/range filters on the keyword fields derived as in tantivy. The NIP-01
+//! Attribute keys become term/range filters on the keyword fields derived as
+//! [`crate::terms`] does. The NIP-01
 //! wire filter is pushed down whole (an empty list matches nothing); `origin_seq <= P` bounds an
-//! initial search to what the mirror has published; expired events (`expiration <= now`) are
-//! excluded.
+//! initial search to what the mirror has published; expired events (`expiration <= now`) and
+//! lists of people ([`HIDDEN_KINDS`]) are excluded, and named feeds unless they are asked for.
 
-use std::collections::BTreeMap;
+use std::{
+  collections::{BTreeMap, HashSet},
+  sync::{Arc, LazyLock, RwLock},
+};
 
-use argus_index::tag_key;
-use argus_nostr::{EventId, Filter, Pubkey};
-use argus_query::{Author, Expr, ExprKind, Nip05, ParsedQuery, Predicate, Span};
+use argus_nostr::{Address, EventId, Filter, Pubkey};
+use argus_query::{
+  Author, Expr, ExprKind, FEED_KIND, Is, Nip05, ParsedQuery, Predicate, Proximity, Reference,
+  Relation, Span,
+};
 use argus_text::{is_cjk, normalize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::document::{nfkc, os_keyword};
+use crate::{
+  document::{nfkc, os_keyword},
+  terms::tag_key,
+};
+
+/// Follow lists, read for `following:`.
+pub const FOLLOW_KIND: u16 = 3;
+/// Lists of people are stored and indexed for `following:` and `in:`, but never a search result:
+/// follow lists and [`argus_query::LIST_KINDS`].
+pub const HIDDEN_KINDS: [u16; 3] = [
+  FOLLOW_KIND,
+  argus_query::LIST_KINDS[0],
+  argus_query::LIST_KINDS[1],
+];
+
+/// Whether a search shows named feeds ([`FEED_KIND`]): the query as typed asks for the kind, or the
+/// NIP-01 filter names it or the events.
+pub(crate) fn shows_feeds(query: &ParsedQuery, wire: &Filter) -> bool {
+  query.names_feeds
+    || wire.ids.is_some()
+    || wire
+      .kinds
+      .as_ref()
+      .is_some_and(|kinds| kinds.contains(&FEED_KIND))
+}
+
+/// The clause of the kinds a search never returns.
+fn hidden_kinds(query: &ParsedQuery, wire: &Filter) -> Value {
+  let mut kinds = HIDDEN_KINDS.to_vec();
+  if !shows_feeds(query, wire) {
+    kinds.push(FEED_KIND);
+  }
+  json!({"terms": {"kind": kinds}})
+}
 
 /// What a query is evaluated against.
 pub struct Context<'a> {
   /// Unix seconds; events with `expiration <= now` are excluded.
   pub now: u64,
-  /// Resolved NIP-05 identifiers of `from:`. A missing key is [`TranslateError::Invalid`].
+  /// Resolved NIP-05 identifiers of `from:` and `following:`. A missing key is
+  /// [`TranslateError::Invalid`].
   pub keys: &'a BTreeMap<Nip05, Pubkey>,
+  /// The resolved lists of `following:` and `in:`. A missing key is [`TranslateError::Invalid`],
+  /// so a pubkey without a known follow list must be given an empty set (no match);
+  /// [`NO_FOLLOWING`] when the query has neither.
+  pub following: &'a BTreeMap<People, Arc<PubkeySet>>,
+  /// The authors flagged as bots (`is:bot`), kept current by serve; [`NO_BOTS`] where unused.
+  pub bots: &'a Bots,
+  /// The post of a `similar:` query (grammar 6), read by the caller: without it a `similar:` is
+  /// [`TranslateError::Invalid`].
+  pub similar: Option<&'a SimilarPost>,
 }
 
-/// A word or quote leaf of the query, in source order. Both are matched by [`leaf_query`].
+/// The post a `similar:` query is like: its id (left out of the results) and its text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimilarPost {
+  pub id: EventId,
+  pub text: String,
+}
+
+/// Whose posts an operator means, before the list is read.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+pub enum People {
+  /// `following:`: those on the follow list of a pubkey.
+  Follows(Pubkey),
+  /// `in:`: the members of a list ([`argus_query::is_people_list`]).
+  List(Address),
+}
+
+/// No resolved lists.
+pub static NO_FOLLOWING: BTreeMap<People, Arc<PubkeySet>> = BTreeMap::new();
+
+/// An empty bot list, for contexts without `is:bot`.
+pub static NO_BOTS: LazyLock<Bots> = LazyLock::new(Bots::default);
+
+/// The authors whose newest profile (kind 0) says `"bot": true` (NIP-24): `is:bot`. One shared
+/// list that serve replaces as profiles change, so a live subscription reads the list of the
+/// moment it matches a document, and a search the list of the moment it is translated. Empty
+/// until serve has loaded it (serve refuses `is:bot` until then).
+#[derive(Clone, Default)]
+pub struct Bots(Arc<RwLock<Arc<BotsNow>>>);
+
+/// The bot list of one moment and its `terms` query, built once per list (not per search).
+struct BotsNow {
+  set: Arc<PubkeySet>,
+  query: Value,
+}
+
+impl Default for BotsNow {
+  fn default() -> Self {
+    let set = PubkeySet::default();
+    Self {
+      query: set.query(),
+      set: Arc::new(set),
+    }
+  }
+}
+
+impl std::fmt::Debug for Bots {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Bots({})", self.current().len())
+  }
+}
+
+impl Bots {
+  pub fn new(set: PubkeySet) -> Self {
+    let bots = Self::default();
+    bots.replace(set);
+    bots
+  }
+
+  /// The list now.
+  pub fn current(&self) -> Arc<PubkeySet> {
+    Arc::clone(&self.0.read().unwrap().set)
+  }
+
+  /// The `terms` query of the list now (`match_none` when empty).
+  pub fn query(&self) -> Value {
+    self.0.read().unwrap().query.clone()
+  }
+
+  /// Replace the list (every holder of this handle sees the new one).
+  pub fn replace(&self, set: PubkeySet) {
+    let now = BotsNow {
+      query: set.query(),
+      set: Arc::new(set),
+    };
+    *self.0.write().unwrap() = Arc::new(now);
+  }
+}
+
+/// The authors a `following:` or `in:` leaf matches: the distinct `p` pubkeys of a list. A hash set,
+/// so live evaluation of a document is one lookup however long the list is; the search side gets
+/// a `terms` query of the same keys. `Debug` shows the size only: the keys of a follow list are
+/// never logged.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PubkeySet {
+  keys: HashSet<Pubkey>,
+  /// SHA-256 of the sorted keys, computed once when the set is made.
+  digest: [u8; 32],
+}
+
+impl Default for PubkeySet {
+  fn default() -> Self {
+    Self::new([])
+  }
+}
+
+impl std::fmt::Debug for PubkeySet {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PubkeySet")
+      .field("len", &self.keys.len())
+      .finish()
+  }
+}
+
+impl PubkeySet {
+  pub fn new(keys: impl IntoIterator<Item = Pubkey>) -> Self {
+    let keys: HashSet<Pubkey> = keys.into_iter().collect();
+    let mut sorted: Vec<_> = keys.iter().collect();
+    sorted.sort_unstable();
+    let mut hash = Sha256::new();
+    for key in sorted {
+      hash.update(key.as_bytes());
+    }
+    Self {
+      keys,
+      digest: hash.finalize().into(),
+    }
+  }
+
+  pub fn contains(&self, key: &Pubkey) -> bool {
+    self.keys.contains(key)
+  }
+
+  pub fn len(&self) -> usize {
+    self.keys.len()
+  }
+
+  /// A digest of the keys (sorted), equal for equal sets: a live match-cache key part. Computed
+  /// once, when the set is made.
+  pub fn digest(&self) -> [u8; 32] {
+    self.digest
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.keys.is_empty()
+  }
+
+  /// The `terms pubkey` query of the set, or `match_none` when it is empty. The keys are sorted,
+  /// so one set always gives the same body.
+  pub fn query(&self) -> Value {
+    if self.keys.is_empty() {
+      return json!({"match_none": {}});
+    }
+    let mut keys: Vec<_> = self.keys.iter().map(Pubkey::to_hex).collect();
+    keys.sort_unstable();
+    json!({"terms": {"pubkey": keys}})
+  }
+}
+
+/// What a text leaf matches.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LeafKind {
+  /// A word or a quote: a phrase ([`leaf_query`]).
+  Phrase,
+  /// `"A B"~N` or `A AROUND N B` ([`near_query`]).
+  Near(u8),
+  /// A proximity of two sides (grammar 6, [`proximity_query`]): the texts of each side's
+  /// alternatives.
+  Proximity {
+    left: Vec<String>,
+    right: Vec<String>,
+    relation: Relation,
+  },
+  /// `nost*` (grammar 6, [`prefix_query`]): the text is the normalized stem.
+  Prefix,
+  /// `title:` (grammar 7, [`title_query`]): a phrase in the title.
+  Title,
+}
+
+/// A text leaf of the query, in source order: answered by the percolator on the live path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextLeaf {
+  /// The word, quote or proximity quote; the stem of a prefix; the canonical text of a
+  /// proximity.
   pub text: String,
   pub quote: bool,
+  pub kind: LeafKind,
   pub span: Span,
 }
 
 impl TextLeaf {
+  pub fn phrase(text: &str, quote: bool, span: Span) -> Self {
+    Self {
+      text: text.to_owned(),
+      quote,
+      kind: LeafKind::Phrase,
+      span,
+    }
+  }
+
   pub fn id(&self) -> LeafId {
-    leaf_id(&self.text)
+    match &self.kind {
+      LeafKind::Phrase => leaf_id(&self.text),
+      LeafKind::Near(slop) => leaf_id_near(&self.text, Some(*slop)),
+      // a text holds no NUL, so these never meet a phrase's id
+      LeafKind::Proximity { .. } => leaf_id(&format!("{}\0proximity", self.text)),
+      LeafKind::Prefix => leaf_id(&format!("{}\0*", self.text)),
+      LeafKind::Title => leaf_id(&format!("{}\0title", self.text)),
+    }
+  }
+
+  /// The stored (percolator) query of the leaf: its search query without scoring.
+  pub fn stored_query(&self) -> Value {
+    self.query(false)
+  }
+
+  /// The query of the leaf; `scored` adds the scoring clauses of the search path.
+  pub fn query(&self, scored: bool) -> Value {
+    match &self.kind {
+      LeafKind::Phrase => leaf_query(&self.text, scored),
+      LeafKind::Near(slop) => near_query(&self.text, *slop, scored),
+      LeafKind::Proximity {
+        left,
+        right,
+        relation,
+      } => proximity_query(left, right, *relation, scored),
+      LeafKind::Prefix => prefix_query(&self.text),
+      LeafKind::Title => title_query(&self.text, scored),
+    }
+  }
+
+  /// The texts the empty-word check analyses: none for a prefix (its stem is letters).
+  pub fn analysed(&self) -> Vec<&str> {
+    match &self.kind {
+      LeafKind::Phrase | LeafKind::Near(_) | LeafKind::Title => vec![&self.text],
+      LeafKind::Proximity { left, right, .. } => {
+        left.iter().chain(right).map(String::as_str).collect()
+      }
+      LeafKind::Prefix => Vec::new(),
+    }
+  }
+}
+
+/// [`leaf_id`] of a leaf, or of a proximity quote: its text and slop (a text cannot hold the
+/// NUL that separates them).
+pub fn leaf_id_near(text: &str, slop: Option<u8>) -> LeafId {
+  match slop {
+    None => leaf_id(text),
+    Some(slop) => leaf_id(&format!("{text}\0~{slop}")),
   }
 }
 
@@ -69,27 +345,176 @@ pub fn leaf_id(text: &str) -> LeafId {
 ///   between CJK runs is then not significant: `猫 犬` also matches `猫犬`);
 /// - anything else: a phrase on `content.gram`.
 pub fn leaf_query(text: &str, scored: bool) -> Value {
+  phrase_query("content", text, scored)
+}
+
+/// [`leaf_query`] on the title (`title:`, grammar 7).
+pub fn title_query(text: &str, scored: bool) -> Value {
+  phrase_query("title", text, scored)
+}
+
+fn phrase_query(field: &str, text: &str, scored: bool) -> Value {
   let text = nfkc(text);
   let text = text.as_ref();
-  let phrase = |field: &str, boost: Option<f64>| {
-    let mut options = json!({"query": text, "zero_terms_query": "all"});
-    if let Some(boost) = boost {
-      options["boost"] = json!(boost);
-    }
-    json!({"match_phrase": {field: options}})
-  };
+  let [gram, sym, uni] = ["gram", "sym", "uni"].map(|part| format!("{field}.{part}"));
   let letters = if single_cjk(text) {
-    json!({"match": {"content.uni": {"query": text}}})
+    json!({"match": {uni: {"query": text}}})
   } else if isolated_cjk(text) {
-    phrase("content.uni", None)
+    phrase(&uni, text, None)
   } else {
-    phrase("content.gram", None)
+    phrase(&gram, text, None)
   };
-  let mut leaf = json!({"must": [letters, phrase("content.sym", None)]});
+  let mut leaf = json!({"must": [letters, phrase(&sym, text, None)]});
   if scored {
-    leaf["should"] = json!([phrase("content", Some(2.0))]);
+    leaf["should"] = json!([phrase(field, text, Some(2.0))]);
   }
   json!({"bool": leaf})
+}
+
+/// A `match_phrase` of `text` on `field` that matches everything when `text` has no tokens there.
+fn phrase(field: &str, text: &str, boost: Option<f64>) -> Value {
+  let mut options = json!({"query": text, "zero_terms_query": "all"});
+  if let Some(boost) = boost {
+    options["boost"] = json!(boost);
+  }
+  json!({"match_phrase": {field: options}})
+}
+
+/// The field proximity is counted on: positions are one per CJK character and one per word of
+/// other scripts.
+const PROXIMITY_FIELD: &str = "content.uni";
+
+/// Whether `text` has a letter or a digit: a token on [`PROXIMITY_FIELD`]. A part of symbols
+/// only has none there (it is matched on `content.sym`).
+fn has_letters(text: &str) -> bool {
+  // after NFKC, as documents are analysed: `㈱` and `㍻` hold letters only then
+  nfkc(text).chars().any(char::is_alphanumeric)
+}
+
+/// The intervals rule of one phrase: its tokens next to each other, in order.
+fn interval_phrase(text: &str) -> Value {
+  json!({"match": {"query": nfkc(text), "max_gaps": 0, "ordered": true}})
+}
+
+/// The intervals rule of one side: a phrase, or any of several.
+fn interval_side(texts: &[&str]) -> Value {
+  match texts {
+    [one] => interval_phrase(one),
+    texts => {
+      json!({"any_of": {"intervals": texts.iter().map(|text| interval_phrase(text)).collect::<Vec<_>>()}})
+    }
+  }
+}
+
+fn intervals(rule: Value) -> Value {
+  json!({"intervals": {PROXIMITY_FIELD: rule}})
+}
+
+/// The query of a proximity quote `"text"~slop` (grammar 5; counted on intervals since grammar
+/// 6). The quote's parts (split at whitespace) are phrases on `content.uni`, in any order, with at
+/// most `slop` tokens (a CJK character, or a word of other scripts) between them in total; a quote
+/// of one part is its tokens in order with at most `slop` others among them. Parts of symbols
+/// only are not counted; every part's symbols are a phrase on `content.sym` (no constraint when
+/// it has none). `scored` adds the sloppy `content` phrase as a `should`.
+pub fn near_query(text: &str, slop: u8, scored: bool) -> Value {
+  let parts: Vec<&str> = text.split_whitespace().collect();
+  let letters: Vec<&str> = parts
+    .iter()
+    .copied()
+    .filter(|part| has_letters(part))
+    .collect();
+  let mut must = Vec::new();
+  match letters.as_slice() {
+    [] => {}
+    [one] if parts.len() == 1 => must.push(intervals(
+      json!({"match": {"query": nfkc(one), "max_gaps": slop, "ordered": true}}),
+    )),
+    [one] => must.push(intervals(interval_phrase(one))),
+    many => must.push(intervals(json!({"all_of": {
+      "intervals": many.iter().map(|part| interval_phrase(part)).collect::<Vec<_>>(),
+      "max_gaps": slop,
+      "ordered": false
+    }}))),
+  }
+  for part in &parts {
+    if !part.chars().all(char::is_alphanumeric) {
+      must.push(phrase("content.sym", &nfkc(part), None));
+    }
+  }
+  let mut leaf = json!({"must": must});
+  if scored {
+    let text = nfkc(text);
+    leaf["should"] = json!([{"match_phrase": {"content": {
+      "query": text, "slop": slop, "zero_terms_query": "all", "boost": 2.0
+    }}}]);
+  }
+  json!({"bool": leaf})
+}
+
+/// The query of a proximity (grammar 6) on `content.uni`: each side is a phrase or any of
+/// several (alternatives without letters or digits are left out; a side of none matches nothing).
+/// - `Around(n)`: both sides in either order, at most n tokens between them;
+/// - `Before(n)`: the left side, then the right side, at most n tokens between them if given;
+/// - `NotNear(n)`: an occurrence of the left side not within n tokens of the right side.
+///
+/// `scored` adds a `content` match of the positive sides' texts as a `should`.
+pub fn proximity_query(
+  left: &[String],
+  right: &[String],
+  relation: Relation,
+  scored: bool,
+) -> Value {
+  fn side(texts: &[String]) -> Vec<&str> {
+    texts
+      .iter()
+      .map(String::as_str)
+      .filter(|text| has_letters(text))
+      .collect()
+  }
+  let (left, right) = (side(left), side(right));
+  if left.is_empty() || right.is_empty() {
+    return json!({"match_none": {}});
+  }
+  let pair = |max_gaps: i64, ordered: bool| {
+    json!({"all_of": {
+      "intervals": [interval_side(&left), interval_side(&right)],
+      "max_gaps": max_gaps,
+      "ordered": ordered
+    }})
+  };
+  let rule = match relation {
+    Relation::Around(n) => pair(n.into(), false),
+    Relation::Before(n) => pair(n.map_or(-1, i64::from), true),
+    Relation::NotNear(n) => {
+      let mut rule = interval_side(&left);
+      let (_, body) = rule
+        .as_object_mut()
+        .and_then(|object| object.iter_mut().next())
+        .expect("a rule has one key");
+      body["filter"] = json!({"not_contained_by": pair(n.into(), false)});
+      rule
+    }
+  };
+  let mut leaf = json!({"must": [intervals(rule)]});
+  if scored {
+    let positive = match relation {
+      Relation::NotNear(_) => left.join(" "),
+      _ => left
+        .iter()
+        .chain(&right)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" "),
+    };
+    leaf["should"] = json!([{"match": {"content": {"query": nfkc(&positive), "boost": 2.0}}}]);
+  }
+  json!({"bool": leaf})
+}
+
+/// The query of a word prefix (grammar 6): a `content.gram` term starting with the stem (Latin
+/// letters and digits, normalized as `gram` is).
+pub fn prefix_query(stem: &str) -> Value {
+  json!({"prefix": {"content.gram": {"value": normalize(stem)}}})
 }
 
 /// Whether the only letter or digit of `text` (after NFKC and case folding) is one CJK character,
@@ -130,8 +555,43 @@ pub enum TranslateError {
 pub struct Translation {
   /// The OpenSearch query (a `bool`).
   pub query: Value,
-  /// Every word/quote leaf, for the empty-leaf check and the live percolator.
+  /// Every text leaf, for the empty-leaf check and the live percolator.
   pub leaves: Vec<TextLeaf>,
+  /// The evaluation time ([`Context::now`]): the origin of the freshness of `sort:relevance`.
+  pub now: u64,
+  /// `sort:relevance` multiplies by freshness ([`fresh_query`]). Not for `similar:`: its
+  /// `more_like_this` matches most of the index, and a `function_score` over it scores every match
+  /// (no top-k skipping), about 6 times slower on 1M documents; what is like the post matters there.
+  pub fresh: bool,
+}
+
+/// The half-life of the freshness factor of `sort:relevance` (add-ons D): a post this much older
+/// than the search has its freshness bonus halved.
+pub const FRESHNESS_HALF_LIFE: u64 = 3 * 86_400;
+/// The freshness origin is the search time rounded down to this: pages asked within the same hour
+/// rank alike (a cursor keeps its first page's time anyway).
+pub const FRESHNESS_STEP: u64 = 3_600;
+
+/// The constant beside the decay: the relevance is multiplied by `FRESHNESS_WEIGHT + d`, so a
+/// fresh post counts at most 1.5 times an old one of the same relevance. Tuned on 1M synthetic
+/// posts over 30 days: with x2 the top 20 of common words were 2.6–3.5 of the 20 without
+/// freshness (median age 0.9 days), with x1.5 6.2 (1.5 days), with x1.25 11.7 (3.1 days).
+pub const FRESHNESS_WEIGHT: u64 = 2;
+
+/// The scored query of `sort:relevance` (add-ons D): the relevance times
+/// `FRESHNESS_WEIGHT + d`, where `d` falls from 1 (now) by half every [`FRESHNESS_HALF_LIFE`] of
+/// age (`exp` decay on `created_at`).
+pub fn fresh_query(query: &Value, now: u64) -> Value {
+  let origin = now - now % FRESHNESS_STEP;
+  json!({"function_score": {
+    "query": query,
+    "functions": [
+      {"exp": {"created_at": {"origin": long(origin), "scale": FRESHNESS_HALF_LIFE, "decay": 0.5}}},
+      {"weight": FRESHNESS_WEIGHT}
+    ],
+    "score_mode": "sum",
+    "boost_mode": "multiply"
+  }})
 }
 
 /// `query` and `filter` under `context`. `max_origin_seq` is P, the published position the
@@ -143,8 +603,8 @@ pub fn translate(
   max_origin_seq: Option<u64>,
 ) -> Result<Translation, TranslateError> {
   let mut leaves = Vec::new();
-  let tree =
-    node(&query.ast, context, &mut leaves)?.ok_or(TranslateError::Invalid { span: None })?;
+  let tree = node(&query.ast, context, &mut leaves, Words::Match)?
+    .ok_or(TranslateError::Invalid { span: None })?;
   let mut filters = wire_filter(filter);
   if let Some(max) = max_origin_seq {
     filters.push(json!({"range": {"origin_seq": {"lte": long(max)}}}));
@@ -164,31 +624,125 @@ pub fn translate(
   }
   root.insert(
     "must_not".into(),
-    json!([{"range": {"expiration": {"lte": long(context.now)}}}]),
+    json!([
+      {"range": {"expiration": {"lte": long(context.now)}}},
+      hidden_kinds(query, filter)
+    ]),
   );
   Ok(Translation {
     query: json!({"bool": root}),
     leaves,
+    now: context.now,
+    fresh: query.similar.is_none(),
   })
 }
 
 /// A translated subtree. `scored` when it contains a text leaf, so an AND puts it under `must`
 /// (it adds to `_score`) and attribute filters under `filter`.
-struct Node {
-  query: Value,
-  scored: bool,
+pub(crate) struct Node {
+  pub query: Value,
+  pub scored: bool,
 }
 
-fn node(
+/// What a word or quote leaf becomes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Words {
+  /// A keyword match (every leaf).
+  Match,
+  /// Semantic mode (design §7.2): a leaf that is not negated is the text the vector ranks by, so
+  /// it is no filter; a negated one stays a keyword exclusion.
+  Rank,
+}
+
+/// Whether `expr` holds a word or quote that is not negated (a ranking word in semantic mode).
+fn ranks(expr: &Expr) -> bool {
+  match &expr.kind {
+    ExprKind::And { children } | ExprKind::Or { children } => children.iter().any(ranks),
+    ExprKind::Not { .. } => false,
+    ExprKind::Predicate { predicate } => text_predicate(predicate),
+  }
+}
+
+/// A text predicate: a word, a quote, a proximity quote, a proximity or a word prefix.
+fn text_predicate(predicate: &Predicate) -> bool {
+  matches!(
+    predicate,
+    Predicate::Word(_)
+      | Predicate::Quote(_)
+      | Predicate::Near(_)
+      | Predicate::Proximity(_)
+      | Predicate::Prefix(_)
+  )
+}
+
+/// The text leaf of a text predicate.
+pub fn text_leaf(predicate: &Predicate, span: Span) -> Option<TextLeaf> {
+  Some(match predicate {
+    Predicate::Word(text) => TextLeaf::phrase(text, false, span),
+    Predicate::Quote(text) => TextLeaf::phrase(text, true, span),
+    Predicate::Near(near) => TextLeaf {
+      text: near.text.clone(),
+      quote: true,
+      kind: LeafKind::Near(near.slop),
+      span,
+    },
+    Predicate::Proximity(proximity) => {
+      let texts = |side: &[Predicate]| Proximity::texts(side).map(str::to_owned).collect();
+      TextLeaf {
+        text: proximity_text(proximity),
+        quote: false,
+        kind: LeafKind::Proximity {
+          left: texts(&proximity.left),
+          right: texts(&proximity.right),
+          relation: proximity.relation,
+        },
+        span,
+      }
+    }
+    Predicate::Prefix(stem) => TextLeaf {
+      text: stem.clone(),
+      quote: false,
+      kind: LeafKind::Prefix,
+      span,
+    },
+    // a condition, not a text that semantic search ranks by ([`text_predicate`])
+    Predicate::Title(text) => TextLeaf {
+      text: text.clone(),
+      quote: true,
+      kind: LeafKind::Title,
+      span,
+    },
+    _ => return None,
+  })
+}
+
+/// The canonical text of a proximity (its leaf id): the query of it alone.
+fn proximity_text(proximity: &Proximity) -> String {
+  let expr = Expr {
+    span: Span { start: 0, end: 0 },
+    kind: ExprKind::Predicate {
+      predicate: Predicate::Proximity(proximity.clone()),
+    },
+  };
+  argus_query::render(&expr)
+}
+
+pub(crate) fn node(
   expr: &Expr,
   context: &Context<'_>,
   leaves: &mut Vec<TextLeaf>,
+  words: Words,
 ) -> Result<Option<Node>, TranslateError> {
   Ok(Some(match &expr.kind {
+    // A ranking word beside other branches of an OR cannot filter (it ranks): keeping only the
+    // other branches would narrow "word or X" to "X". The whole OR ranks instead.
+    ExprKind::Or { children } if words == Words::Rank && children.iter().any(ranks) => {
+      return Ok(None);
+    }
     ExprKind::And { children } | ExprKind::Or { children } => {
       let mut nodes = Vec::new();
       for child in children {
-        nodes.extend(node(child, context, leaves)?);
+        nodes.extend(node(child, context, leaves, words)?);
       }
       if nodes.len() <= 1 {
         return Ok(nodes.pop());
@@ -218,31 +772,95 @@ fn node(
       }
     }
     ExprKind::Not { child } => {
-      let Some(child) = node(child, context, leaves)? else {
+      let Some(child) = node(child, context, leaves, Words::Match)? else {
         return Ok(None);
       };
+      // a hit never "matched" a leaf it must not have: `matched` lists positive leaves only
       Node {
-        query: json!({"bool": {"must_not": [child.query]}}),
+        query: json!({"bool": {"must_not": [unnamed(child.query)]}}),
         scored: false,
       }
     }
     ExprKind::Predicate { predicate } => {
-      if let Predicate::Word(text) | Predicate::Quote(text) = predicate {
-        leaves.push(TextLeaf {
-          text: text.clone(),
-          quote: matches!(predicate, Predicate::Quote(_)),
-          span: expr.span,
-        });
+      if words == Words::Rank && text_predicate(predicate) {
+        return Ok(None);
+      }
+      // semantic mode ranks by the post's text ([`crate::semantic::semantic_query`]); the post
+      // itself is left out
+      if let (Words::Rank, Predicate::Similar(id)) = (words, predicate) {
+        return Ok(Some(Node {
+          query: json!({"bool": {"must_not": [{"term": {"id": id.to_hex()}}]}}),
+          scored: false,
+        }));
+      }
+      if let Some(leaf) = text_leaf(predicate, expr.span) {
+        // the synonyms of a word stand at its span: names must differ, or one hides the others
+        let same = leaves.iter().filter(|other| other.span == expr.span);
+        let query = named(leaf.query(true), expr.span, same.count());
+        leaves.push(leaf);
+        return Ok(Some(Node {
+          query,
+          scored: true,
+        }));
       }
       let Some(query) = predicate_query(predicate, expr.span, context)? else {
         return Ok(None);
       };
       Node {
-        scored: matches!(predicate, Predicate::Word(_) | Predicate::Quote(_)),
+        scored: matches!(predicate, Predicate::Similar(_)),
         query,
       }
     }
   }))
+}
+
+/// `query` named by the query span of its leaf (`s<start>-<end>`, UTF-8 bytes): a hit lists the
+/// leaves it matched in `matched_queries` (add-ons D highlighting). The single `must` scores as
+/// `query` does. `nth` tells the leaves of one span apart (`s0-6`, `s0-6.1`).
+pub fn named(query: Value, span: Span, nth: usize) -> Value {
+  let mut name = format!("s{}-{}", span.start, span.end);
+  if nth > 0 {
+    name = format!("{name}.{nth}");
+  }
+  json!({"bool": {"must": [query], "_name": name}})
+}
+
+/// `query` without the [`named`] wrappers of its leaves.
+pub(crate) fn unnamed(query: Value) -> Value {
+  match query {
+    Value::Object(object) => {
+      if let Some(body) = object.get("bool")
+        && body.get("_name").is_some()
+      {
+        return unnamed(body["must"][0].clone());
+      }
+      Value::Object(
+        object
+          .into_iter()
+          .map(|(key, value)| (key, unnamed(value)))
+          .collect(),
+      )
+    }
+    Value::Array(list) => Value::Array(list.into_iter().map(unnamed).collect()),
+    other => other,
+  }
+}
+
+/// The spans of the leaves a hit matched, from its `matched_queries` (see [`named`]); other names
+/// are skipped.
+pub fn matched_spans<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Span> {
+  let mut spans: Vec<Span> = names
+    .into_iter()
+    .filter_map(|name| {
+      let (start, end) = name.strip_prefix('s')?.split_once('-')?;
+      let end = end.split_once('.').map_or(end, |(end, _)| end);
+      let (start, end) = (start.parse().ok()?, end.parse().ok()?);
+      (start <= end).then_some(Span { start, end })
+    })
+    .collect();
+  spans.sort_by_key(|span| (span.start, span.end));
+  spans.dedup();
+  spans
 }
 
 /// The query of one predicate: [`leaf_query`] (scored) for a word or quote, a term or range filter
@@ -257,21 +875,95 @@ pub fn predicate_query(
   }
   let invalid = || TranslateError::Invalid { span: Some(span) };
   let term = |field: &str, value: Value| json!({"term": {field: value}});
+  let any_case =
+    |field: &str, value: &str| json!({"term": {field: {"value": value, "case_insensitive": true}}});
+  let any = |queries: [Value; 2]| json!({"bool": {"should": queries, "minimum_should_match": 1}});
+  let range = |field: &str, range: &argus_query::Range| {
+    let mut bounds = Map::new();
+    bounds.extend(range.min.map(|min| ("gte".into(), min.into())));
+    bounds.extend(range.max.map(|max| ("lte".into(), max.into())));
+    json!({"range": {field: bounds}})
+  };
   Ok(Some(match predicate {
-    Predicate::Word(text) | Predicate::Quote(text) => leaf_query(text, true),
-    Predicate::From(author) => {
-      let key = match author {
-        Author::Pubkey(key) => key,
-        Author::Nip05(id) => context.keys.get(id).ok_or_else(invalid)?,
-      };
-      term("pubkey", key.to_hex().into())
-    }
-    Predicate::Mention(reference) => term("mention", os_keyword(&reference.index_key()).into()),
-    Predicate::Reply(reference) => term("reply_to", os_keyword(&reference.index_key()).into()),
+    Predicate::Word(_)
+    | Predicate::Quote(_)
+    | Predicate::Near(_)
+    | Predicate::Proximity(_)
+    | Predicate::Prefix(_)
+    | Predicate::Title(_) => text_leaf(predicate, span)
+      .expect("a text predicate")
+      .query(true),
+    Predicate::From(author) => term("pubkey", resolve(author, context, span)?.to_hex().into()),
+    Predicate::Following(author) => context
+      .following
+      .get(&People::Follows(*resolve(author, context, span)?))
+      .ok_or_else(invalid)?
+      .query(),
+    Predicate::In(address) => context
+      .following
+      .get(&People::List(address.clone()))
+      .ok_or_else(invalid)?
+      .query(),
+    Predicate::Mention(Reference::Nip05(id)) => term(
+      "mention",
+      format!(
+        "p:{}",
+        resolve(&Author::Nip05(id.clone()), context, span)?.to_hex()
+      )
+      .into(),
+    ),
+    Predicate::Mention(reference) => term(
+      "mention",
+      os_keyword(&reference.index_key().ok_or_else(invalid)?).into(),
+    ),
+    Predicate::Reply(reference) => term(
+      "reply_to",
+      os_keyword(&reference.index_key().ok_or_else(invalid)?).into(),
+    ),
     Predicate::Kind(kind) => term("kind", (*kind).into()),
-    Predicate::Tag(value) => term("tag", tag_key('t', value).ok_or_else(invalid)?.into()),
-    Predicate::Since(date) | Predicate::Until(date) => {
-      let (start, end) = date.bounds().ok_or_else(invalid)?;
+    // grammar 6: any case (a value hashed for its length only as written); grammar 7: also the
+    // tags written in the text, in any width (an index before mapping 7 has none)
+    Predicate::Tag(value) => {
+      let key = tag_key('t', value).ok_or_else(invalid)?;
+      let tag = if key.starts_with('#') {
+        term("tag", key.into())
+      } else {
+        any_case("tag", &key)
+      };
+      match argus_text::fold_key(value) {
+        Some(folded) => any([tag, term("hashtag", folded.into())]),
+        None => tag,
+      }
+    }
+    // grammar 6: the post's words (`content` is not in `_source`, so the text is passed, not the
+    // id), the post itself left out
+    Predicate::Similar(id) => {
+      let post = context
+        .similar
+        .filter(|post| post.id == *id)
+        .ok_or_else(invalid)?;
+      json!({"bool": {
+        "must": [{"more_like_this": {
+          "fields": ["content"],
+          "like": nfkc(&post.text),
+          "min_term_freq": 1,
+          "min_doc_freq": 2,
+          "max_query_terms": 25
+        }}],
+        "must_not": [{"term": {"id": id.to_hex()}}]
+      }})
+    }
+    Predicate::TagPrefix(stem) => {
+      let tag =
+        json!({"prefix": {"tag": {"value": format!("t:{stem}"), "case_insensitive": true}}});
+      match argus_text::fold_key(stem) {
+        Some(folded) => any([tag, json!({"prefix": {"hashtag": {"value": folded}}})]),
+        None => tag,
+      }
+    }
+    Predicate::Since(time) | Predicate::Until(time) => {
+      // a relative time older than the epoch is out of range
+      let (start, end) = time.bounds(context.now).ok_or_else(invalid)?;
       if matches!(predicate, Predicate::Since(_)) {
         json!({"range": {"created_at": {"gte": start.max(0)}}})
       } else if end < 0 {
@@ -282,9 +974,65 @@ pub fn predicate_query(
     }
     Predicate::Has(media) => term("has", media.as_str().into()),
     Predicate::Site(host) => term("site", host.as_str().into()),
+    Predicate::Language(code) => term("lang", code.as_str().into()),
+    // a reply has a `reply_to` reference (kind 1 and 42 by NIP-10, kind 1111 by NIP-22)
+    Predicate::Is(Is::Reply) => json!({"exists": {"field": "reply_to"}}),
+    // the author is on the bot list (an empty list matches nothing)
+    Predicate::Is(Is::Bot) => context.bots.query(),
+    Predicate::Is(Is::Quote) => json!({"exists": {"field": "quote"}}),
+    Predicate::Is(Is::Bridged) => json!({"exists": {"field": "via"}}),
+    Predicate::Quoting(reference) => term(
+      "quote",
+      os_keyword(&reference.index_key().ok_or_else(invalid)?).into(),
+    ),
+    Predicate::Len(bounds) => range("len", bounds),
+    Predicate::Pow(bounds) => range("pow", bounds),
+    Predicate::Images(bounds) => range("images", bounds),
+    // A post without the field has no such reaction: `<` must find it too.
+    Predicate::Reactions(reactions) => {
+      let reached = json!({"range": {reactions.count.as_str(): {"gte": reactions.step}}});
+      if reactions.at_least {
+        reached
+      } else {
+        json!({"bool": {"must_not": [reached]}})
+      }
+    }
+    Predicate::Emoji(name) => any_case("emoji", name),
+    Predicate::Label(label) => any_case("label", label),
+    Predicate::Client(name) => term("client", name.as_str().into()),
+    Predicate::Via(protocol) => term("via", protocol.as_str().into()),
+    Predicate::Geo(geo) => json!({"terms": {"geohash": geo.cells()}}),
+    // a host alone, or the start of a URL
+    Predicate::Url(url) if url.contains('/') => {
+      json!({"prefix": {"url": {"value": argus_text::stored_url(url)}}})
+    }
+    Predicate::Url(host) => term("host", host.as_str().into()),
+    // the root post itself, and every post with it as `root` (`e`, or `E` of a NIP-22 comment)
+    Predicate::Thread(id) => json!({"bool": {"should": [
+      {"term": {"id": id.to_hex()}},
+      {"term": {"root": os_keyword(&format!("e:{}", id.to_hex()))}}
+    ], "minimum_should_match": 1}}),
+    // searching without it would answer another question ([`ParsedQuery::expand`])
+    Predicate::Feed(_) => return Err(invalid()),
     // `ignored()` covers the rest.
     _ => return Ok(None),
   }))
+}
+
+/// The pubkey of `author`, a NIP-05 identifier resolved through `context`.
+pub fn resolve<'a>(
+  author: &'a Author,
+  context: &'a Context<'_>,
+  span: Span,
+) -> Result<&'a Pubkey, TranslateError> {
+  match author {
+    Author::Pubkey(key) => Ok(key),
+    Author::Nip05(id) => context
+      .keys
+      .get(id)
+      .ok_or(TranslateError::Invalid { span: Some(span) }),
+    Author::Me => Err(TranslateError::Invalid { span: Some(span) }),
+  }
 }
 
 /// The NIP-01 filter as OpenSearch filters, pushed down whole. A present but empty list, or a tag
@@ -352,12 +1100,39 @@ pub enum Sort {
   Newest,
   /// `_score` desc, `created_at` desc, `id` asc (`sort:relevance`). Page with a PIT.
   Relevance,
+  /// Like [`Sort::Relevance`] with the reactions as the score (`sort:top`).
+  Top,
+  /// Like [`Sort::Top`], newer posts higher (`sort:hot`).
+  Hot,
+}
+
+/// [`Sort::Hot`]: a post this much newer ranks like one with e times the reactions. The time enters
+/// the score, a 32-bit float, as `created_at` over this: exact to about 3 minutes.
+const HOT_SECONDS: f64 = 21_600.0;
+
+/// The matches of `query` scored by their reactions alone: the sum of `ln(1 + step)` over likes,
+/// reposts, zaps and replies, and for [`Sort::Hot`] the time.
+fn reaction_query(query: &Value, hot: bool) -> Value {
+  let mut functions: Vec<Value> = ["likes", "reposts", "zaps", "replies"]
+    .map(|field| json!({"field_value_factor": {"field": field, "modifier": "ln1p", "missing": 0}}))
+    .into();
+  if hot {
+    functions.push(json!({
+      "field_value_factor": {"field": "created_at", "factor": 1.0 / HOT_SECONDS, "missing": 0}
+    }));
+  }
+  json!({"function_score": {
+    "query": {"bool": {"filter": [query]}},
+    "functions": functions,
+    "score_mode": "sum",
+    "boost_mode": "replace",
+  }})
 }
 
 /// The sort values of a hit, used as `search_after` for the next page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SortKey {
-  /// The `_score`; present for [`Sort::Relevance`] only.
+  /// The `_score`; none for [`Sort::Newest`] only.
   pub score: Option<f64>,
   pub created_at: u64,
   pub id: EventId,
@@ -368,7 +1143,7 @@ impl SortKey {
   pub fn from_sort_values(sort: Sort, values: &[Value]) -> Option<Self> {
     let (score, rest) = match sort {
       Sort::Newest => (None, values),
-      Sort::Relevance => {
+      Sort::Relevance | Sort::Top | Sort::Hot => {
         let (score, rest) = values.split_first()?;
         (Some(score.as_f64()?), rest)
       }
@@ -411,12 +1186,21 @@ pub fn search_body(
   ];
   let order: Vec<Value> = match sort {
     Sort::Newest => newest.into(),
-    Sort::Relevance => std::iter::once(json!({"_score": {"order": "desc"}}))
-      .chain(newest)
-      .collect(),
+    Sort::Relevance | Sort::Top | Sort::Hot => {
+      std::iter::once(json!({"_score": {"order": "desc"}}))
+        .chain(newest)
+        .collect()
+    }
+  };
+  let query = match sort {
+    Sort::Newest => translation.query.clone(),
+    Sort::Relevance if translation.fresh => fresh_query(&translation.query, translation.now),
+    Sort::Relevance => translation.query.clone(),
+    Sort::Top => reaction_query(&translation.query, false),
+    Sort::Hot => reaction_query(&translation.query, true),
   };
   let mut body = json!({
-    "query": translation.query,
+    "query": query,
     "size": size,
     "sort": order,
     "track_total_hits": false,
@@ -436,11 +1220,10 @@ pub fn search_body(
 mod tests {
   use std::time::Duration;
 
-  use argus_index::INLINE_TAG_BYTES;
   use serde_json::json;
 
   use super::*;
-  use crate::client::Pit;
+  use crate::{client::Pit, terms::INLINE_TAG_BYTES};
 
   const NOW: u64 = 1_765_000_000;
 
@@ -459,8 +1242,50 @@ mod tests {
     let context = Context {
       now: NOW,
       keys: &keys,
+      following: &crate::NO_FOLLOWING,
+      bots: &crate::NO_BOTS,
+      similar: None,
     };
-    translate(&argus_query::parse(query).unwrap(), filter, &context, max)
+    translate(&argus_query::parse(query).unwrap(), filter, &context, max).map(|mut translation| {
+      translation.query = unnamed(translation.query);
+      translation
+    })
+  }
+
+  /// Each text leaf of the search path is named by its query span; a hit's `matched_queries`
+  /// give the spans back, sorted, other names skipped.
+  #[test]
+  fn leaves_are_named() {
+    let keys = keys();
+    let context = Context {
+      now: NOW,
+      keys: &keys,
+      following: &crate::NO_FOLLOWING,
+      bots: &crate::NO_BOTS,
+      similar: None,
+    };
+    let parsed = argus_query::parse("猫 OR (nost* -犬) kind:1").unwrap();
+    let query = translate(&parsed, &Filter::default(), &context, None)
+      .unwrap()
+      .query;
+    let text = query.to_string();
+    for name in ["\"s0-3\"", "\"s8-13\""] {
+      assert!(
+        text.contains(&format!("\"_name\":{name}")),
+        "{name} in {text}"
+      );
+    }
+    // 犬 is negated: never listed as matched
+    assert_eq!(text.matches("_name").count(), 2, "{text}");
+    assert!(!text.contains("\"s15-18\""), "{text}");
+    assert_eq!(
+      named(leaf_query("猫", true), Span { start: 0, end: 3 }, 0),
+      json!({"bool": {"must": [leaf_query("猫", true)], "_name": "s0-3"}})
+    );
+    assert_eq!(
+      matched_spans(["s8-13", "x", "s0-3", "s0-3", "s9-2", "s1-"]),
+      vec![Span { start: 0, end: 3 }, Span { start: 8, end: 13 }]
+    );
   }
 
   /// The translated tree (the first clause of the root `must`/`filter`).
@@ -483,11 +1308,13 @@ mod tests {
         TextLeaf {
           text: "nostr".into(),
           quote: false,
+          kind: LeafKind::Phrase,
           span: translation.leaves[0].span,
         },
         TextLeaf {
           text: "京都 です".into(),
           quote: true,
+          kind: LeafKind::Phrase,
           span: translation.leaves[1].span,
         },
       ]
@@ -649,13 +1476,40 @@ mod tests {
   #[test]
   fn kind_tag_has_and_site() {
     assert_eq!(tree("kind:30023"), json!({"term": {"kind": 30023}}));
-    // `t:` is the raw tag term: case-sensitive, no lowercase field.
-    assert_eq!(tree("t:Nostr"), json!({"term": {"tag": "t:Nostr"}}));
-    assert_eq!(tree("t:\"猫 写真\""), json!({"term": {"tag": "t:猫 写真"}}));
+    // `t:` is the tag term in any case (grammar 6) or the folded hashtag, which also holds the
+    // tags written in the text (grammar 7); a long value is hashed as written.
+    let either = |tag: Value, hashtag: Value| json!({"bool": {"should": [tag, hashtag], "minimum_should_match": 1}});
+    let any_case = |tag: &str, hashtag: &str| {
+      either(
+        json!({"term": {"tag": {"value": tag, "case_insensitive": true}}}),
+        json!({"term": {"hashtag": hashtag}}),
+      )
+    };
+    assert_eq!(tree("t:Nostr"), any_case("t:Nostr", "nostr"));
+    assert_eq!(tree("t:\"猫 写真\""), any_case("t:猫 写真", "猫 写真"));
+    let long = "あ".repeat(90);
+    assert!(long.len() > INLINE_TAG_BYTES);
+    assert_eq!(
+      tree(&format!("t:{long}")),
+      json!({"term": {"tag": tag_key('t', &long).unwrap()}})
+    );
+    assert_eq!(
+      tree("t:Nos*"),
+      either(
+        json!({"prefix": {"tag": {"value": "t:Nos", "case_insensitive": true}}}),
+        json!({"prefix": {"hashtag": {"value": "nos"}}}),
+      )
+    );
     assert_eq!(tree("has:image"), json!({"term": {"has": "image"}}));
     assert_eq!(tree("has:video"), json!({"term": {"has": "video"}}));
     assert_eq!(tree("has:url"), json!({"term": {"has": "url"}}));
     assert_eq!(tree("site:yabu.me"), json!({"term": {"site": "yabu.me"}}));
+    assert_eq!(tree("language:ja"), json!({"term": {"lang": "ja"}}));
+    assert_eq!(tree("lang:en"), json!({"term": {"lang": "en"}}));
+    assert_eq!(
+      tree("-language:ja since:2025-01-01")["bool"]["filter"][0],
+      json!({"bool": {"must_not": [{"term": {"lang": "ja"}}]}})
+    );
   }
 
   #[test]
@@ -673,11 +1527,244 @@ mod tests {
   }
 
   #[test]
+  fn grammar_5_predicates() {
+    // NIP-05: a bare domain is `_@domain`, capitals are folded, `to:` resolves like `from:`
+    let keys = BTreeMap::from([
+      (
+        Nip05 {
+          name: "_".into(),
+          domain: "example.org".into(),
+        },
+        Pubkey::from_bytes([6; 32]),
+      ),
+      (
+        Nip05 {
+          name: "alice".into(),
+          domain: "example.org".into(),
+        },
+        Pubkey::from_bytes([7; 32]),
+      ),
+    ]);
+    let context = Context {
+      now: NOW,
+      keys: &keys,
+      following: &crate::NO_FOLLOWING,
+      bots: &crate::NO_BOTS,
+      similar: None,
+    };
+    let tree = |query: &str| {
+      let translation = translate(
+        &argus_query::parse(query).unwrap(),
+        &Filter::default(),
+        &context,
+        None,
+      )
+      .unwrap();
+      let root = &translation.query["bool"];
+      root.get("must").or_else(|| root.get("filter")).unwrap()[0].clone()
+    };
+    assert_eq!(
+      tree("from:Example.ORG"),
+      json!({"term": {"pubkey": hex(6)}})
+    );
+    assert_eq!(
+      tree("from:Alice@example.org"),
+      json!({"term": {"pubkey": hex(7)}})
+    );
+    assert_eq!(
+      tree("to:alice@example.org"),
+      json!({"term": {"mention": format!("p:{}", hex(7))}})
+    );
+    assert_eq!(
+      tree("mention:example.org"),
+      json!({"term": {"mention": format!("p:{}", hex(6))}})
+    );
+    assert!(matches!(
+      run("to:bob@example.org", &Filter::default(), None),
+      Err(TranslateError::Invalid { span: Some(_) })
+    ));
+    assert_eq!(tree("is:reply"), json!({"exists": {"field": "reply_to"}}));
+    assert_eq!(
+      tree(&format!("thread:{}", hex(5))),
+      json!({"bool": {"should": [
+        {"term": {"id": hex(5)}},
+        {"term": {"root": format!("e:{}", hex(5))}}
+      ], "minimum_should_match": 1}})
+    );
+    // relative times count back from the evaluation time; instants are exact seconds
+    assert_eq!(
+      tree("since:-7d"),
+      json!({"range": {"created_at": {"gte": NOW - 7 * 86_400}}})
+    );
+    assert_eq!(
+      tree("until:-30m"),
+      json!({"range": {"created_at": {"lte": NOW - 1_800}}})
+    );
+    assert_eq!(
+      tree("since:2026-01-01T09:00+09:00"),
+      json!({"range": {"created_at": {"gte": 1_767_225_600}}})
+    );
+    assert_eq!(
+      tree("until:2026-01-01T00:00:00Z"),
+      json!({"range": {"created_at": {"lte": 1_767_225_600}}})
+    );
+    // a proximity quote is intervals on content.uni (grammar 6: its parts in any order) and its
+    // own leaf
+    let translation = run("\"東京 タワー\"~3", &Filter::default(), None).unwrap();
+    assert_eq!(
+      translation.query["bool"]["must"][0],
+      near_query("東京 タワー", 3, true)
+    );
+    let part = |text: &str| json!({"match": {"query": text, "max_gaps": 0, "ordered": true}});
+    assert_eq!(
+      near_query("東京 タワー", 3, false),
+      json!({"bool": {"must": [{"intervals": {"content.uni": {"all_of": {
+        "intervals": [part("東京"), part("タワー")], "max_gaps": 3, "ordered": false
+      }}}}]}})
+    );
+    // one part: its tokens in order with gaps; symbols are a phrase on content.sym; a part of
+    // symbols only is not counted
+    assert_eq!(
+      near_query("東京タワー", 2, false),
+      json!({"bool": {"must": [{"intervals": {"content.uni": {"match": {
+        "query": "東京タワー", "max_gaps": 2, "ordered": true
+      }}}}]}})
+    );
+    assert_eq!(
+      near_query("⚡ nostr!", 2, false),
+      json!({"bool": {"must": [
+        {"intervals": {"content.uni": part("nostr!")}},
+        {"match_phrase": {"content.sym": {"query": "⚡", "zero_terms_query": "all"}}},
+        {"match_phrase": {"content.sym": {"query": "nostr!", "zero_terms_query": "all"}}}
+      ]}})
+    );
+    let leaf = &translation.leaves[0];
+    assert_eq!(leaf.kind, LeafKind::Near(3));
+    assert_ne!(leaf.id(), leaf_id("東京 タワー"));
+    assert_ne!(leaf.id(), leaf_id_near("東京 タワー", Some(2)));
+    assert_eq!(leaf.stored_query(), near_query("東京 タワー", 3, false));
+  }
+
+  /// Letters are looked for after NFKC: `㈱` is `(株)` there, a proximity side.
+  #[test]
+  fn proximity_sides_are_read_after_nfkc() {
+    let leaf = |q: &str| {
+      let parsed = argus_query::parse(q).unwrap();
+      let ExprKind::Predicate { predicate } = &parsed.ast.kind else {
+        panic!("{q}")
+      };
+      text_leaf(predicate, parsed.ast.span)
+        .unwrap()
+        .query(false)
+        .to_string()
+    };
+    assert!(!leaf("㈱ BEFORE 日本").contains("match_none"));
+    assert!(leaf("⚡ BEFORE 日本").contains("match_none"));
+    assert!(leaf("\"㈱ 日本\"~2").contains("\"max_gaps\":2"));
+  }
+
+  #[test]
+  fn grammar_6_text_leaves() {
+    let part = |text: &str| json!({"match": {"query": text, "max_gaps": 0, "ordered": true}});
+    let rule = |q: &str| {
+      let translation = run(q, &Filter::default(), None).unwrap();
+      assert_eq!(translation.leaves.len(), 1, "{q}");
+      translation.leaves[0].stored_query()["bool"]["must"][0]["intervals"]["content.uni"].clone()
+    };
+    assert_eq!(
+      rule("a BEFORE b"),
+      json!({"all_of": {"intervals": [part("a"), part("b")], "max_gaps": -1, "ordered": true}})
+    );
+    assert_eq!(
+      rule("a BEFORE 2 b"),
+      json!({"all_of": {"intervals": [part("a"), part("b")], "max_gaps": 2, "ordered": true}})
+    );
+    assert_eq!(
+      rule("(東京 OR \"大 阪\") AROUND 3 タワー"),
+      json!({"all_of": {
+        "intervals": [{"any_of": {"intervals": [part("東京"), part("大 阪")]}}, part("タワー")],
+        "max_gaps": 3, "ordered": false
+      }})
+    );
+    assert_eq!(
+      rule("a -AROUND 4 (b OR c)"),
+      json!({"match": {"query": "a", "max_gaps": 0, "ordered": true, "filter": {"not_contained_by": {"all_of": {
+        "intervals": [part("a"), {"any_of": {"intervals": [part("b"), part("c")]}}],
+        "max_gaps": 4, "ordered": false
+      }}}}})
+    );
+    // a side without letters matches nothing
+    assert_eq!(
+      proximity_query(&["⚡".into()], &["a".into()], Relation::Before(None), false),
+      json!({"match_none": {}})
+    );
+    // ids: each kind its own
+    let translation = run("a BEFORE b nost* \"a b\"~2 a", &Filter::default(), None).unwrap();
+    let ids: std::collections::BTreeSet<_> = translation.leaves.iter().map(TextLeaf::id).collect();
+    assert_eq!(ids.len(), 4);
+    let prefix = &translation.leaves[1];
+    assert_eq!(prefix.kind, LeafKind::Prefix);
+    assert_eq!(
+      prefix.stored_query(),
+      json!({"prefix": {"content.gram": {"value": "nost"}}})
+    );
+    assert!(prefix.analysed().is_empty());
+    assert_eq!(translation.leaves[0].analysed(), ["a", "b"]);
+    assert_eq!(translation.leaves[0].text, "a BEFORE b");
+    // scored: the positive texts on `content`
+    let scored = translation.leaves[0].query(true);
+    assert_eq!(
+      scored["bool"]["should"],
+      json!([{"match": {"content": {"query": "a b", "boost": 2.0}}}])
+    );
+  }
+
+  #[test]
+  fn similar_is_the_posts_words_without_the_post() {
+    let id = EventId::from_bytes([5; 32]);
+    let post = SimilarPost {
+      id,
+      text: "猫と犬".into(),
+    };
+    let keys = keys();
+    let query = argus_query::parse(&format!("similar:{} kind:1", id.to_hex())).unwrap();
+    let context = |similar| Context {
+      now: NOW,
+      keys: &keys,
+      following: &crate::NO_FOLLOWING,
+      bots: &crate::NO_BOTS,
+      similar,
+    };
+    let translation = translate(&query, &Filter::default(), &context(Some(&post)), None).unwrap();
+    assert_eq!(
+      translation.query["bool"]["must"][0],
+      json!({"bool": {
+        "must": [{"bool": {
+          "must": [{"more_like_this": {
+            "fields": ["content"], "like": "猫と犬", "min_term_freq": 1, "min_doc_freq": 2,
+            "max_query_terms": 25
+          }}],
+          "must_not": [{"term": {"id": hex(5)}}]
+        }}],
+        "filter": [{"term": {"kind": 1}}]
+      }})
+    );
+    assert!(translation.leaves.is_empty());
+    // no freshness for similar: (more_like_this matches most posts; a function_score scores them all)
+    assert!(!translation.fresh);
+    let body = search_body(&translation, Sort::Relevance, 20, None, None);
+    assert!(body["query"].get("function_score").is_none(), "{body}");
+    // the post must be given
+    assert!(translate(&query, &Filter::default(), &context(None), None).is_err());
+  }
+
+  #[test]
   fn ignored_predicates_drop_out() {
     assert_eq!(tree("猫 domain:example.org"), leaf_query("猫", true));
     assert_eq!(tree("猫 OR domain:example.org"), leaf_query("猫", true));
     assert_eq!(tree("猫 mode:keyword live:true"), leaf_query("猫", true));
-    assert_eq!(tree("猫 -(language:ja)"), leaf_query("猫", true));
+    assert_eq!(tree("猫 -(include:bots)"), leaf_query("猫", true));
+    assert_eq!(tree("猫 nsfw:true include:spam"), leaf_query("猫", true));
   }
 
   #[test]
@@ -704,7 +1791,7 @@ mod tests {
           {"terms": {"tag": ["t:Nostr", tag_key('t', &"x".repeat(INLINE_TAG_BYTES + 1)).unwrap()]}},
           {"range": {"origin_seq": {"lte": 99}}}
         ],
-        "must_not": [{"range": {"expiration": {"lte": NOW}}}]
+        "must_not": [{"range": {"expiration": {"lte": NOW}}}, {"terms": {"kind": [3, 30000, 39089]}}]
       }})
     );
     let mut empty = Filter::default();
@@ -764,6 +1851,18 @@ mod tests {
       20,
       Some(&relevant),
       Some(&pit),
+    );
+    assert_eq!(
+      body["query"],
+      json!({"function_score": {
+        "query": translation.query,
+        "functions": [
+          {"exp": {"created_at": {"origin": NOW - NOW % 3_600, "scale": 259_200, "decay": 0.5}}},
+          {"weight": 2}
+        ],
+        "score_mode": "sum",
+        "boost_mode": "multiply"
+      }})
     );
     assert_eq!(
       body["sort"],

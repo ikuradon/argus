@@ -42,7 +42,7 @@ id = "yabu-me"
 # Required, site-specific: the upstream relay URL on the internal network. The value below is a
 # synthetic placeholder and must be replaced.
 transport = { type = "relay", url = "ws://relay.example:7777" }
-kinds = [0, 1, 20, 42, 1111, 30023]
+kinds = [0, 1, 20, 42, 1111, 30000, 30023, 31890, 39089]
 negentropy = true
 req_limit = 500
 requests_per_second = 2

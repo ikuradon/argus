@@ -19,6 +19,13 @@ tests:
         values: '0x20'
       - series: 'argus_serve_mirror_behind{job="argus-serve"}'
         values: '0x20'
+      - series: 'argus_opensearch_memory_anon_bytes{job="argus-ingest"}'
+        values: '1717986918x20'
+      # Written every 15 s: at most a minute old at each sample.
+      - series: 'argus_opensearch_metrics_file_mtime_seconds{job="argus-ingest"}'
+        values: '0+60x20'
+      - series: 'up{job="argus-ingest"}'
+        values: '1x20'
     alert_rule_test:
       - eval_time: 15m
         alertname: ArgusOpenSearchDown
@@ -34,6 +41,10 @@ tests:
         alertname: ArgusSearchBackendErrors
       - eval_time: 15m
         alertname: ArgusSearchIndexBehind
+      - eval_time: 15m
+        alertname: ArgusOpenSearchMemory
+      - eval_time: 15m
+        alertname: ArgusOpenSearchMemoryUnknown
   # OpenSearch goes away: the mirror stays up and falls behind, serve answers errors.
   - interval: 1m
     input_series:
@@ -117,3 +128,46 @@ tests:
       # One restart in fifteen minutes is the mirror recovering, not down.
       - eval_time: 35m
         alertname: ArgusMirrorDown
+  # Anonymous memory above 2.5 GiB for ten minutes, then back under it.
+  - interval: 1m
+    input_series:
+      - series: 'argus_opensearch_memory_anon_bytes{job="argus-ingest"}'
+        values: '1717986918x5 2900000000x15 1717986918x10'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ArgusOpenSearchMemory
+      - eval_time: 18m
+        alertname: ArgusOpenSearchMemory
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: OpenSearch's anonymous memory is above 2.5 GiB; check the heap and the k-NN cache in _nodes/stats
+      - eval_time: 28m
+        alertname: ArgusOpenSearchMemory
+  # The healthcheck stops writing (the file keeps its old time), and a file that never appears.
+  - interval: 1m
+    input_series:
+      - series: 'argus_opensearch_metrics_file_mtime_seconds{job="argus-ingest"}'
+        values: '0+60x5 300x25'
+      - series: 'up{job="argus-ingest"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArgusOpenSearchMemoryUnknown
+      - eval_time: 25m
+        alertname: ArgusOpenSearchMemoryUnknown
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: OpenSearch's memory metrics are missing or stale; check its healthcheck and the opensearch-metrics directory
+  - interval: 1m
+    input_series:
+      - series: 'up{job="argus-ingest"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ArgusOpenSearchMemoryUnknown
+        exp_alerts:
+          - exp_labels: { job: argus-ingest }
+            exp_annotations:
+              summary: OpenSearch's memory metrics are missing or stale; check its healthcheck and the opensearch-metrics directory

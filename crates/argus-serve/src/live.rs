@@ -54,10 +54,56 @@ pub(crate) struct FilterQuery {
   pub bytes: usize,
   /// The query compiled for matching; None if it cannot be translated (then it matches nothing).
   compiled: Option<argus_os::eval::LiveQuery>,
+  /// `per_author:`: what this subscription was sent lately.
+  recent: Option<Mutex<RecentAuthors>>,
+}
+
+/// How long a delivered post counts for `per_author:`.
+const PER_AUTHOR_WINDOW: Duration = Duration::from_secs(3600);
+/// Authors kept for `per_author:` in one subscription; past it the count starts again.
+const MAX_RECENT_AUTHORS: usize = 1_000;
+
+/// `per_author:N` of a live subscription: the posts each author had delivered in the last
+/// [`PER_AUTHOR_WINDOW`]. A step that is matched again (its delivery failed) finds its own posts
+/// here and lets them through.
+struct RecentAuthors {
+  most: usize,
+  seen: HashMap<argus_nostr::Pubkey, Vec<(EventId, Instant)>>,
+}
+
+impl RecentAuthors {
+  fn admit(&mut self, author: argus_nostr::Pubkey, id: EventId, now: Instant) -> bool {
+    let fresh = |at: Instant| now.saturating_duration_since(at) < PER_AUTHOR_WINDOW;
+    if self.seen.len() >= MAX_RECENT_AUTHORS && !self.seen.contains_key(&author) {
+      self
+        .seen
+        .retain(|_, posts| posts.iter().any(|(_, at)| fresh(*at)));
+      if self.seen.len() >= MAX_RECENT_AUTHORS {
+        self.seen.clear();
+      }
+    }
+    let posts = self.seen.entry(author).or_default();
+    posts.retain(|(_, at)| fresh(*at));
+    if posts.iter().any(|(seen, _)| *seen == id) {
+      return true;
+    }
+    if posts.len() >= self.most {
+      return false;
+    }
+    posts.push((id, now));
+    true
+  }
 }
 
 impl FilterQuery {
-  pub fn new(query: ParsedQuery, mut wire: Filter, keys: &Keys, evaluated: u64) -> Result<Self> {
+  pub fn new(
+    query: ParsedQuery,
+    mut wire: Filter,
+    keys: &Keys,
+    following: &crate::following::Following,
+    bots: &argus_os::Bots,
+    evaluated: u64,
+  ) -> Result<Self> {
     wire.search = None;
     wire.limit = None;
     if let Some(list) = &mut wire.ids {
@@ -94,18 +140,55 @@ impl FilterQuery {
       .iter()
       .map(|id| (&id.name, &id.domain, keys.get(id)))
       .collect();
-    let encoded =
-      serde_json::to_vec(&(semantic(&query.ast), &wire, named)).expect("query key serializes");
+    // The lists by content: two subscriptions share a cached match only with equal lists.
+    let lists: Vec<_> = crate::following::people(&query, &keys)
+      .into_iter()
+      .filter_map(|people| {
+        let digest = following.get(&people)?.digest();
+        Some((people, digest))
+      })
+      .collect();
+    let following: crate::following::Following = lists
+      .iter()
+      .filter_map(|(people, _)| Some((people.clone(), Arc::clone(following.get(people)?))))
+      .collect();
+    // A relative `since:`/`until:` (grammar 5) means another time for each registration: two
+    // subscriptions share a cached match only when registered in the same second.
+    let at = relative(&query.ast).then_some(evaluated);
+    let encoded = serde_json::to_vec(&(
+      semantic(&query.ast),
+      &wire,
+      named,
+      &lists,
+      at,
+      query.names_feeds,
+    ))
+    .expect("query key serializes");
     let key = Sha256::digest(&encoded).into();
     let values = wire.ids.as_ref().map_or(0, Vec::len)
       + wire.authors.as_ref().map_or(0, Vec::len)
       + wire.kinds.as_ref().map_or(0, Vec::len)
       + wire.tags().map(|(_, values)| values.len()).sum::<usize>();
     // The parsed query (about its canonical form twice), each wire value and the key material.
-    let bytes = query.canonical().len() * 4 + values * 256 + encoded.len() * 2 + 1024;
+    // A follow list is charged to every subscription that holds it, 48 bytes a key, although
+    // subscriptions of one list share its set: an upper bound for the first holder (a set takes
+    // about 54-75 bytes a key with bucket rounding, shared) that over-counts the others, so a hot
+    // list reaches the memory limit early but never past it.
+    let lists_bytes: usize = following.values().map(|set| set.len() * 48).sum();
+    let bytes = query.canonical().len() * 4
+      + values * 256
+      + encoded.len() * 2
+      + lists_bytes
+      + 1024
+      + query.per_author.map_or(0, |most| {
+        MAX_RECENT_AUTHORS * (100 + usize::from(most) * 48)
+      });
     let context = argus_os::Context {
       now: evaluated,
       keys: &keys,
+      following: &following,
+      bots,
+      similar: None,
     };
     // The query was translated when it was registered; a query that cannot be is not live.
     let compiled = argus_os::eval::LiveQuery::new(&query, &wire, &context).ok();
@@ -113,7 +196,28 @@ impl FilterQuery {
       key,
       bytes,
       compiled,
+      recent: query.per_author.map(|most| {
+        Mutex::new(RecentAuthors {
+          most: most.into(),
+          seen: HashMap::new(),
+        })
+      }),
     })
+  }
+
+  /// Those of `hits` that `per_author:` lets through (all without it).
+  fn thin(&self, hits: &[usize], items: &[(Admission, serde_json::Value)]) -> Vec<usize> {
+    let Some(recent) = &self.recent else {
+      return hits.to_vec();
+    };
+    let mut recent = recent.lock().unwrap();
+    let now = Instant::now();
+    let mut kept = hits.to_vec();
+    kept.retain(|&i| {
+      let post = &items[i].0;
+      recent.admit(post.author, post.id, now)
+    });
+    kept
   }
 
   /// Whether the document `document` of event `id` matches, its text leaves answered by `truth`.
@@ -150,6 +254,18 @@ fn semantic(expr: &Expr) -> Option<Semantic<'_>> {
       }
     }
   })
+}
+
+/// Whether `expr` has a relative time (`since:-7d`).
+fn relative(expr: &Expr) -> bool {
+  match &expr.kind {
+    ExprKind::Predicate {
+      predicate: Predicate::Since(time) | Predicate::Until(time),
+    } => time.relative(),
+    ExprKind::Predicate { .. } => false,
+    ExprKind::Not { child } => relative(child),
+    ExprKind::And { children } | ExprKind::Or { children } => children.iter().any(relative),
+  }
 }
 
 pub(crate) struct QuerySet {
@@ -1384,7 +1500,7 @@ impl Step {
       budget.check()?;
       if let Some(cached) = memo.entries.get(&filter.key) {
         metrics.live_cache.with_label_values(&["hit"]).inc();
-        matched.extend(cached.iter().copied());
+        matched.extend(filter.thin(cached, &self.items));
         continue;
       }
       metrics.live_cache.with_label_values(&["miss"]).inc();
@@ -1396,7 +1512,7 @@ impl Step {
           hits.push(i);
         }
       }
-      matched.extend(hits.iter().copied());
+      matched.extend(filter.thin(&hits, &self.items));
       let bytes = 32 + std::mem::size_of::<Vec<usize>>() + hits.capacity() * 8;
       if memo.bytes + bytes <= MATCH_CACHE_BYTES {
         memo.bytes += bytes;
@@ -1422,14 +1538,133 @@ mod tests {
   use crate::test_fixture::event;
 
   fn filter(text: &str, wire: serde_json::Value, evaluated: u64) -> FilterQuery {
+    following_filter(text, wire, evaluated, &crate::following::Following::new())
+  }
+
+  fn following_filter(
+    text: &str,
+    wire: serde_json::Value,
+    evaluated: u64,
+    following: &crate::following::Following,
+  ) -> FilterQuery {
     let wire: Filter = serde_json::from_value(wire).unwrap();
     FilterQuery::new(
       argus_query::parse(text).unwrap(),
       wire,
       &Keys::new(),
+      following,
+      &argus_os::NO_BOTS,
       evaluated,
     )
     .unwrap()
+  }
+
+  /// `following:` matches the authors of the resolved list; the match-cache key tells lists
+  /// apart, so equal text with another list never shares a cached result.
+  #[test]
+  fn following_matches_the_list_and_keys_by_list() {
+    let post = event("雪", 1, 100, &[]);
+    let owner = argus_nostr::Pubkey::from_bytes([9; 32]);
+    let text = format!("following:{}", owner.to_hex());
+    let with = |keys: Vec<argus_nostr::Pubkey>| -> crate::following::Following {
+      [(
+        argus_os::People::Follows(owner),
+        Arc::new(argus_os::PubkeySet::new(keys)),
+      )]
+      .into_iter()
+      .collect()
+    };
+    let follows = with(vec![post.pubkey]);
+    let other = with(vec![argus_nostr::Pubkey::from_bytes([8; 32])]);
+    let a = following_filter(&text, serde_json::json!({}), 200, &follows);
+    let b = following_filter(&text, serde_json::json!({}), 200, &other);
+    let a2 = following_filter(&text, serde_json::json!({}), 300, &with(vec![post.pubkey]));
+    assert_ne!(a.key, b.key);
+    assert_eq!(a.key, a2.key);
+    let document = argus_os::match_document(&post, 1).unwrap();
+    let truth = LeafTruth::new();
+    assert!(a.matches(&post.id, &document, &truth));
+    assert!(!b.matches(&post.id, &document, &truth));
+    // An unknown list (empty set) matches nothing.
+    let none = following_filter(&text, serde_json::json!({}), 200, &with(vec![]));
+    assert!(!none.matches(&post.id, &document, &truth));
+  }
+
+  /// Grammar 5 in live: a relative time is fixed at registration (and keys the cache by it),
+  /// `is:reply` and `thread:` are evaluated on the document, a proximity quote is its own leaf.
+  #[test]
+  fn per_author_counts_within_an_hour_and_forgives_a_retry() {
+    let id = |n: u8| EventId::from_bytes([n; 32]);
+    let author = |n: u16| {
+      let mut key = [0; 32];
+      key[..2].copy_from_slice(&n.to_be_bytes());
+      argus_nostr::Pubkey::from_bytes(key)
+    };
+    let mut recent = RecentAuthors {
+      most: 2,
+      seen: HashMap::new(),
+    };
+    let start = Instant::now();
+    assert!(recent.admit(author(1), id(1), start));
+    assert!(recent.admit(author(1), id(2), start));
+    assert!(!recent.admit(author(1), id(3), start));
+    // the step is matched again
+    assert!(recent.admit(author(1), id(2), start));
+    assert!(recent.admit(author(2), id(3), start));
+    assert!(recent.admit(author(1), id(4), start + PER_AUTHOR_WINDOW));
+    for n in 0..3_000 {
+      assert!(recent.admit(author(1_000 + n), id(9), start));
+      assert!(recent.seen.len() <= MAX_RECENT_AUTHORS);
+    }
+  }
+
+  #[test]
+  fn grammar_5_predicates_live() {
+    let root = event("根", 1, 100_000, &[]);
+    let root_hex = root.id.to_hex();
+    let reply = event("返信", 1, 101_000, &[&["e", &root_hex, "", "root"]]);
+    let plain = event("ただの投稿", 1, 101_000, &[]);
+    let truth = LeafTruth::new();
+    let doc = |event: &argus_nostr::Event| argus_os::match_document(event, 1).unwrap();
+    // registered at 101_500: since:-1h is created_at >= 97_900, until:-10m is <= 100_900
+    let since = filter("since:-1h", serde_json::json!({}), 101_500);
+    assert!(since.matches(&reply.id, &doc(&reply), &truth));
+    let until = filter("until:-10m", serde_json::json!({}), 101_500);
+    assert!(until.matches(&root.id, &doc(&root), &truth));
+    assert!(!until.matches(&reply.id, &doc(&reply), &truth));
+    // the same text registered at another second has another key; a fixed date does not
+    assert_ne!(
+      until.key,
+      filter("until:-10m", serde_json::json!({}), 101_501).key
+    );
+    assert_eq!(
+      filter("until:2026-01-01", serde_json::json!({}), 1).key,
+      filter("until:2026-01-01", serde_json::json!({}), 2).key
+    );
+    let is_reply = filter("is:reply", serde_json::json!({}), 101_500);
+    assert!(is_reply.matches(&reply.id, &doc(&reply), &truth));
+    assert!(!is_reply.matches(&plain.id, &doc(&plain), &truth));
+    let not_reply = filter("-is:reply kind:1", serde_json::json!({}), 101_500);
+    assert!(!not_reply.matches(&reply.id, &doc(&reply), &truth));
+    assert!(not_reply.matches(&plain.id, &doc(&plain), &truth));
+    let thread = filter(
+      &format!("thread:{root_hex}"),
+      serde_json::json!({}),
+      101_500,
+    );
+    assert!(thread.matches(&root.id, &doc(&root), &truth));
+    assert!(thread.matches(&reply.id, &doc(&reply), &truth));
+    assert!(!thread.matches(&plain.id, &doc(&plain), &truth));
+    // `"A B"~2` is answered by its own percolator leaf, not by the quote's
+    let near = filter("\"ただ 投稿\"~2", serde_json::json!({}), 101_500);
+    let mut truth = LeafTruth::new();
+    truth.insert(argus_os::leaf_id("ただ 投稿"), [plain.id].into());
+    assert!(!near.matches(&plain.id, &doc(&plain), &truth));
+    truth.insert(
+      argus_os::leaf_id_near("ただ 投稿", Some(2)),
+      [plain.id].into(),
+    );
+    assert!(near.matches(&plain.id, &doc(&plain), &truth));
   }
 
   #[test]
@@ -1499,18 +1734,24 @@ mod tests {
       event("雪 cats", 1, 100, &[&["t", "cats"]]),
       event("雪 dogs", 1, 100, &[]),
       event("rain", 1, 100, &[&["t", "cats"]]),
+      event(
+        "The weather is lovely today and we are going for a long walk in the park.",
+        1,
+        100,
+        &[],
+      ),
     ];
     let step = StepWork {
       documents: events
         .iter()
-        .zip([1, 2, 3])
+        .zip([1, 2, 3, 4])
         .map(|(event, origin_seq)| argus_os::FeedDoc {
           origin_seq,
           event: event.clone(),
         })
         .collect(),
       start: 0,
-      end: 3,
+      end: 4,
       limit: 256,
       raw_limit: MAX_PREPARATION_BYTES,
       now: 200,
@@ -1554,6 +1795,14 @@ mod tests {
           200,
         )]),
       ),
+      (
+        5,
+        plan(vec![filter(
+          "language:en",
+          serde_json::json!({"search": "language:en"}),
+          200,
+        )]),
+      ),
     ];
     let matched = step.match_batch(&jobs, budget, &Metrics::new().unwrap(), |_| {});
     let ids = |n: usize| -> Vec<EventId> {
@@ -1569,5 +1818,7 @@ mod tests {
     assert_eq!(ids(1), vec![events[0].id, events[1].id, events[2].id]);
     assert_eq!(ids(2), vec![events[1].id]);
     assert_eq!(ids(3), Vec::<EventId>::new());
+    // Attribute-only: the detected language of the document.
+    assert_eq!(ids(4), vec![events[3].id]);
   }
 }

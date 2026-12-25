@@ -13,6 +13,12 @@ export const ALLOWED_HOSTS = new Set(['localhost', '127.0.0.1', 'www.w3.org']);
  * of every request), allowed only in the JS literals of the one file that builds such links.
  */
 export const LINK_ONLY = { file: 'src/lib/content.ts', hosts: new Set(['njump.me']) };
+/**
+ * The public API document (one per language) shown on the API page names the service's own public host in its
+ * examples (curl, wss). It is rendered as text (lib/markdown.ts makes no images and fetches
+ * nothing), so the host is allowed in those files only.
+ */
+export const DOC_TEXT = { files: ['src/public-api.md', 'src/public-api.en.md'], hosts: new Set(['search.yabu.me']) };
 
 const REGEX_PRECEDERS = new Set([
   '(',
@@ -266,7 +272,7 @@ export function scanSource(rel, text) {
   } else {
     literals = stringLiterals(text);
   }
-  const also = rel === LINK_ONLY.file ? LINK_ONLY.hosts : undefined;
+  const also = rel === LINK_ONLY.file ? LINK_ONLY.hosts : DOC_TEXT.files.includes(rel) ? DOC_TEXT.hosts : undefined;
   for (const literal of literals) {
     for (const url of externalHosts(literal, also)) problems.push(`${rel}: external origin literal ${url}`);
   }

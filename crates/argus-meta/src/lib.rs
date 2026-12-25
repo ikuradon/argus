@@ -14,6 +14,10 @@
 //!   an index: kept in step by every write of `exclusion` and `source_receipt` (one function for
 //!   every lane), built by `meta-migrate`, and checked against both tables by the full check.
 //!
+//! * `vanished`: pubkey -> cutoff (`created_at` of its latest honoured request to vanish, NIP-62) and
+//!   whether the rows that name that pubkey were dropped since. Written first by the first such
+//!   request, so a file without one has no such table and an earlier release reads it as before.
+//!
 //! The kind 5 events themselves are not stored. Every other table keeps its schema 1 form.
 
 mod cache;
@@ -56,6 +60,7 @@ const K5_SEEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("k5_seen");
 const K5_HISTORY: TableDefinition<u16, &[u8]> = TableDefinition::new("k5_history");
 const SOURCE_NO: TableDefinition<&str, u16> = TableDefinition::new("source_no");
 const EXCL_SEEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("excl_seen");
+const VANISHED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vanished");
 const REPLACEMENT: JsonTable<Address, Replacement> = JsonTable::new("replacement");
 const POSITION: JsonTable<SourceId, SourcePosition> = JsonTable::new("source_position");
 const EXCLUSION: JsonTable<EventId, Exclusion> = JsonTable::new("exclusion");
@@ -460,7 +465,9 @@ impl MetaDb {
     for table in JSON_TABLES {
       tx.open_table(table)?;
     }
-    Snapshot(tx).verify_exclusion_index()
+    let snapshot = Snapshot(tx);
+    snapshot.vanished()?;
+    snapshot.verify_exclusion_index()
   }
 
   pub fn read(&self) -> Result<Snapshot, Error> {
@@ -566,6 +573,107 @@ impl MetaDb {
     tx.commit()?;
     Ok(true)
   }
+
+  /// Drop the rows that name an author who vanished and are not needed any more: tombstones and
+  /// replacement winners up to the cutoff (the cutoff itself refuses those events now). The
+  /// tables are keyed by target, so this reads both once, for every request since the last run.
+  /// Not journaled: a restore finds the cutoffs in the export and does it again. `Ok(None)` means
+  /// `stop` asked to give up and nothing was dropped.
+  pub fn purge_vanished(&self, stop: &dyn Fn() -> bool) -> Result<Option<u64>, Error> {
+    let snapshot = self.read()?;
+    let due: BTreeMap<Pubkey, u64> = snapshot
+      .vanished()?
+      .into_iter()
+      .filter(|(_, (_, purged))| !purged)
+      .map(|(pubkey, (cutoff, _))| (pubkey, cutoff))
+      .collect();
+    if due.is_empty() {
+      return Ok(Some(0));
+    }
+    let covers = |pubkey: &Pubkey, at: u64| due.get(pubkey).is_some_and(|cutoff| at <= *cutoff);
+    let mut rows = 0usize;
+    let mut stopped = || {
+      rows += 1;
+      (rows - 1).is_multiple_of(STOP_POLL_ROWS) && stop()
+    };
+    let (mut ids, mut addresses, mut winners) = (Vec::new(), Vec::new(), Vec::new());
+    for row in snapshot.id_tombstones()? {
+      if stopped() {
+        return Ok(None);
+      }
+      let (id, signer, cutoff) = row?;
+      // A target may be dated a little after its deletion, and then the cutoff does not keep it out.
+      if covers(
+        &signer,
+        cutoff.saturating_add(argus_proto::FUTURE_TOLERANCE_SECONDS),
+      ) {
+        ids.push(id_key(id, signer));
+      }
+    }
+    for row in snapshot.address_tombstones()? {
+      if stopped() {
+        return Ok(None);
+      }
+      let (address, cutoff) = row?;
+      if covers(&address.pubkey(), cutoff) {
+        addresses.push(address_key(&address));
+      }
+    }
+    for row in REPLACEMENT.scan(&snapshot.0)? {
+      if stopped() {
+        return Ok(None);
+      }
+      let (address, winner) = row?;
+      if covers(&address.pubkey(), winner.created_at) {
+        winners.push(address);
+      }
+    }
+    drop(snapshot);
+    let dropped = (ids.len() + addresses.len() + winners.len()) as u64;
+    let mut tx = self.0.begin_write()?;
+    tx.set_durability(Durability::Immediate)?;
+    {
+      let mut table = tx.open_table(TOMB_ID)?;
+      for key in ids {
+        table.remove(key.as_slice())?;
+      }
+      let mut table = tx.open_table(TOMB_ADDR)?;
+      for key in addresses {
+        table.remove(key.as_slice())?;
+      }
+      let mut table = tx.open_table(VANISHED)?;
+      for (pubkey, cutoff) in due {
+        table.insert(
+          pubkey.as_bytes().as_slice(),
+          encode_vanished(cutoff, true).as_slice(),
+        )?;
+      }
+    }
+    for address in winners {
+      REPLACEMENT.set(&tx, &address, None)?;
+    }
+    tx.commit()?;
+    Ok(Some(dropped))
+  }
+}
+
+/// A `vanished` row: the cutoff (8) and whether [`MetaDb::purge_vanished`] ran for it (1).
+fn encode_vanished(cutoff: u64, purged: bool) -> [u8; 9] {
+  let mut value = [0; 9];
+  value[..8].copy_from_slice(&cutoff.to_be_bytes());
+  value[8] = u8::from(purged);
+  value
+}
+
+fn decode_vanished(value: &[u8]) -> Result<(u64, bool), Error> {
+  let value: &[u8; 9] = value.try_into().map_err(|_| Error::Encoding)?;
+  if value[8] > 1 {
+    return Err(Error::Encoding);
+  }
+  Ok((
+    u64::from_be_bytes(value[..8].try_into().expect("8 bytes")),
+    value[8] == 1,
+  ))
 }
 
 fn create_tables(tx: &WriteTransaction) -> Result<(), Error> {
@@ -788,7 +896,20 @@ impl<'tx> Apply<'tx> {
         }
       }
       MetaOp::DeniedAuthor { id, author } => DENIED_AUTHOR.set(self.tx, id, Some(author))?,
-      MetaOp::Spool { .. } => (),
+      MetaOp::Vanish { pubkey, created_at } => {
+        let mut table = self.tx.open_table(VANISHED)?;
+        let old = table
+          .get(pubkey.as_bytes().as_slice())?
+          .map(|value| decode_vanished(value.value()))
+          .transpose()?;
+        if old.is_none_or(|(cutoff, _)| *created_at > cutoff) {
+          table.insert(
+            pubkey.as_bytes().as_slice(),
+            encode_vanished(*created_at, false).as_slice(),
+          )?;
+        }
+      }
+      MetaOp::Spool { .. } | MetaOp::ScoreSpool { .. } => (),
       MetaOp::Invalid {
         id,
         source,
@@ -979,7 +1100,25 @@ impl Snapshot {
     DENIED_AUTHOR.scan(&self.0)
   }
 
-  /// The rows a restore needs: tombstones, the kind 5 IDs of each source, replacement winners and
+  /// Every author who vanished, with the cutoff and whether the rows naming it were purged since.
+  /// Empty for a file that never recorded one.
+  pub fn vanished(&self) -> Result<BTreeMap<Pubkey, (u64, bool)>, Error> {
+    let table = match self.0.open_table(VANISHED) {
+      Ok(table) => table,
+      Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+      Err(error) => return Err(error.into()),
+    };
+    table
+      .range::<&[u8]>(..)?
+      .map(|row| {
+        let (key, value) = row?;
+        let key: [u8; 32] = key.value().try_into().map_err(|_| Error::Encoding)?;
+        Ok((Pubkey::from_bytes(key), decode_vanished(value.value())?))
+      })
+      .collect()
+  }
+
+  /// The rows a restore needs: requests to vanish, tombstones, the kind 5 IDs of each source, replacement winners and
   /// irreversible exclusions. Receipts, removals and the history state are not exported.
   pub fn export(&self, write: impl FnMut(MetaOp) -> std::io::Result<()>) -> Result<(), Error> {
     self.export_until(&|| false, write)?;
@@ -998,6 +1137,12 @@ impl Snapshot {
       rows += 1;
       (rows - 1).is_multiple_of(STOP_POLL_ROWS) && stop()
     };
+    for (pubkey, (created_at, _)) in self.vanished()? {
+      if stopped() {
+        return Ok(false);
+      }
+      write(MetaOp::Vanish { pubkey, created_at })?;
+    }
     for entry in self.id_tombstones()? {
       if stopped() {
         return Ok(false);

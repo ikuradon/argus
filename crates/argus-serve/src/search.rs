@@ -107,6 +107,7 @@ pub(crate) struct Delivery {
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
   pub id: EventId,
+  pub author: Pubkey,
   pub origin: u64,
   pub event: Arc<Delivery>,
 }
@@ -115,6 +116,7 @@ impl Admission {
   pub fn new(event: &Event, origin: u64) -> Result<Self> {
     Ok(Self {
       id: event.id,
+      author: event.pubkey,
       origin,
       event: Arc::new(Delivery {
         json: serde_json::to_string(event).map_err(|_| Failure::UNAVAILABLE)?,
@@ -138,12 +140,45 @@ impl Hash for Admission {
   }
 }
 
-/// Whether `event` may be shown at `now`: an indexed kind, not expired (NIP-40).
+/// `per_author:N` (grammar 7): lets the first N posts of each author of one answer through.
+#[derive(Default)]
+pub(crate) struct PerAuthor {
+  most: Option<u8>,
+  seen: std::collections::HashMap<Pubkey, u8>,
+  /// Posts left out.
+  pub thinned: usize,
+}
+
+impl PerAuthor {
+  pub fn new(most: Option<u8>) -> Self {
+    Self {
+      most,
+      ..Self::default()
+    }
+  }
+
+  /// Whether one more post of `author` is within the limit; it is then counted.
+  pub fn admit(&mut self, author: Pubkey) -> bool {
+    let Some(most) = self.most else { return true };
+    let seen = self.seen.entry(author).or_default();
+    let admitted = *seen < most;
+    *seen += u8::from(admitted);
+    self.thinned += usize::from(!admitted);
+    admitted
+  }
+}
+
+/// Whether `event` may be shown at `now`: an indexed kind other than a list of
+/// people ([`argus_os::HIDDEN_KINDS`]), not expired (NIP-40).
 pub(crate) fn visible(event: &Event, now: u64) -> bool {
   public_kind(event.kind) && argus_rules::expiration(event).is_none_or(|at| at > now)
 }
 
 fn public_kind(kind: u16) -> bool {
+  // Indexed for `following:` and `in:` only; the search excludes it, so this is a second line.
+  if argus_os::HIDDEN_KINDS.contains(&kind) {
+    return false;
+  }
   if argus_rules::is_indexed_kind(kind) {
     return true;
   }

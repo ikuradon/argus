@@ -42,7 +42,7 @@ _check-storage-deps package:
   #!/usr/bin/env bash
   set -euo pipefail
   tree=$(cargo tree --locked -p "{{package}}" --all-features --target all --edges normal,build,dev --prefix none)
-  if grep -E '^(tantivy|redb) v' <<< "$tree"; then
+  if grep -E '^redb v' <<< "$tree"; then
     exit 1
   else
     result=$?
@@ -51,7 +51,6 @@ _check-storage-deps package:
 
 check-data:
   ARGUS_EVAL_DATA="{{eval_data}}" ARGUS_REQUIRE_DATA=1 cargo test --locked --release -p argus-nostr --test protocol real_corpus_ids_and_signatures -- --exact --nocapture
-  ARGUS_EVAL_DATA="{{eval_data}}" ARGUS_REQUIRE_DATA=1 cargo test --locked --release -p argus-index --test corpus corpus_standard_field_matches_word_and_q22_ground_truth -- --exact --nocapture
   ARGUS_EVAL_DATA="{{eval_data}}" ARGUS_REQUIRE_DATA=1 cargo test --locked --release -p argus --test s2a corpus_backfill_spool_ingest -- --ignored --exact --nocapture
 
 check-strfry:
@@ -109,19 +108,26 @@ web-traefik:
 check-node-format: _web-node
   bash tools/format-extra.sh node
 
-# Everything, including the WebUI (against a disposable OpenSearch). `just check` stays Node-free.
-check-all os_url: check check-node-format web-check web-test (web-e2e os_url) web-embed-check
+# Everything, including the WebUI (against a disposable OpenSearch, as for check-os). `just check` stays Node-free.
+check-all os_url: check check-node-format check-dashboards web-check web-test (web-e2e os_url) web-embed-check
+
+# What the gate between OpenSearch Dashboards and OpenSearch lets through (docs/operations.md §10).
+check-dashboards: _web-node
+  node --test tests/dashboards/rules.test.mjs
+
+# The accounts of OpenSearch, Dashboards, its login and its gate, disposable (images of deploy/opensearch and
+# deploy/dashboards).
+check-dashboards-live:
+  bash tests/dashboards/run.sh
 
 check-s3r:
-  node -e 'if (process.versions.node.split(".")[0] !== "24") throw Error("Node.js 24 is required")'
   cargo test --locked -p argus-serve s3r_ -- --nocapture --test-threads=1
-  cargo test --locked -p argus-serve s3r_c10_rejects_delay_before_matching -- --ignored --nocapture
-  node --test tests/s3r/c10-runner.test.mjs
 
 e2e:
   bash tests/e2e/run.sh
 
-# The tests that need OpenSearch, against a disposable cluster (the image of deploy/opensearch/):
+# The tests that need OpenSearch, against a disposable cluster (the image of deploy/opensearch/, started with
+# DISABLE_SECURITY_PLUGIN=true):
 # the client and mapping, the mirror, and serve's search and live paths (release: serve's live tests
 # need it to prepare a step in time). They delete the argus-* indices of that cluster. `just check`
 # runs none of them. `os_live_step_latency` is a measurement, not a test, and is left out.

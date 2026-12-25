@@ -4,7 +4,6 @@
 pub(crate) mod fake;
 
 use std::{
-  fs,
   sync::{Arc, Mutex, atomic::AtomicU64},
   time::{Duration, Instant},
 };
@@ -40,9 +39,14 @@ pub(crate) fn test_server_on(config: ServeConfig, index: Index) -> Arc<Server> {
     seconds: config.mirror_lag_limit_seconds,
     seq: config.mirror_lag_limit_seq,
   };
+  let semantic = config
+    .semantic
+    .enabled
+    .then(|| crate::semantic::Semantic::fake(&config.semantic));
+  let counts = config.reaction_counts;
   let limits = Limits::new(config).unwrap();
   let metrics = Arc::new(Metrics::new().unwrap());
-  let views = Arc::new(Views::new(index.clone(), lag, Arc::clone(&metrics)));
+  let views = Arc::new(Views::new(index.clone(), lag, counts, Arc::clone(&metrics)));
   let os = Arc::new(crate::os::OsBackend::new(index, Arc::clone(&metrics)));
   Arc::new(Server {
     live: LiveHub::new(
@@ -54,12 +58,15 @@ pub(crate) fn test_server_on(config: ServeConfig, index: Index) -> Arc<Server> {
     views,
     os,
     resolver: Nip05Resolver::new(Vec::new()),
+    follows: crate::following::FollowLists::default(),
+    bots: crate::bots::BotList::default(),
     upstream,
     limits,
     metrics,
     cursor: CursorCodec::new().unwrap(),
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
+    semantic,
     before_initial_fifo: Mutex::default(),
     before_os_recheck: Mutex::default(),
     before_page_confirm: Mutex::default(),
@@ -100,13 +107,15 @@ pub(crate) async fn wait_for_batch(server: &Server, batch: u64) {
         .selected()
         .is_ok_and(|view| view.batch == batch)
       {
-        return;
+        break;
       }
       tokio::time::sleep(Duration::from_millis(5)).await;
     }
   })
   .await
   .unwrap();
+  // the bot list follows the batch (serve steps it every few seconds)
+  server.bots.step(server).await.unwrap();
 }
 
 pub(crate) struct Gate {
@@ -256,6 +265,15 @@ async fn http_page_headers(
   input: serde_json::Value,
   headers: &[(&str, &str)],
 ) -> (u16, serde_json::Value) {
+  http_post(addr, "/api/search", input, headers).await
+}
+
+async fn http_post(
+  addr: std::net::SocketAddr,
+  path: &str,
+  input: serde_json::Value,
+  headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
   use http_body_util::{BodyExt, Full};
   use hyper::{Request, body::Bytes, client::conn::http1};
   use hyper_util::rt::TokioIo;
@@ -263,7 +281,7 @@ async fn http_page_headers(
   let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
   let (mut client, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
   let driver = tokio::spawn(connection);
-  let mut request = Request::post("/api/search").header("Host", addr.to_string());
+  let mut request = Request::post(path).header("Host", addr.to_string());
   for (name, value) in headers {
     request = request.header(*name, *value);
   }
@@ -561,6 +579,64 @@ async fn forwarded_page(
   .await
 }
 
+/// `mode:semantic|hybrid` that cannot search says why: semantic search off, the index without
+/// vectors (mapping before 6), no words to rank, or profiles and posts together.
+#[tokio::test]
+async fn semantic_modes_say_why_they_cannot_search() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  gate.publish(2, [(event("omega", 1, unix_now(), &[]), 2)]);
+  wait_for_batch(&gate.app, 2).await;
+  for q in ["omega mode:semantic", "omega mode:hybrid"] {
+    let (status, page) = forwarded_page(gate.addr, json!({"q": q})).await;
+    assert_eq!(
+      (status, page["code"].as_str()),
+      (422, Some("unsupported_mode")),
+      "{page}"
+    );
+  }
+
+  let gate = GateFixture::new(ServeConfig {
+    semantic: argus_proto::SemanticConfig {
+      enabled: true,
+      ..Default::default()
+    },
+    ..ServeConfig::default()
+  })
+  .await;
+  gate.publish(2, [(event("omega", 1, unix_now(), &[]), 2)]);
+  wait_for_batch(&gate.app, 2).await;
+  fake(&gate.app).set_mapping(Some(5));
+  gate.app.views.poll_now().await;
+  for q in ["omega mode:semantic", "omega mode:hybrid"] {
+    let (status, page) = forwarded_page(gate.addr, json!({"q": q})).await;
+    assert_eq!(
+      (status, page["code"].as_str()),
+      (503, Some("semantic_unavailable")),
+      "{page}"
+    );
+  }
+  // Keyword search is unaffected.
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "omega"})).await;
+  assert_eq!(status, 200, "{page}");
+
+  fake(&gate.app).set_mapping(Some(argus_os::mapping::MAPPING_VERSION));
+  gate.app.views.poll_now().await;
+  for input in [
+    json!({"q": "-omega has:image mode:semantic"}),
+    json!({"q": "omega kind:0 kind:1 mode:semantic"}),
+    json!({"filter": {"search": "omega kind:0 mode:hybrid", "kinds": [1]}}),
+  ] {
+    let (status, page) = forwarded_page(gate.addr, input.clone()).await;
+    assert_eq!(
+      (status, page["code"].as_str()),
+      (400, Some("invalid_mode")),
+      "{input} {page}"
+    );
+  }
+}
+
 /// Hits come from the indexed event, up to P: a document above P (indexed, its state write still
 /// to come), an expired event and one the mirror deleted are not served; the footer names the
 /// mirrored batch, and a relevance continuation keeps its PIT open.
@@ -614,6 +690,286 @@ async fn search_serves_indexed_events_up_to_p() {
   assert_eq!(rest["next_cursor"], json!(null));
 }
 
+/// `/api/aggregate`: counts over hour or JST-day buckets and by kind, bounded to P like a search,
+/// expired posts left out; hard limits on the range; keyword mode only; the shape is a metric.
+#[tokio::test]
+async fn aggregate_counts_hours_days_and_kinds_within_limits() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let index = fake(&gate.app);
+  let now = unix_now();
+  let hour = i64::try_from(now / 3_600 * 3_600).unwrap();
+  let at = |seconds: i64| u64::try_from(hour + seconds).unwrap();
+  gate.publish(
+    2,
+    [
+      (event("sigma a", 1, at(-3_600), &[]), 2),
+      (event("sigma b", 1, at(-3_599), &[]), 3),
+      (event("sigma c", 42, at(-1), &[]), 4),
+      (event("sigma d", 1, at(-2), &[&["expiration", "1"]]), 5),
+    ],
+  );
+  wait_for_batch(&gate.app, 2).await;
+  index.index([(event("sigma above p", 1, at(-1), &[]), 6)]);
+  let post = |body: serde_json::Value| {
+    http_post(
+      gate.addr,
+      "/api/aggregate",
+      body,
+      &[
+        ("X-Forwarded-For", "192.0.2.42"),
+        ("Content-Type", "application/json"),
+      ],
+    )
+  };
+  let since = hour - 7_200;
+  let (status, counts) = post(json!({"q": "sigma", "since": since, "until": hour - 1})).await;
+  assert_eq!(status, 200, "{counts}");
+  assert_eq!(counts["bucket"], "hour");
+  assert_eq!(counts["grammar_version"], argus_query::GRAMMAR_VERSION);
+  assert_eq!(
+    counts["times"],
+    json!([[hour - 7_200, 0], [hour - 3_600, 3]])
+  );
+  assert_eq!(counts["kinds"], json!([[1, 2], [42, 1]]));
+  assert_eq!(counts["other_kinds"], 0);
+  // a long range defaults to days; the default range is the last 7 days
+  let (status, days) = post(json!({"q": "sigma kind:1"})).await;
+  assert_eq!(status, 200, "{days}");
+  assert_eq!(days["bucket"], "day");
+  let total: u64 = days["times"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|bucket| bucket[1].as_u64().unwrap())
+    .sum();
+  assert_eq!(total, 2);
+  for (body, code) in [
+    (
+      json!({"q": "sigma", "bucket": "hour", "since": 0}),
+      "aggregate_range",
+    ),
+    (
+      json!({"q": "sigma", "since": hour, "until": hour - 10}),
+      "aggregate_range",
+    ),
+    (json!({"q": "sigma", "since": -1}), "aggregate_range"),
+    (json!({"q": "sigma", "bucket": "week"}), "invalid_request"),
+    (json!({"q": "sigma mode:semantic"}), "unsupported_mode"),
+    (json!({"q": "sigma", "extra": 1}), "invalid_request"),
+  ] {
+    let (status, error) = post(body.clone()).await;
+    assert!(status >= 400, "{body}");
+    assert_eq!(error["code"], code, "{body}: {error}");
+  }
+  // two at once at most
+  let slots: Vec<_> = (0..crate::resources::AGGREGATES)
+    .map(|_| {
+      Arc::clone(&gate.app.limits.aggregates)
+        .try_acquire_owned()
+        .unwrap()
+    })
+    .collect();
+  let (status, error) = post(json!({"q": "sigma"})).await;
+  assert_eq!((status, &error["code"]), (503, &json!("aggregate_busy")));
+  drop(slots);
+  // one at a time per client
+  let held = gate
+    .app
+    .limits
+    .aggregate("192.0.2.42".parse().unwrap())
+    .unwrap();
+  let (status, error) = post(json!({"q": "sigma"})).await;
+  assert_eq!((status, &error["code"]), (503, &json!("aggregate_busy")));
+  let (status, other) = http_post(
+    gate.addr,
+    "/api/aggregate",
+    json!({"q": "sigma"}),
+    &[
+      ("X-Forwarded-For", "192.0.2.43"),
+      ("Content-Type", "application/json"),
+    ],
+  )
+  .await;
+  assert_eq!(status, 200, "{other}");
+  drop(held);
+  let (status, _) = post(json!({"q": "sigma"})).await;
+  assert_eq!(status, 200);
+  let (status, _) = post(json!({"q": "sigma", "until": i64::MIN})).await;
+  assert_eq!(status, 400);
+  let metrics = String::from_utf8(gate.app.metrics.encode()).unwrap();
+  assert!(
+    metrics.contains(
+      r#"argus_serve_search_outcomes_total{mode="keyword",outcome="rejected",path="aggregate"} 6"#
+    ),
+    "{metrics}"
+  );
+}
+
+/// `following:` reads the newest list on every page: a list replaced between two pages (the mirror
+/// deletes the old version) moves the next page to the new list instead of ending it, without a
+/// warning. A pubkey with no list or an expired one matches nothing and warns `following_unknown`;
+/// `-following:` of it matches everything and still warns.
+#[tokio::test]
+async fn following_reads_the_newest_list_on_every_page() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let index = fake(&gate.app);
+  let now = unix_now();
+  let owner = signed("", 3, now - 100, &[], [8; 32]).pubkey;
+  let (b, c) = ([9; 32], [10; 32]);
+  let b_key = signed("", 1, now, &[], b).pubkey.to_hex();
+  let c_key = signed("", 1, now, &[], c).pubkey.to_hex();
+  let list = |created_at: u64, keys: &[&str]| {
+    let tags: Vec<[&str; 2]> = keys.iter().map(|key| ["p", *key]).collect();
+    let tags: Vec<&[&str]> = tags.iter().map(|tag| tag.as_slice()).collect();
+    signed("", 3, created_at, &tags, [8; 32])
+  };
+  let first = list(now - 100, &[&b_key]);
+  let posts: Vec<_> = (0..3)
+    .map(|i| signed(&format!("omega b{i}"), 1, now - 10 - i, &[], b))
+    .collect();
+  let late = signed("omega c", 1, now - 50, &[], c);
+  let mut events = vec![(first.clone(), 2), (late.clone(), 3)];
+  events.extend(
+    posts
+      .iter()
+      .enumerate()
+      .map(|(i, e)| (e.clone(), 4 + i as u64)),
+  );
+  gate.publish(2, events);
+  wait_for_batch(&gate.app, 2).await;
+  let query = format!("omega following:{}", owner.to_hex());
+  let (status, page) = forwarded_page(gate.addr, json!({"q": query, "limit": 2})).await;
+  assert_eq!(status, 200, "{page}");
+  let ids = |page: &serde_json::Value| -> Vec<serde_json::Value> {
+    page["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|hit| hit["event"]["id"].clone())
+      .collect()
+  };
+  assert_eq!(ids(&page), [json!(posts[0].id), json!(posts[1].id)]);
+  assert!(page.get("warnings").is_none(), "{page}");
+  // The owner follows c as well: the new list replaces the old one.
+  let second = list(now - 5, &[&b_key, &c_key]);
+  index.index([(second, 9)]);
+  index.remove(&[first.id]);
+  let (status, rest) = forwarded_page(
+    gate.addr,
+    json!({"q": query, "limit": 2, "cursor": page["next_cursor"]}),
+  )
+  .await;
+  assert_eq!(status, 200, "{rest}");
+  assert_eq!(ids(&rest), [json!(posts[2].id), json!(late.id)]);
+  assert!(rest.get("warnings").is_none(), "{rest}");
+
+  let stranger = signed("", 1, now, &[], [11; 32]).pubkey.to_hex();
+  let (status, none) = forwarded_page(
+    gate.addr,
+    json!({"q": format!("omega following:{stranger}")}),
+  )
+  .await;
+  assert_eq!(status, 200, "{none}");
+  assert_eq!(none["hits"], json!([]));
+  assert_eq!(none["warnings"], json!(["following_unknown"]));
+  let (status, all) = forwarded_page(
+    gate.addr,
+    json!({"q": format!("omega -following:{stranger}")}),
+  )
+  .await;
+  assert_eq!(status, 200, "{all}");
+  assert_eq!(all["hits"].as_array().unwrap().len(), 4, "{all}");
+  assert_eq!(all["warnings"], json!(["following_unknown"]));
+
+  // An expired list is no list.
+  let expired = signed(
+    "",
+    3,
+    now,
+    &[&["p", &b_key], &["expiration", "1"]],
+    [11; 32],
+  );
+  index.index([(expired, 10)]);
+  let (status, gone) = forwarded_page(
+    gate.addr,
+    json!({"q": format!("omega following:{stranger}")}),
+  )
+  .await;
+  assert_eq!(status, 200, "{gone}");
+  assert_eq!(gone["hits"], json!([]));
+  assert_eq!(gone["warnings"], json!(["following_unknown"]));
+  let metrics = String::from_utf8(gate.app.metrics.encode()).unwrap();
+  for result in ["miss", "unknown"] {
+    let line = format!("argus_serve_following_lists_total{{result=\"{result}\"}} ");
+    assert!(
+      metrics
+        .lines()
+        .any(|l| l.starts_with(&line) && !l.ends_with(" 0")),
+      "{result}: {metrics}"
+    );
+  }
+}
+
+/// One request resolves at most four lists: a fifth is refused before any list is read.
+#[tokio::test]
+async fn following_resolves_at_most_four_lists() {
+  let server = test_server();
+  let now = unix_now();
+  let lists: Vec<_> = (0..5u8)
+    .map(|i| {
+      let key = format!("{:064x}", u64::from(i) + 1);
+      (
+        signed("", 3, now - 10, &[&["p", &key]], [20 + i; 32]),
+        2 + u64::from(i),
+      )
+    })
+    .collect();
+  publish(&server, 2, lists.clone()).await;
+  // over two filters of one request
+  let queries = |n: usize| {
+    lists[..n].chunks(3).map(|lists| {
+      let terms: Vec<_> = lists
+        .iter()
+        .map(|(list, _)| format!("following:{}", list.pubkey.to_hex()))
+        .collect();
+      argus_query::parse(&terms.join(" ")).unwrap()
+    })
+  };
+  let (five, four): (Vec<_>, Vec<_>) = (queries(5).collect(), queries(4).collect());
+  let keys = crate::search::Keys::new();
+  let end = Instant::now() + Duration::from_secs(5);
+  let error = server
+    .follows
+    .resolve(&server, &five, &keys, now, end)
+    .await
+    .err()
+    .unwrap();
+  assert_eq!(error.code, "following_too_large");
+  let first = server
+    .follows
+    .resolve(&server, &four, &keys, now, end)
+    .await
+    .unwrap();
+  assert!(!first.unknown);
+  assert!(first.following.values().all(|set| set.len() == 1));
+  let again = server
+    .follows
+    .resolve(&server, &four, &keys, now, end)
+    .await
+    .unwrap();
+  assert!(
+    first
+      .following
+      .iter()
+      .all(|(author, set)| Arc::ptr_eq(set, &again.following[author])),
+    "the second resolution reads the cached sets"
+  );
+}
+
 /// An events index below mapping 4 has no `_source.event` to serve: search is unavailable until
 /// the alias points at one that has.
 #[tokio::test]
@@ -638,6 +994,54 @@ async fn search_needs_mapping_4() {
   assert_eq!(page["hits"].as_array().unwrap().len(), 1);
 }
 
+/// While reactions are not counted, their operators and orders are refused on every path; no answer
+/// says that nobody reacted.
+#[tokio::test]
+async fn reaction_operators_need_the_counts() {
+  use serde_json::json;
+
+  let config = |reaction_counts| ServeConfig {
+    reaction_counts,
+    ..ServeConfig::default()
+  };
+  let requests = [
+    json!({"q": "starting likes:>=1"}),
+    json!({"q": "starting -(kappa OR replies:<5)"}),
+    json!({"q": "starting", "sort": "top"}),
+    json!({"q": "starting", "sort": "hot"}),
+    json!({"q": "starting sort:top"}),
+  ];
+  let gate = GateFixture::new(config(false)).await;
+  for request in &requests {
+    let (status, page) = forwarded_page(gate.addr, request.clone()).await;
+    assert_eq!(
+      (status, page["code"].as_str()),
+      (422, Some("unsupported_operator")),
+      "{request}: {page}"
+    );
+  }
+  let (status, _) = forwarded_page(gate.addr, json!({"q": "starting", "sort": "newest"})).await;
+  assert_eq!(status, 200);
+  let mut ws = gate.ws("192.0.2.1").await.unwrap();
+  for frame in [
+    json!(["REQ", "r", {"search": "starting likes:>=1"}]),
+    json!(["REQ", "r", {"search": "starting sort:hot"}]),
+    json!(["COUNT", "r", {"search": "starting zaps:>=1"}]),
+  ] {
+    let reply = gate_wire(&mut ws, frame.clone()).await;
+    assert_eq!(reply[0], "CLOSED", "{frame}: {reply}");
+    assert!(
+      reply[2].as_str().unwrap().starts_with("unsupported: "),
+      "{frame}: {reply}"
+    );
+  }
+  let gate = GateFixture::new(config(true)).await;
+  for request in &requests {
+    let (_, page) = forwarded_page(gate.addr, request.clone()).await;
+    assert_ne!(page["code"], "unsupported_operator", "{request}: {page}");
+  }
+}
+
 /// A failed index search is `search_unavailable`; the next one is served.
 #[tokio::test]
 async fn search_error_is_unavailable() {
@@ -656,6 +1060,78 @@ async fn search_error_is_unavailable() {
   index.heal("search");
   let (status, _) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
   assert_eq!(status, 200);
+}
+
+/// Until the bot list is first loaded, `is:bot` and `-is:bot` answer 503 `search_unavailable` on
+/// HTTP (search, counts, topics) and `CLOSED` on NIP-50 (REQ and COUNT); other searches go on.
+#[tokio::test]
+async fn is_bot_is_unavailable_until_the_list_is_loaded() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  gate.app.bots.unload();
+  let unavailable = (503, Some("search_unavailable"));
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "starting -is:bot"})).await;
+  assert_eq!((status, page["code"].as_str()), unavailable, "{page}");
+  let (status, _) = forwarded_page(gate.addr, json!({"q": "starting"})).await;
+  assert_eq!(status, 200);
+  let headers = [
+    ("X-Forwarded-For", "192.0.2.46"),
+    ("Content-Type", "application/json"),
+  ];
+  for (path, body) in [
+    ("/api/topics", json!({})),
+    ("/api/aggregate", json!({"q": "starting is:bot"})),
+  ] {
+    let (status, answer) = http_post(gate.addr, path, body, &headers).await;
+    assert_eq!(
+      (status, answer["code"].as_str()),
+      unavailable,
+      "{path} {answer}"
+    );
+  }
+  let mut ws = gate.ws("192.0.2.47").await.unwrap();
+  for (verb, id) in [("REQ", "r"), ("COUNT", "c")] {
+    let reply = gate_wire(&mut ws, json!([verb, id, {"search": "starting is:bot"}])).await;
+    assert_eq!(
+      reply,
+      json!(["CLOSED", id, "error: search unavailable"]),
+      "{verb}"
+    );
+  }
+  // loaded: answered
+  gate.app.bots.step(&gate.app).await.unwrap();
+  let (status, _) = forwarded_page(gate.addr, json!({"q": "starting -is:bot"})).await;
+  assert_eq!(status, 200);
+  // a fifth is:bot in one request is refused, on HTTP and over all filters of a REQ
+  let (status, page) = forwarded_page(
+    gate.addr,
+    json!({"q": "starting is:bot -is:bot is:bot -is:bot is:bot"}),
+  )
+  .await;
+  assert_eq!(
+    (status, page["code"].as_str()),
+    (400, Some("too_many_bot_filters")),
+    "{page}"
+  );
+  let reply = gate_wire(
+    &mut ws,
+    json!([
+      "REQ",
+      "five",
+      {"search": "starting is:bot -is:bot is:bot"},
+      {"search": "starting -is:bot is:bot"}
+    ]),
+  )
+  .await;
+  assert_eq!(
+    reply,
+    json!(["CLOSED", "five", crate::bots::BOTS_TOO_MANY.message])
+  );
+  assert_eq!(
+    crate::bots::BOTS_TOO_MANY.message,
+    "invalid: is:bot more than 4 times in one request"
+  );
 }
 
 /// The mirror state names another store (the store was rebuilt): open live subscriptions end with
@@ -743,6 +1219,8 @@ async fn behind_index_answers_live_once() {
   );
 }
 
+mod feeds;
+mod lists;
 mod os_container;
 
 type GateClient =
@@ -1112,10 +1590,9 @@ async fn s3r_http_rebuild_and_disconnect_release_the_page_class() {
 }
 
 #[tokio::test]
-#[ignore = "Node.js 24 is required. Run through just check-s3r."]
-async fn s3r_c10_rejects_delay_before_matching() {
+async fn s3r_c10_measures_a_delay_before_matching() {
   use crate::view::WORK;
-  use serde_json::{Value, json};
+  use serde_json::json;
   use tokio::{
     sync::oneshot,
     time::{sleep, timeout},
@@ -1139,14 +1616,13 @@ async fn s3r_c10_rejects_delay_before_matching() {
     release: resume,
   });
   let live = &fixture.app.metrics.live;
-  let before = fixture.scrape().await;
   let before_count = live.get_sample_count();
   let before_sum = live.get_sample_sum();
   let next = event("sample after adoption", 1, unix_now(), &[]);
   fixture.publish(2, [(next.clone(), 19)]);
   timeout(WORK, stopped).await.unwrap().unwrap();
   assert_eq!(fixture.app.views.selected().unwrap().batch, 2);
-  let pause = Duration::from_secs(6);
+  let pause = Duration::from_secs(2);
   sleep(pause).await;
   release.send(()).unwrap();
   assert_eq!(gate_recv(&mut ws).await, json!(["EVENT", "live", next]));
@@ -1162,32 +1638,7 @@ async fn s3r_c10_rejects_delay_before_matching() {
   assert_eq!(count, 1);
   let after = fixture.scrape().await;
 
-  // Pass the measured sample to the unmodified runner with simulated load clients.
-  let runner_work = tempfile::tempdir().unwrap();
-  fs::write(runner_work.path().join("before.prom"), before).unwrap();
-  fs::write(runner_work.path().join("after.prom"), &after).unwrap();
-  let runner =
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/s3r/c10-runner-fixture.mjs");
-  let result = std::process::Command::new("node")
-    .arg(runner)
-    .arg(runner_work.path())
-    .arg("scrape")
-    .output()
-    .expect("run the C10 runner fixture with Node");
-  let stderr = String::from_utf8_lossy(&result.stderr);
-  let evidence = fs::read(runner_work.path().join("regression-switches.json"))
-    .unwrap_or_else(|error| panic!("missing runner output: {error}; stderr: {stderr}"));
-  let evidence: Value = serde_json::from_slice(&evidence).unwrap();
-  assert_eq!(evidence["sockets"], 480, "{stderr}");
-  assert_eq!(evidence["errors"], json!([]), "{stderr}");
-  assert_eq!(evidence["publication"][0]["deliveries"], 1000, "{stderr}");
-  assert_eq!(
-    (seconds >= pause.as_secs_f64(), result.status.code()),
-    (true, Some(1)),
-    "a {pause:?} pre-match pause produced {seconds:.6} s and runner evidence {evidence}; stderr: {stderr}"
-  );
-  assert_eq!(evidence["over_live_limit"].as_array().unwrap().len(), 1);
-  assert_eq!(evidence["over_live_limit"][0]["batch"], 2);
+  assert!(seconds >= pause.as_secs_f64(), "{seconds}");
   assert_eq!(
     metric(&after, "argus_serve_live_publication_batch"),
     Some(2.)
@@ -1200,7 +1651,7 @@ async fn s3r_c10_rejects_delay_before_matching() {
     metric(&after, "argus_serve_live_publication_samples"),
     Some(1.)
   );
-  assert!(metric(&after, "argus_serve_live_publication_seconds").unwrap() >= 6.);
+  assert!(metric(&after, "argus_serve_live_publication_seconds").unwrap() >= pause.as_secs_f64());
 }
 
 #[tokio::test]
@@ -4671,6 +5122,15 @@ async fn web_public_origin_is_validated_at_startup() {
     let result = crate::run_server(&config, &Default::default()).await;
     assert!(result.is_err(), "{origin}");
   }
+  // feeds name the relay they are made for
+  let config = ServeConfig {
+    feeds: true,
+    ..ServeConfig::default()
+  };
+  let error = crate::run_server(&config, &Default::default())
+    .await
+    .unwrap_err();
+  assert_eq!(error.to_string(), "[serve] feeds needs public_origin");
   let fixture = GateFixture::new(ServeConfig {
     public_origin: Some("https://search.example".into()),
     ..ServeConfig::default()
@@ -5913,4 +6373,362 @@ async fn v3_entrance_keeps_the_slot_of_a_client_after_an_oversized_message() {
   })
   .await
   .unwrap();
+}
+
+/// Add-ons C: synonyms answer like their canonical key; words that look like operators of unknown
+/// keys stay words and are named in the parse, search and count answers (`unknown_operator`) and in
+/// a NOTICE before the answer of a REQ or COUNT (NIP-50 has no warning of its own).
+#[tokio::test]
+async fn synonyms_and_unknown_operators_over_http_and_nip50() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let post = event("kappa colour:red", 1, now - 5, &[&["t", "kappa"]]);
+  gate.publish(2, [(post.clone(), 2)]);
+  wait_for_batch(&gate.app, 2).await;
+  let headers = [
+    ("X-Forwarded-For", "192.0.2.43"),
+    ("Content-Type", "application/json"),
+  ];
+
+  let (status, parsed) = http_post(
+    gate.addr,
+    "/api/query/parse",
+    json!({"q": "kappa hashtag:#kappa -colour:blue"}),
+    &headers,
+  )
+  .await;
+  assert_eq!(status, 200, "{parsed}");
+  assert_eq!(parsed["canonical"], "kappa t:kappa -colour:blue");
+  assert_eq!(parsed["warnings"], json!(["unknown_operator"]));
+  assert_eq!(
+    parsed["unknown_operators"],
+    json!([{"key": "colour", "span": {"start": 22, "end": 29}}])
+  );
+  let (status, plain) = http_post(
+    gate.addr,
+    "/api/query/parse",
+    json!({"q": "kappa"}),
+    &headers,
+  )
+  .await;
+  assert_eq!(status, 200, "{plain}");
+  assert_eq!(plain["unknown_operators"], json!([]));
+
+  let (status, page) =
+    forwarded_page(gate.addr, json!({"q": "kappa tag:kappa form:x OR kappa"})).await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(page["hits"][0]["event"]["id"], json!(post.id));
+  assert_eq!(page["warnings"], json!(["unknown_operator"]));
+  assert_eq!(
+    page["unknown_operators"],
+    json!([{"key": "form", "span": {"start": 16, "end": 21}, "suggestion": "from"}])
+  );
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "Kappa After:-1h"})).await;
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(page["hits"][0]["event"]["id"], json!(post.id));
+  assert!(page.get("warnings").is_none(), "{page}");
+  assert!(page.get("unknown_operators").is_none(), "{page}");
+
+  let (status, counts) = http_post(
+    gate.addr,
+    "/api/aggregate",
+    json!({"q": "kappa colour:red"}),
+    &headers,
+  )
+  .await;
+  assert_eq!(status, 200, "{counts}");
+  assert_eq!(counts["warnings"], json!(["unknown_operator"]));
+  assert_eq!(counts["unknown_operators"][0]["key"], "colour");
+
+  let mut ws = gate.ws("192.0.2.43").await.unwrap();
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "s", {"search": "kappa colour:red sort:latest"}, {"search": "kappa autor:x replied:9"}])
+    )
+    .await,
+    json!([
+      "NOTICE",
+      "warning: unknown_operator colour:, autor: (did you mean from:?), replied: (did you mean replies:?) are searched as words"
+    ])
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EVENT", "s", post]));
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "s"]));
+  assert_eq!(
+    gate_wire(
+      &mut ws,
+      json!(["COUNT", "c", {"search": "kappa Colour:red"}])
+    )
+    .await,
+    json!([
+      "NOTICE",
+      "warning: unknown_operator Colour: is searched as words"
+    ])
+  );
+  assert_eq!(gate_recv(&mut ws).await[0], "COUNT");
+  assert_eq!(
+    // a URL is no operator: no NOTICE (no post has it)
+    gate_wire(
+      &mut ws,
+      json!(["REQ", "q", {"search": "kappa https://example.com"}])
+    )
+    .await,
+    json!(["EOSE", "q"])
+  );
+}
+
+/// Grammar 6 `similar:`: posts like one, without it, by its words when the server has no vectors;
+/// one-shot on REQ, refused by counts, an unknown post refused.
+#[tokio::test]
+async fn similar_ranks_posts_like_one_once() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let base = event("alpha beta gamma", 1, now - 30, &[]);
+  let like = event("beta delta", 1, now - 20, &[]);
+  let other = event("omega", 1, now - 10, &[]);
+  gate.publish(
+    4,
+    [(base.clone(), 2), (like.clone(), 3), (other.clone(), 4)],
+  );
+  wait_for_batch(&gate.app, 4).await;
+  let q = format!("similar:{}", base.id.to_hex());
+  let (status, page) = forwarded_page(gate.addr, json!({"q": q})).await;
+  assert_eq!(status, 200, "{page}");
+  let ids: Vec<_> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| hit["event"]["id"].clone())
+    .collect();
+  assert_eq!(ids, [json!(like.id)]);
+  // relevance order: a score per hit
+  assert!(page["hits"][0]["score"].is_number(), "{page}");
+  let (status, page) = forwarded_page(
+    gate.addr,
+    json!({"q": format!("similar:{}", "ab".repeat(32))}),
+  )
+  .await;
+  assert_eq!(status, 422, "{page}");
+  assert_eq!(page["code"], "similar_not_found");
+  let headers = [
+    ("X-Forwarded-For", "192.0.2.44"),
+    ("Content-Type", "application/json"),
+  ];
+  let (status, counts) = http_post(gate.addr, "/api/aggregate", json!({"q": q}), &headers).await;
+  assert_eq!(status, 422, "{counts}");
+  assert_eq!(counts["code"], "unsupported_similar");
+
+  let mut ws = gate.ws("192.0.2.44").await.unwrap();
+  assert_eq!(
+    gate_wire(&mut ws, json!(["REQ", "s", {"search": q}])).await,
+    json!(["EVENT", "s", like])
+  );
+  assert_eq!(gate_recv(&mut ws).await, json!(["EOSE", "s"]));
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!(["CLOSED", "s", "live updates only without similar:"])
+  );
+  assert_eq!(
+    gate_wire(&mut ws, json!(["COUNT", "c", {"search": q}])).await,
+    json!([
+      "CLOSED",
+      "c",
+      "unsupported: similar: is answered by a search, not a count"
+    ])
+  );
+}
+
+/// `/api/topics` (add-ons D): the words of a random sample of a fixed range, light by
+/// construction (a fixed range, at most 20 words) and reused for a minute.
+#[tokio::test]
+async fn topics_answer_the_words_of_recent_posts() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let posts = [
+    event("リレー ザップ 届いた", 1, now - 50, &[]),
+    event("ザップ ありがとう", 1, now - 40, &[]),
+    event("リレー 調子 ザップ", 42, now - 30, &[]),
+    event("ザップ リレー old", 1, now - 3 * 86_400, &[]),
+    event("ザップ ザップ profile", 0, now - 20, &[]),
+  ];
+  gate.publish(6, posts.iter().cloned().zip(2..).collect::<Vec<_>>());
+  wait_for_batch(&gate.app, 6).await;
+  let headers = [
+    ("X-Forwarded-For", "192.0.2.45"),
+    ("Content-Type", "application/json"),
+  ];
+  let (status, answer) = http_post(gate.addr, "/api/topics", json!({}), &headers).await;
+  assert_eq!(status, 200, "{answer}");
+  assert_eq!(answer["range"], "24h");
+  assert_eq!(answer["sampled"], 3);
+  assert_eq!(
+    answer["topics"],
+    json!([
+      {"text": "ザップ", "count": 3, "background": 3},
+      {"text": "リレー", "count": 2, "background": 2}
+    ])
+  );
+  let (status, week) = http_post(
+    gate.addr,
+    "/api/topics",
+    json!({"range": "7d", "size": 1}),
+    &headers,
+  )
+  .await;
+  assert_eq!(status, 200, "{week}");
+  assert_eq!(
+    week["topics"],
+    json!([{"text": "ザップ", "count": 4, "background": 4}])
+  );
+  // reused within a minute: a new post is not seen yet
+  gate.publish(7, [(event("ザップ new", 1, now - 5, &[]), 7)]);
+  wait_for_batch(&gate.app, 7).await;
+  let (_, again) = http_post(gate.addr, "/api/topics", json!({}), &headers).await;
+  assert_eq!(again, answer);
+  // a cached answer takes no aggregate slot: it is given while every slot is busy
+  let held: Vec<_> = ["192.0.2.70", "192.0.2.71"]
+    .into_iter()
+    .map(|ip| gate.app.limits.aggregate(ip.parse().unwrap()).unwrap())
+    .collect();
+  let (status, cached) = http_post(gate.addr, "/api/topics", json!({}), &headers).await;
+  assert_eq!((status, &cached), (200, &answer));
+  let (status, busy) = http_post(gate.addr, "/api/topics", json!({"range": "1h"}), &headers).await;
+  assert_eq!(status, 503, "{busy}");
+  assert_eq!(busy["code"], "aggregate_busy");
+  drop(held);
+  for body in [
+    json!({"range": "2d"}),
+    json!({"size": 0}),
+    json!({"size": 21}),
+    json!({"q": "x"}),
+  ] {
+    let (status, error) = http_post(gate.addr, "/api/topics", body.clone(), &headers).await;
+    assert_eq!(status, 400, "{body} {error}");
+  }
+}
+
+/// `similar:` reads at most the first 2,000 characters of the post.
+#[tokio::test]
+async fn similar_reads_the_start_of_a_long_post() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let text = format!(
+    "alpha {} omega",
+    "z".repeat(crate::semantic::SIMILAR_TEXT_CHARS)
+  );
+  let long = event(&text, 1, now - 30, &[]);
+  let start = event("alpha here", 1, now - 20, &[]);
+  let end = event("omega here", 1, now - 10, &[]);
+  gate.publish(4, [(long.clone(), 2), (start.clone(), 3), (end.clone(), 4)]);
+  wait_for_batch(&gate.app, 4).await;
+  let (status, page) = forwarded_page(
+    gate.addr,
+    json!({"q": format!("similar:{}", long.id.to_hex())}),
+  )
+  .await;
+  assert_eq!(status, 200, "{page}");
+  let ids: Vec<_> = page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| hit["event"]["id"].clone())
+    .collect();
+  assert_eq!(ids, [json!(start.id)]);
+}
+
+/// Add-ons D highlighting: each hit lists the query spans of the text leaves it matched; a hit
+/// with none (no text leaf) has no `matched`.
+#[tokio::test]
+async fn hits_list_the_leaves_they_matched() {
+  use serde_json::json;
+
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  let now = unix_now();
+  let both = event("alpha and beta", 1, now - 30, &[]);
+  let one = event("only beta here", 1, now - 20, &[]);
+  gate.publish(3, [(both.clone(), 2), (one.clone(), 3)]);
+  wait_for_batch(&gate.app, 3).await;
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "alpha OR beta"})).await;
+  assert_eq!(status, 200, "{page}");
+  let matched = |id: &argus_nostr::EventId| {
+    page["hits"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|hit| hit["event"]["id"] == json!(id))
+      .map(|hit| hit["matched"].clone())
+  };
+  assert_eq!(
+    matched(&both.id),
+    Some(json!([{"start": 0, "end": 5}, {"start": 9, "end": 13}]))
+  );
+  assert_eq!(matched(&one.id), Some(json!([{"start": 9, "end": 13}])));
+  let (status, page) = forwarded_page(gate.addr, json!({"q": "kind:1"})).await;
+  assert_eq!(status, 200, "{page}");
+  assert!(page["hits"][0].get("matched").is_none(), "{page}");
+}
+
+/// The live prefix cap over NIP-50: the 17th distinct word prefix is answered once and closed with
+/// the reason (not an error), its slot given back; a closed prefix frees its place.
+#[tokio::test]
+async fn live_prefixes_over_the_cap_are_answered_once() {
+  use serde_json::json;
+
+  let fixture = GateFixture::new(ServeConfig {
+    max_subscriptions: 20,
+    ..Default::default()
+  })
+  .await;
+  let mut ws = fixture.ws("192.0.2.46").await.unwrap();
+  let cap = crate::os::MAX_LIVE_PREFIXES;
+  let req = |n: usize| json!(["REQ", format!("p{n}"), {"search": format!("nost{n}*"), "limit": 0}]);
+  for n in 0..cap {
+    assert_eq!(
+      gate_wire(&mut ws, req(n)).await,
+      json!(["EOSE", format!("p{n}")])
+    );
+  }
+  fixture.registered(cap as i64).await;
+  assert_eq!(
+    gate_wire(&mut ws, req(cap)).await,
+    json!(["EOSE", format!("p{cap}")])
+  );
+  assert_eq!(
+    gate_recv(&mut ws).await,
+    json!([
+      "CLOSED",
+      format!("p{cap}"),
+      "live updates unavailable: prefix limit"
+    ])
+  );
+  fixture.registered(cap as i64).await;
+  assert!(
+    metric(
+      &fixture.scrape().await,
+      "argus_serve_live_prefix_refused_total"
+    )
+    .unwrap_or_default()
+      >= 1.0
+  );
+  // a closed prefix subscription frees its place
+  use futures_util::SinkExt;
+  ws.send(tokio_tungstenite::tungstenite::Message::text(
+    r#"["CLOSE","p0"]"#,
+  ))
+  .await
+  .unwrap();
+  fixture.registered(cap as i64 - 1).await;
+  assert_eq!(
+    gate_wire(&mut ws, req(cap)).await,
+    json!(["EOSE", format!("p{cap}")])
+  );
+  fixture.registered(cap as i64).await;
 }

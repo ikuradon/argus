@@ -30,6 +30,10 @@ describe('safety scan finds URL literals where the old regexes missed them (6)',
     expect(scan("export const C = 'https://njump.me/';")).toHaveLength(1);
     expect(scan("export const C = 'https://evil.example/';", 'src/lib/content.ts')).toHaveLength(1);
     expect(scan('<a href="https://njump.me/x">x</a>', 'src/a.svelte')).toHaveLength(1);
+    // the API document may name the public host in its examples, and only that host
+    expect(scan("curl 'https://search.yabu.me/api/search'", 'src/public-api.md')).toEqual([]);
+    expect(scan("curl 'https://search.yabu.me/api/search'", 'src/lib/x.ts')).toHaveLength(1);
+    expect(scan("see 'https://example.org/'", 'src/public-api.md')).toHaveLength(1);
   });
   it('reads the script and the markup of a .svelte file, and ignores HTML comments', () => {
     expect(scan('<a href="https://example.test/">x</a>', 'src/a.svelte')).toHaveLength(1);

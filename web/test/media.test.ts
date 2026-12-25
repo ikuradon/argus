@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parts } from '../src/lib/content';
-import { articleTitle, detailTitle } from '../src/lib/kinds';
+import { postTitle, detailTitle } from '../src/lib/kinds';
 import { contentWarning, imageSrc, imetaOf, previewsOf, ratioOf } from '../src/lib/media';
 import { linkLabel, localHost, profileOf } from '../src/lib/text';
 
@@ -170,7 +170,7 @@ describe('titles by kind', () => {
     expect(detailTitle(1111)).toBe('コメントの詳細');
     expect(detailTitle(42)).toBe('チャンネルの投稿');
     expect(detailTitle(9999)).toBe('イベントの詳細');
-    expect(articleTitle([['title', ' 見出し ']])).toBe('見出し');
-    expect(articleTitle([['title', '']])).toBeUndefined();
+    expect(postTitle([['title', ' 見出し ']])).toBe('見出し');
+    expect(postTitle([['title', '']])).toBeUndefined();
   });
 });

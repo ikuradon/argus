@@ -28,7 +28,7 @@ let calls: { url: string; body: Record<string, unknown> }[] = [];
 let handler: (url: string, body: Record<string, unknown>) => Promise<Response> | Response;
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
-const parseOk = (q: string) => json(200, { grammar_version: 3, ast: ASTS[q], canonical: q, warnings: [] });
+const parseOk = (q: string) => json(200, { grammar_version: 10, ast: ASTS[q], canonical: q, warnings: [] });
 
 function make(allowed = true, sockets: FakeWS[] = []) {
   const fake = fakeSockets();

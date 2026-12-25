@@ -39,7 +39,8 @@ describe('relative date words become JST days', () => {
       ['"a \\" since:今日" 猫', '"a \\" since:今日" 猫'],
       ['猫since:今日 x-until:今日', '猫since:今日 x-until:今日'],
       ['猫 since:今日だよ since:2024-01-01', '猫 since:今日だよ since:2024-01-01'],
-      ['猫 SINCE:今日', '猫 SINCE:今日'],
+      // add-ons C: keys in any case are keys (the server reads SINCE: as since:)
+      ['猫 SINCE:今日', '猫 since:2024-03-04'],
       ['"unclosed since:今日', '"unclosed since:今日']
     ];
     for (const [input, output] of cases) expect(resolveDates(input, MONDAY), input).toBe(output);

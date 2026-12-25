@@ -28,9 +28,11 @@ use tokio::sync::oneshot;
 mod control;
 mod hints;
 mod monthly;
+mod reactions;
 mod reconcile;
 mod staging;
 mod startup;
+mod vanish;
 mod walk;
 
 use hints::LiveHints;
@@ -58,6 +60,11 @@ struct Options {
   recheck_rows: usize,
   #[cfg(debug_assertions)]
   monthly_dns_gate: Option<PathBuf>,
+  /// How often the newest requests to vanish are read (vanish.rs).
+  vanish_poll_seconds: u64,
+  /// How often new reactions are read, and the pause between two pages of past ones (reactions.rs).
+  reactions_poll_seconds: u64,
+  reactions_past_page_millis: u64,
   startup_source_bytes: u64,
   startup_total_bytes: u64,
 }
@@ -77,6 +84,9 @@ impl Default for Options {
       recheck_rows: walk::RECHECK_ROWS,
       #[cfg(debug_assertions)]
       monthly_dns_gate: None,
+      vanish_poll_seconds: vanish::POLL_SECONDS,
+      reactions_poll_seconds: reactions::POLL_SECONDS,
+      reactions_past_page_millis: reactions::PAST_PAGE_MILLIS,
       startup_source_bytes: 64 * 1024 * 1024,
       startup_total_bytes: 256 * 1024 * 1024,
     }
@@ -164,6 +174,8 @@ struct Shared {
   options: Options,
   monthly_night_utc: [u64; 2],
   staging_batch_events: usize,
+  reads_vanish: bool,
+  reads_reactions: bool,
   sources: BTreeMap<SourceId, Arc<Source>>,
   next_run: AtomicU64,
   held_writer: AtomicBool,
@@ -355,6 +367,8 @@ impl Runtime {
       metrics,
       monthly_night_utc,
       options,
+      reads_vanish: config.vanish.mode != argus_obs::VanishMode::Off,
+      reads_reactions: config.reactions.enabled,
       staging_batch_events: config.batch_events.min(config.panoptes_capacity).get(),
       sources,
       next_run: AtomicU64::new(
@@ -378,6 +392,10 @@ impl Runtime {
     }))
   }
 
+  /// The relay sources, whose reactions are read.
+  pub fn relay_ids(&self) -> Vec<SourceId> {
+    self.0.sources.keys().cloned().collect()
+  }
   pub fn has_relays(&self) -> bool {
     !self.0.sources.is_empty()
   }
@@ -485,6 +503,20 @@ impl Runtime {
         let socket = worker.prepare_bootstrap(&barrier);
         worker.listen(socket);
       });
+    }
+    let lanes = [
+      (self.0.reads_vanish, Worker::read_vanish_requests as fn(&_)),
+      (self.0.reads_reactions, Worker::read_reactions),
+    ];
+    for (_, read) in lanes.into_iter().filter(|(on, _)| *on) {
+      for source in self.0.sources.values().cloned() {
+        let worker = Worker {
+          runtime: self.clone(),
+          source,
+          output: output.clone(),
+        };
+        thread::spawn(move || read(&worker));
+      }
     }
     let runtime = self.clone();
     thread::spawn(move || {

@@ -20,6 +20,15 @@ prometheus.scrape "argus_ingest" {
   forward_to      = [prometheus.remote_write.central.receiver]
 }
 
+// The scorer (spam/NSFW scores): argus_scorer_*; job argus-scorer in scorer-alerts.yaml.
+prometheus.scrape "argus_scorer" {
+  job_name        = "argus-scorer"
+  targets         = [{ "__address__" = "10.88.3.5:9092", "site" = "example" }]
+  scrape_interval = "30s"
+  scrape_timeout  = "5s"
+  forward_to      = [prometheus.remote_write.central.receiver]
+}
+
 // Omit this if the existing shared Traefik scrape exports router metrics. Otherwise scrape the
 // Traefik metrics entry point on a network the host reaches, never through a published port.
 prometheus.scrape "argus_edge" {

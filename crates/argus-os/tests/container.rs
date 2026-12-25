@@ -1,4 +1,4 @@
-//! Tests against a real OpenSearch 3.5.0 with analysis-sudachi and analysis-icu (the image of
+//! Tests against a real OpenSearch 3.10.1 with analysis-sudachi and analysis-icu (the image of
 //! deploy/opensearch). Ignored by default; run with
 //! `ARGUS_OS_URL=http://127.0.0.1:9200 cargo test -p argus-os --test container -- --ignored`.
 //! Without `ARGUS_OS_URL` an ignored run fails instead of passing silently. The tests create and
@@ -32,6 +32,10 @@ fn indexed(event: &Event) -> IndexedEvent {
     annotations: BTreeMap::new(),
   }
 }
+/// The tests that reset or delete the shared live index (`argus-live`) take this lock, so that they
+/// do not reset it under each other when the tests run in parallel.
+static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn client() -> Client {
   let url = std::env::var("ARGUS_OS_URL")
     .expect("ARGUS_OS_URL must point at the test OpenSearch for the ignored container tests");
@@ -169,6 +173,9 @@ async fn search_vectors_pass_through_the_rust_translation() {
   let context = Context {
     now: vectors.now,
     keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
   };
   let mut failures = Vec::new();
   for case in &vectors.cases {
@@ -290,6 +297,9 @@ async fn empty_leaves_origin_bound_sorts_and_paging() {
   let context = Context {
     now: vectors.now,
     keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
   };
   // Leaves that analyse to nothing on both sides are the empty-word error; one side is enough.
   for (text, empty) in [
@@ -702,10 +712,11 @@ async fn bulk_versions_alias_state_and_id_scan() {
 #[tokio::test]
 #[ignore = "needs ARGUS_OS_URL"]
 async fn percolator_leaves_follow_the_search_rules() {
+  let _live = LIVE.lock().await;
   let client = client();
   let vectors = vectors();
   let ours = client.reset_live().await.unwrap();
-  // Every distinct word/quote leaf of the single-leaf vectors.
+  // Every distinct text leaf of the single-leaf vectors (words, quotes, proximity, prefixes).
   let leaves: BTreeMap<_, _> = vectors
     .cases
     .iter()
@@ -716,11 +727,14 @@ async fn percolator_leaves_follow_the_search_rules() {
       let context = Context {
         now: vectors.now,
         keys: &keys,
+        following: &argus_os::NO_FOLLOWING,
+        bots: &argus_os::NO_BOTS,
+        similar: None,
       };
       let translation = translate(&query, &Filter::default(), &context, None).ok()?;
       match translation.leaves.as_slice() {
-        [leaf] if leaf.text == case.q.trim_matches('"') => {
-          Some((leaf.id(), (leaf.text.clone(), case.expect.clone())))
+        [leaf] if canonical_leaf(leaf, &case.q) => {
+          Some((leaf.id(), (leaf.clone(), case.expect.clone())))
         }
         _ => None,
       }
@@ -729,7 +743,7 @@ async fn percolator_leaves_follow_the_search_rules() {
   assert!(leaves.len() >= 20, "{}", leaves.len());
   let registered: Vec<_> = leaves
     .iter()
-    .map(|(id, (text, _))| (id.clone(), text.clone()))
+    .map(|(id, (leaf, _))| (id.clone(), leaf.stored_query()))
     .collect();
   client.put_leaves(&registered).await.unwrap();
   let events: Vec<_> = vectors.docs.iter().map(event).collect();
@@ -745,7 +759,8 @@ async fn percolator_leaves_follow_the_search_rules() {
   let mut failures = Vec::new();
   // The percolator matches text only; the live path drops expired events in Rust.
   let live = |slot: usize| argus_rules::expiration(&events[slot]).is_none_or(|at| at > vectors.now);
-  for (id, (text, expect)) in &leaves {
+  for (id, (leaf, expect)) in &leaves {
+    let text = &leaf.text;
     let got: BTreeSet<String> = result
       .matches
       .get(id)
@@ -786,7 +801,7 @@ async fn percolator_leaves_follow_the_search_rules() {
   assert!(matches!(lost, Err(Error::SentinelMissing)), "{lost:?}");
   // Their sentinel is fine for them; a foreign sentinel is skipped, not counted as a leaf.
   client
-    .put_leaves(&[(leaf_id("猫"), "猫".into())])
+    .put_leaves(&[(leaf_id("猫"), stored_leaf("猫", None))])
     .await
     .unwrap();
   let theirs = client
@@ -811,7 +826,9 @@ async fn percolator_leaves_follow_the_search_rules() {
     lost.as_ref().is_err_and(Error::is_live_index_lost),
     "{lost:?}"
   );
-  let lost = client.put_leaves(&[(leaf_id("猫"), "猫".into())]).await;
+  let lost = client
+    .put_leaves(&[(leaf_id("猫"), stored_leaf("猫", None))])
+    .await;
   assert!(
     lost.as_ref().is_err_and(Error::is_live_index_lost),
     "{lost:?}"
@@ -851,4 +868,802 @@ async fn percolator_leaves_follow_the_search_rules() {
     tokio::time::sleep(Duration::from_millis(100)).await;
   }
   client.delete_index(mapping::LIVE_INDEX).await.unwrap();
+}
+
+/// Kind 3 (a follow list, indexed as a minimal document) is never a search result,
+/// and the `terms pubkey` query of a follow set finds the posts of its keys. The minimal kind 3
+/// document fits the strict mapping.
+#[tokio::test]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn follow_lists_are_never_results_and_author_sets_search() {
+  let client = client();
+  let index = "argus-test-follow";
+  client.delete_index(index).await.unwrap();
+  client.ensure_events_index(index).await.unwrap();
+  let doc = |key: &str, kind: u16, seckey: Option<&str>| Doc {
+    key: key.into(),
+    content: "猫".into(),
+    kind,
+    created_at: 1_765_000_000,
+    tags: vec![],
+    seckey: seckey.map(Into::into),
+  };
+  let post = event(&doc("follow-post", 1, None));
+  let other = event(&doc("follow-other", 1, Some(&"02".repeat(32))));
+  let mut list = event(&doc("follow-list", 3, None));
+  list.content = Sensitive::new(String::new());
+  list.tags = vec![vec!["p".into(), other.pubkey.to_hex()]];
+  let ops = vec![
+    BulkOp::Index {
+      id: post.id,
+      version: 1,
+      document: document(&indexed(&post), 1, 1).unwrap(),
+    },
+    BulkOp::Index {
+      id: other.id,
+      version: 2,
+      document: document(&indexed(&other), 2, 2).unwrap(),
+    },
+    BulkOp::Index {
+      id: list.id,
+      version: 3,
+      document: document(&indexed(&list), 3, 3).unwrap(),
+    },
+  ];
+  let items = client.bulk(index, &ops).await.unwrap();
+  assert!(
+    items.iter().all(|item| item.outcome == BulkOutcome::Done),
+    "{items:?}"
+  );
+  client.refresh(index).await.unwrap();
+  // The document is there: a query without the exclusion finds it.
+  assert_eq!(
+    client
+      .count(index, &json!({"term": {"kind": 3}}))
+      .await
+      .unwrap(),
+    1
+  );
+  let keys = BTreeMap::new();
+  let context = Context {
+    now: 1_765_000_100,
+    keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
+  };
+  let author = list.pubkey.to_hex();
+  for (q, filter, expected) in [
+    ("kind:3", json!({}), vec![]),
+    ("kind:1 OR kind:3", json!({}), vec![post.id, other.id]),
+    ("since:2025-01-01", json!({}), vec![post.id, other.id]),
+    ("-kind:7 since:2025-01-01", json!({"kinds": [3]}), vec![]),
+    (
+      "since:2025-01-01",
+      json!({"authors": [author]}),
+      vec![post.id],
+    ),
+  ] {
+    let query = argus_query::parse(q).unwrap();
+    let filter = Filter::from_json(filter.to_string().as_bytes(), 65_536).unwrap();
+    let translation = translate(&query, &filter, &context, None).unwrap();
+    let response = client
+      .search(
+        Some(index),
+        &search_body(&translation, Sort::Newest, 100, None, None),
+      )
+      .await
+      .unwrap();
+    let got: BTreeSet<_> = response.hits.iter().map(|hit| hit.id).collect();
+    assert_eq!(got, expected.into_iter().collect(), "{q}");
+    assert_eq!(
+      client.count(index, &translation.query).await.unwrap(),
+      got.len() as u64,
+      "{q}"
+    );
+  }
+  // The author set of the follow list: its posts, never the list itself.
+  for (set, expected) in [
+    (argus_os::PubkeySet::new([other.pubkey]), vec![other.id]),
+    (
+      argus_os::PubkeySet::new([other.pubkey, list.pubkey]),
+      vec![post.id, other.id],
+    ),
+    (argus_os::PubkeySet::new([]), vec![]),
+  ] {
+    let query = json!({"bool": {
+      "filter": [set.query()],
+      "must_not": [{"terms": {"kind": argus_os::HIDDEN_KINDS}}],
+    }});
+    let response = client
+      .search(
+        Some(index),
+        &json!({
+          "query": query,
+          "size": 10,
+          "sort": [{"created_at": {"order": "desc"}}, {"id": {"order": "asc"}}],
+          "_source": ["event", "origin_seq"],
+        }),
+      )
+      .await
+      .unwrap();
+    let got: BTreeSet<_> = response.hits.iter().map(|hit| hit.id).collect();
+    assert_eq!(got, expected.into_iter().collect());
+  }
+  client.delete_index(index).await.unwrap();
+}
+
+/// Grammar 5 on the real analysis: `is:reply` (`exists` on a keyword without doc values),
+/// `thread:`, relative and instant times, and `"A B"~N` (intervals on `content.uni` since grammar
+/// 6, where N counts CJK characters and other words between the parts in any order), in search and
+/// in the percolator.
+#[tokio::test]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn reaction_counts_filter_and_order() {
+  let client = client();
+  let index = "argus-test-reactions";
+  client.delete_index(index).await.unwrap();
+  client.ensure_events_index(index).await.unwrap();
+  let now = 1_765_000_000;
+  // Hours old, and the steps of likes, reposts, zaps and replies.
+  let posts = [
+    ("none", 1, [0, 0, 0, 0]),
+    ("few", 2, [2, 0, 0, 1]),
+    ("old", 200, [100, 10, 5, 10]),
+    ("many", 5, [50, 10, 0, 5]),
+    ("disliked-by-nobody", 3, [0, 0, 0, 0]),
+  ];
+  let events = posts.map(|(key, hours, _)| {
+    event(&Doc {
+      key: key.into(),
+      content: "reacted".into(),
+      kind: 1,
+      created_at: now - hours * 3600,
+      tags: vec![],
+      seckey: None,
+    })
+  });
+  let ops: Vec<_> = events
+    .iter()
+    .zip(posts)
+    .zip(1..)
+    .map(|((event, (_, _, steps)), seq)| BulkOp::Index {
+      id: event.id,
+      version: seq,
+      document: argus_os::scored_document(&indexed(event), seq, seq, None, None, steps).unwrap(),
+    })
+    .collect();
+  let items = client.bulk(index, &ops).await.unwrap();
+  assert!(
+    items.iter().all(|item| item.outcome == BulkOutcome::Done),
+    "{items:?}"
+  );
+  client.refresh(index).await.unwrap();
+  let keys = BTreeMap::new();
+  let context = Context {
+    now,
+    keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
+  };
+  let name = |id: EventId| posts[events.iter().position(|event| event.id == id).unwrap()].0;
+  for (q, sort, expected) in [
+    ("likes:>=50", Sort::Newest, vec!["many", "old"]),
+    (
+      "reacted likes:<50",
+      Sort::Newest,
+      vec!["none", "few", "disliked-by-nobody"],
+    ),
+    ("replies:>=1 zaps:<1", Sort::Newest, vec!["few", "many"]),
+    (
+      "reacted -likes:>=1",
+      Sort::Newest,
+      vec!["none", "disliked-by-nobody"],
+    ),
+    (
+      "reacted",
+      Sort::Top,
+      vec!["old", "many", "few", "none", "disliked-by-nobody"],
+    ),
+    (
+      "reacted",
+      Sort::Hot,
+      vec!["many", "few", "none", "disliked-by-nobody", "old"],
+    ),
+  ] {
+    let query = argus_query::parse(q).unwrap();
+    let translation = translate(&query, &Filter::default(), &context, None).unwrap();
+    // In pages of two, by the sort key.
+    let mut found = Vec::new();
+    let mut after = None;
+    loop {
+      let body = search_body(&translation, sort, 2, after.as_ref(), None);
+      let hits = client.search(Some(index), &body).await.unwrap().hits;
+      after = hits.last().map(|hit| hit.key);
+      found.extend(hits.iter().map(|hit| name(hit.id)));
+      if hits.len() < 2 {
+        break;
+      }
+    }
+    assert_eq!(found, expected, "{q} {sort:?}");
+  }
+  client.delete_index(index).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn grammar_5_predicates_search_and_percolate() {
+  let _live = LIVE.lock().await;
+  let client = client();
+  let index = "argus-test-grammar5";
+  client.delete_index(index).await.unwrap();
+  client.ensure_events_index(index).await.unwrap();
+  let now = 1_765_000_000;
+  let doc = |key: &str, content: &str, kind: u16, created_at: u64, tags: Vec<Vec<String>>| Doc {
+    key: key.into(),
+    content: content.into(),
+    kind,
+    created_at,
+    tags,
+    seckey: None,
+  };
+  let root = event(&doc("g5-root", "東京タワー", 1, now - 86_400, vec![]));
+  let root_hex = root.id.to_hex();
+  let e = |marker: &str| {
+    vec![
+      "e".to_string(),
+      root_hex.clone(),
+      String::new(),
+      marker.into(),
+    ]
+  };
+  let events = [
+    root.clone(),
+    event(&doc(
+      "g5-reply",
+      "東京のタワー",
+      1,
+      now - 3_600,
+      vec![e("root")],
+    )),
+    event(&doc(
+      "g5-mention",
+      "東京の高いタワー",
+      1,
+      now - 600,
+      vec![e("mention")],
+    )),
+    event(&doc(
+      "g5-comment",
+      "nostr is a relay",
+      1111,
+      now - 60,
+      vec![
+        vec!["E".into(), root_hex.clone()],
+        vec!["e".into(), root_hex.clone()],
+      ],
+    )),
+    event(&doc(
+      "g5-channel",
+      "relay nostr",
+      42,
+      now - 30,
+      vec![e("root")],
+    )),
+  ];
+  let name: BTreeMap<EventId, &str> = events
+    .iter()
+    .zip(["root", "reply", "mention", "comment", "channel"])
+    .map(|(event, name)| (event.id, name))
+    .collect();
+  let ops: Vec<_> = events
+    .iter()
+    .enumerate()
+    .map(|(i, event)| BulkOp::Index {
+      id: event.id,
+      version: i as u64 + 1,
+      document: document(&indexed(event), i as u64 + 1, i as u64 + 1).unwrap(),
+    })
+    .collect();
+  let items = client.bulk(index, &ops).await.unwrap();
+  assert!(
+    items.iter().all(|item| item.outcome == BulkOutcome::Done),
+    "{items:?}"
+  );
+  client.refresh(index).await.unwrap();
+  let keys = BTreeMap::new();
+  let context = Context {
+    now,
+    keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
+  };
+  // 1_765_000_000 is 2025-12-06T05:46:40Z
+  for (q, expected) in [
+    ("is:reply", vec!["reply", "comment"]),
+    ("-is:reply kind:1", vec!["root", "mention"]),
+    (
+      &*format!("thread:{root_hex}"),
+      vec!["root", "reply", "comment", "channel"],
+    ),
+    ("since:-2h", vec!["reply", "mention", "comment", "channel"]),
+    ("until:-1h", vec!["root", "reply"]),
+    ("since:-15m until:-1m", vec!["mention", "comment"]),
+    ("since:2025-12-06T05:45:40Z", vec!["comment", "channel"]),
+    (
+      "until:2025-12-06T14:36:40+09:00",
+      vec!["root", "reply", "mention"],
+    ),
+    ("\"東京 タワー\"", vec![]),
+    ("\"東京 タワー\"~1", vec!["root", "reply"]),
+    ("\"東京 タワー\"~2", vec!["root", "reply"]),
+    ("\"東京 タワー\"~3", vec!["root", "reply", "mention"]),
+    // grammar 6: the parts in any order (`relay nostr` has none between them)
+    ("\"nostr relay\"~1", vec!["channel"]),
+    ("\"nostr relay\"~2", vec!["comment", "channel"]),
+  ] {
+    let query = argus_query::parse(q).unwrap();
+    let translation = translate(&query, &Filter::default(), &context, None).unwrap();
+    assert_eq!(
+      client
+        .find_empty_leaf_in(index, &translation.leaves)
+        .await
+        .unwrap(),
+      None,
+      "{q}"
+    );
+    for sort in [Sort::Newest, Sort::Relevance] {
+      let response = client
+        .search(
+          Some(index),
+          &search_body(&translation, sort, 100, None, None),
+        )
+        .await
+        .unwrap();
+      let got: BTreeSet<&str> = response.hits.iter().map(|hit| name[&hit.id]).collect();
+      assert_eq!(got, expected.iter().copied().collect(), "{q}");
+    }
+  }
+  // The percolator answers proximity leaves as the search does.
+  let live = client.reset_live().await.unwrap();
+  let leaves: Vec<(argus_os::LeafId, String, Option<u8>, Vec<&str>)> = vec![
+    ("東京 タワー", Some(1), vec!["root", "reply"]),
+    ("東京 タワー", Some(3), vec!["root", "reply", "mention"]),
+    ("東京 タワー", None, vec![]),
+    ("nostr relay", Some(2), vec!["comment", "channel"]),
+  ]
+  .into_iter()
+  .map(|(text, slop, expect)| {
+    (
+      argus_os::leaf_id_near(text, slop),
+      text.to_string(),
+      slop,
+      expect,
+    )
+  })
+  .collect();
+  let stored: Vec<_> = leaves
+    .iter()
+    .map(|(id, text, slop, _)| (id.clone(), stored_leaf(text, *slop)))
+    .collect();
+  client.put_leaves(&stored).await.unwrap();
+  let documents: Vec<_> = events.iter().map(argus_os::percolate_document).collect();
+  let result = client
+    .percolate(&documents, stored.len(), &live.sentinel)
+    .await
+    .unwrap();
+  for (id, text, slop, expect) in &leaves {
+    let got: BTreeSet<&str> = result
+      .matches
+      .get(id)
+      .into_iter()
+      .flatten()
+      .map(|&slot| name[&events[slot].id])
+      .collect();
+    assert_eq!(got, expect.iter().copied().collect(), "{text:?}~{slop:?}");
+  }
+  client.delete_index(index).await.unwrap();
+}
+
+/// The counts API body: hour and JST-day histograms over `created_at` (a `long`) with empty
+/// buckets, kinds with the rest summed, the query's own filters (expiry, the hidden kind) applied.
+#[tokio::test]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn aggregations_count_hours_days_and_kinds() {
+  use argus_os::aggregate::{Bucket, aggregate_body};
+  let client = client();
+  let index = "argus-test-aggregate";
+  client.delete_index(index).await.unwrap();
+  client.ensure_events_index(index).await.unwrap();
+  // 2026-01-01T00:00:00+09:00
+  let midnight: u64 = 1_767_193_200;
+  let now = midnight + 3 * 86_400;
+  let docs = [
+    ("a1", 1, midnight + 10, vec![]),
+    ("a2", 1, midnight + 3_600 + 5, vec![]),
+    ("a3", 42, midnight + 3_600 + 6, vec![]),
+    ("a4", 1, midnight + 86_400 + 1, vec![]),
+    ("a5", 30023, midnight + 2 * 86_400, vec![]),
+    // expired at `now`: not counted
+    (
+      "a6",
+      1,
+      midnight + 20,
+      vec![vec!["expiration".to_string(), now.to_string()]],
+    ),
+    // a follow list: never counted
+    ("a7", 3, midnight + 30, vec![]),
+  ];
+  let ops: Vec<_> = docs
+    .iter()
+    .enumerate()
+    .map(|(i, (key, kind, created_at, tags))| {
+      let event = event(&Doc {
+        key: (*key).into(),
+        content: if *kind == 3 {
+          String::new()
+        } else {
+          "猫".into()
+        },
+        kind: *kind,
+        created_at: *created_at,
+        tags: tags.clone(),
+        seckey: None,
+      });
+      BulkOp::Index {
+        id: event.id,
+        version: i as u64 + 1,
+        document: document(&indexed(&event), i as u64 + 1, i as u64 + 1).unwrap(),
+      }
+    })
+    .collect();
+  let items = client.bulk(index, &ops).await.unwrap();
+  assert!(
+    items.iter().all(|item| item.outcome == BulkOutcome::Done),
+    "{items:?}"
+  );
+  client.refresh(index).await.unwrap();
+  let keys = BTreeMap::new();
+  let context = Context {
+    now,
+    keys: &keys,
+    following: &argus_os::NO_FOLLOWING,
+    bots: &argus_os::NO_BOTS,
+    similar: None,
+  };
+  let translation = translate(
+    &argus_query::parse("since:2025-12-01").unwrap(),
+    &Filter::default(),
+    &context,
+    None,
+  )
+  .unwrap();
+  let start = i64::try_from(midnight).unwrap();
+  let days = client
+    .aggregate(
+      index,
+      &aggregate_body(
+        &translation,
+        start - 86_400,
+        start + 3 * 86_400 - 1,
+        Bucket::Day,
+        2_000,
+      ),
+    )
+    .await
+    .unwrap();
+  assert_eq!(
+    days.times,
+    vec![
+      (start - 86_400, 0),
+      (start, 3),
+      (start + 86_400, 1),
+      (start + 2 * 86_400, 1)
+    ]
+  );
+  assert_eq!(days.kinds, vec![(1, 3), (42, 1), (30023, 1)]);
+  assert_eq!(days.other_kinds, 0);
+  let hours = client
+    .aggregate(
+      index,
+      &aggregate_body(
+        &translation,
+        start,
+        start + 2 * 3_600 - 1,
+        Bucket::Hour,
+        2_000,
+      ),
+    )
+    .await
+    .unwrap();
+  assert_eq!(hours.times, vec![(start, 1), (start + 3_600, 2)]);
+  client.delete_index(index).await.unwrap();
+}
+
+// --- the knn regression guard (design §10) ------------------------------------------------------
+
+/// Deterministic numbers for the guard's synthetic vectors (splitmix64, Box–Muller).
+struct Numbers(u64);
+
+impl Numbers {
+  fn next(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+  }
+
+  fn uniform(&mut self) -> f64 {
+    (self.next() >> 11) as f64 / (1u64 << 53) as f64
+  }
+
+  fn normal(&mut self) -> f32 {
+    let (u, v) = (self.uniform().max(f64::MIN_POSITIVE), self.uniform());
+    ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
+  }
+
+  fn below(&mut self, n: usize) -> usize {
+    (self.next() % n as u64) as usize
+  }
+}
+
+fn unit(mut v: Vec<f32>) -> Vec<f32> {
+  let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+  v.iter_mut().for_each(|x| *x /= norm);
+  v
+}
+
+/// Around one of `centres` (50 centres, noise 0.6).
+fn clustered(numbers: &mut Numbers, centres: &[Vec<f32>]) -> Vec<f32> {
+  let centre = &centres[numbers.below(centres.len())];
+  unit(centre.iter().map(|c| c + 0.6 * numbers.normal()).collect())
+}
+
+struct Guard {
+  docs: usize,
+  vectors: Vec<Option<Vec<f32>>>,
+  alive: Vec<bool>,
+  queries: Vec<Vec<f32>>,
+}
+
+impl Guard {
+  fn new() -> Self {
+    let mut numbers = Numbers(7);
+    let dims = mapping::EMB_DIMENSIONS;
+    let centres: Vec<Vec<f32>> = (0..50)
+      .map(|_| (0..dims).map(|_| numbers.normal()).collect())
+      .collect();
+    let docs = 5000;
+    // Sparse, as a real index is: 60% of the documents hold a vector.
+    let vectors = (0..docs)
+      .map(|_| {
+        let vector = clustered(&mut numbers, &centres);
+        (numbers.uniform() < 0.6).then_some(vector)
+      })
+      .collect();
+    let queries = (0..50).map(|_| clustered(&mut numbers, &centres)).collect();
+    Self {
+      docs,
+      vectors,
+      alive: vec![true; docs],
+      queries,
+    }
+  }
+
+  fn op(&self, i: usize, version: u64) -> BulkOp {
+    let event = event(&Doc {
+      key: format!("knn-guard-{i}"),
+      content: format!("guard {i}"),
+      kind: 1,
+      // Not in insertion order, so the index sort reorders the documents.
+      created_at: 1_700_000_000 + (i as u64 * 7919) % self.docs as u64,
+      tags: Vec::new(),
+      seckey: None,
+    });
+    BulkOp::Index {
+      id: event.id,
+      version,
+      document: argus_os::scored_document(
+        &indexed(&event),
+        version,
+        version,
+        None,
+        Some(argus_os::Embedding {
+          version: "guard",
+          vector: self.vectors[i].as_deref(),
+        }),
+        [0; 4],
+      )
+      .unwrap(),
+    }
+  }
+
+  async fn load(&self, client: &Client, index: &str, ids: &[usize], version: u64) {
+    for batch in ids.chunks(500) {
+      let ops: Vec<_> = batch.iter().map(|&i| self.op(i, version)).collect();
+      let items = client.bulk(index, &ops).await.unwrap();
+      assert!(
+        items.iter().all(|item| item.outcome == BulkOutcome::Done),
+        "{:?}",
+        items.iter().find(|item| item.outcome != BulkOutcome::Done)
+      );
+      // One segment per batch.
+      client.refresh(index).await.unwrap();
+    }
+  }
+
+  /// Mean recall@k of unfiltered `knn` searches as serve sends them (k 100, rescore oversample 3)
+  /// against the exact inner product over the live documents with a vector.
+  async fn recall(&self, client: &Client, index: &str, k: usize) -> f64 {
+    let ids: Vec<EventId> = (0..self.docs)
+      .map(|i| event_id(&format!("knn-guard-{i}")))
+      .collect();
+    let mut total = 0.0;
+    for query in &self.queries {
+      let mut exact: Vec<(f32, usize)> = (0..self.docs)
+        .filter(|&i| self.alive[i])
+        .filter_map(|i| {
+          let vector = self.vectors[i].as_ref()?;
+          Some((vector.iter().zip(query).map(|(a, b)| a * b).sum(), i))
+        })
+        .collect();
+      exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+      let exact: BTreeSet<EventId> = exact.iter().take(k).map(|&(_, i)| ids[i]).collect();
+      let mut body = argus_os::semantic::knn_body(query, &json!({"bool": {}}), None);
+      // Unfiltered: a selective filter hides the index-sort bug (design §6.3).
+      body["query"]["knn"][mapping::EMB_FIELD]
+        .as_object_mut()
+        .unwrap()
+        .remove("filter");
+      let got: BTreeSet<EventId> = client
+        .search(Some(index), &body)
+        .await
+        .unwrap()
+        .hits
+        .iter()
+        .take(k)
+        .map(|hit| hit.id)
+        .collect();
+      total += got.intersection(&exact).count() as f64 / exact.len().min(k) as f64;
+    }
+    total / self.queries.len() as f64
+  }
+}
+
+/// POST `path` to the test OpenSearch with no body (force-merge; blocking, a test helper).
+fn os_post(path: &str) {
+  use std::io::{Read, Write};
+  let url = std::env::var("ARGUS_OS_URL").unwrap();
+  let host = url.trim_start_matches("http://").trim_end_matches('/');
+  let mut stream = std::net::TcpStream::connect(host).unwrap();
+  write!(
+    stream,
+    "POST {path} HTTP/1.0\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n"
+  )
+  .unwrap();
+  let mut reply = String::new();
+  stream.read_to_string(&mut reply).unwrap();
+  assert!(
+    reply.starts_with("HTTP/1.1 200") || reply.starts_with("HTTP/1.0 200"),
+    "{reply}"
+  );
+}
+
+/// Recall@10 and @100 of `index` built with the guard's documents: unmerged (one segment per 500),
+/// after churn (20% re-indexed, 5% deleted), and force-merged to one segment.
+async fn guard_recalls(client: &Client, index: &str, body: Value) -> Vec<(&'static str, f64, f64)> {
+  let mut guard = Guard::new();
+  client.delete_index(index).await.unwrap();
+  client.create_index(index, body).await.unwrap();
+  let all: Vec<usize> = (0..guard.docs).collect();
+  guard.load(client, index, &all, 1).await;
+  let mut out = Vec::new();
+  out.push((
+    "unmerged",
+    guard.recall(client, index, 10).await,
+    guard.recall(client, index, 100).await,
+  ));
+  let mut numbers = Numbers(11);
+  let again: Vec<usize> = (0..guard.docs / 5)
+    .map(|_| numbers.below(guard.docs))
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+  guard.load(client, index, &again, 2).await;
+  let gone: Vec<usize> = (0..guard.docs / 20)
+    .map(|_| numbers.below(guard.docs))
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+  let deletes: Vec<_> = gone
+    .iter()
+    .map(|&i| BulkOp::Delete {
+      id: event_id(&format!("knn-guard-{i}")),
+      version: 3,
+    })
+    .collect();
+  client.bulk(index, &deletes).await.unwrap();
+  client.refresh(index).await.unwrap();
+  for &i in &gone {
+    guard.alive[i] = false;
+  }
+  out.push((
+    "churned",
+    guard.recall(client, index, 10).await,
+    guard.recall(client, index, 100).await,
+  ));
+  os_post(&format!("/{index}/_forcemerge?max_num_segments=1"));
+  client.refresh(index).await.unwrap();
+  out.push((
+    "merged",
+    guard.recall(client, index, 10).await,
+    guard.recall(client, index, 100).await,
+  ));
+  client.delete_index(index).await.unwrap();
+  out
+}
+
+/// The index-sort bug guard (design §6.3, §10): the events index as the mirror creates it (sorted,
+/// emb Lucene 8x), searched as serve does (k 100, rescore oversample 3) without a filter, on a
+/// sparse field, unmerged, churned and merged: recall@10 ≥ 0.95 and recall@100 ≥ 0.9 against
+/// exact (calibrated on a clustered synthetic set: 1.00 / 0.94; the bug gives ≈ 0).
+/// faiss SQ fp16 in the same sorted index is the negative control: reported, never failed; when it
+/// stops being ≈ 0 the index-sort bug is fixed upstream (design §6.3).
+#[tokio::test]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn knn_recall_guard_on_a_sorted_churned_sparse_index() {
+  let client = client();
+  let body = mapping::events_index_body();
+  let recalls = guard_recalls(&client, "argus-test-knn-guard", body.clone()).await;
+  eprintln!("knn guard, Lucene 8x with oversample 3: {recalls:?}");
+  for (state, at10, at100) in &recalls {
+    assert!(
+      *at10 >= 0.95 && *at100 >= 0.9,
+      "{state}: recall@10 {at10:.3}, @100 {at100:.3}"
+    );
+  }
+  let mut control = body;
+  control["mappings"]["properties"][mapping::EMB_FIELD] = json!({
+    "type": "knn_vector",
+    "dimension": mapping::EMB_DIMENSIONS,
+    "space_type": "innerproduct",
+    "method": {"name": "hnsw", "engine": "faiss", "parameters": {
+      "m": 16, "ef_construction": 128,
+      "encoder": {"name": "sq", "parameters": {"bits": 16}},
+    }},
+  });
+  let recalls = guard_recalls(&client, "argus-test-knn-control", control).await;
+  // The bug shows in the unmerged segments (a force-merge to one segment hides it).
+  let fixed = recalls[0].1 > 0.5;
+  eprintln!(
+    "knn guard control, faiss SQ fp16 (report only): {recalls:?}{}",
+    if fixed {
+      " — index-sort bug fixed upstream, design §6.3"
+    } else {
+      ""
+    }
+  );
+}
+
+/// The stored query of a word (no slop) or proximity quote leaf.
+fn stored_leaf(text: &str, slop: Option<u8>) -> serde_json::Value {
+  argus_os::TextLeaf {
+    text: text.into(),
+    quote: slop.is_some(),
+    kind: slop.map_or(argus_os::LeafKind::Phrase, argus_os::LeafKind::Near),
+    span: argus_query::Span { start: 0, end: 0 },
+  }
+  .stored_query()
+}
+
+/// Whether `leaf` is the whole query `q` (a single-leaf case): its text, a quote's text, or a
+/// prefix's stem with its star.
+fn canonical_leaf(leaf: &argus_os::TextLeaf, q: &str) -> bool {
+  match leaf.kind {
+    argus_os::LeafKind::Prefix => q.to_ascii_lowercase() == format!("{}*", leaf.text),
+    _ => leaf.text == q.trim_matches('"'),
+  }
 }

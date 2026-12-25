@@ -40,6 +40,17 @@ describe('CLOSED reasons of a page REQ', () => {
     expect(as('unsupported: search mode')).toMatchObject({ status: 422, code: 'unsupported_mode' });
     expect(as('invalid: query term has no tokens')).toMatchObject({ status: 400, code: 'empty_analysis' });
     expect(as('timeout')).toMatchObject({ status: 408, code: 'request_timeout' });
+    expect(as('invalid: the follow list is too large')).toMatchObject({ status: 400, code: 'following_too_large' });
+    expect(as('invalid: too many follow lists in one request')).toMatchObject({
+      status: 400,
+      code: 'following_too_large'
+    });
+    // the reason serve gives for a fifth is:bot (bots.rs BOTS_TOO_MANY)
+    expect(as('invalid: is:bot more than 4 times in one request')).toMatchObject({
+      status: 400,
+      code: 'too_many_bot_filters',
+      title: 'is:bot は 1 回の検索で 4 つまでです。'
+    });
   });
   it('unknown reasons are classed by their prefix and never shown', () => {
     expect(as('error: <b>x</b>')).toMatchObject({ status: 503, code: undefined });

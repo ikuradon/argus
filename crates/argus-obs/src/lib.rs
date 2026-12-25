@@ -6,7 +6,8 @@ pub mod shutdown;
 pub use argus_nostr::{Content, Npub, Pubkey, SearchTerm, Sensitive};
 pub use config::{
   Config, ConfigError, DEFAULT_HISTORY_EVENTS_PER_SECOND, DEFAULT_REQUESTS_PER_SECOND,
-  MAX_BOOTSTRAP_REQUESTS_PER_SECOND, SourceConfig, SourceTransport, Weekday, WeeklyMetaCheck,
+  MAX_BOOTSTRAP_REQUESTS_PER_SECOND, ReactionsConfig, ScorerSection, SourceConfig, SourceTransport,
+  VanishConfig, VanishMode, VanishReach, VanishScope, Weekday, WeeklyMetaCheck, relay_url_key,
 };
 pub use metrics::{BackupFailure, IngestResult, MalformedStage, Metrics};
 

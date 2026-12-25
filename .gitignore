@@ -1,5 +1,6 @@
 /data/
 target/
+/deploy/opensearch-secrets/
 node_modules/
 /web/dist/*
 !/web/dist/.gitkeep

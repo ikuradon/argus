@@ -17,7 +17,6 @@ Ruff の既存コードの例外は、使い捨ての計測スクリプトの `d
 ## チェックの入口
 
 リポジトリのルートから Git 管理下のファイルを対象にする。拡張子のない
-`tools/prepare-s3-measurements` と `tools/run-s3-local-load` は Bash、
 `tools/loadtest` は Python に含める。チェッカーは Bash 4.4 以降を使う。
 
 ```sh

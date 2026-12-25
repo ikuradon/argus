@@ -1,5 +1,5 @@
 //! The size of redb's page cache. redb defaults to 1 GiB per open database, allocated as the file
-//! is read, which a 4 GB container cannot spare next to Tantivy (the schema 2 prototype was killed
+//! is read, which a small container cannot spare (the schema 2 prototype was killed
 //! by the kernel at 4.2 M deletions under a 1 GB limit for that reason). The cache is a fraction of
 //! the memory this process may use: the cgroup limit when there is one, else the machine.
 

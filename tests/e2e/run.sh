@@ -31,9 +31,9 @@ if [[ -z ${ARGUS_E2E_OS_URL:-} ]]; then
   opensearch="argus-e2e-os-$ARGUS_E2E_RUN_ID"
   docker run -d --rm --name "$opensearch" -p 127.0.0.1::9200 \
     --cpus 4 --memory 2560m --memory-swap 2560m --ulimit nofile=65536:65536 --init \
-    -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g -XX:-HeapDumpOnOutOfMemoryError" \
+    -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g -XX:-HeapDumpOnOutOfMemoryError" -e DISABLE_SECURITY_PLUGIN=true \
     -v "$PWD/deploy/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro" \
-    "${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.5.0-sudachi}" >/dev/null
+    "${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.10.1-sudachi-security}" >/dev/null
   trap 'docker rm -f "$opensearch" >/dev/null; rm -r -- "$ARGUS_E2E_NOSTR_CLIENT"; rmdir "$run_dir"' EXIT
   ARGUS_E2E_OS_URL="http://$(docker port "$opensearch" 9200/tcp | head -n 1)"
   export ARGUS_E2E_OS_URL

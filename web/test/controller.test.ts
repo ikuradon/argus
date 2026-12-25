@@ -11,6 +11,10 @@ const rel = (e: Expr): Expr => ({
 });
 // Relevance order runs over one-shot REQ pages (v3 §5); newest order over the REQ timeline.
 const ASTS: Record<string, Expr> = {
+  '猫 per_author:1': {
+    type: 'and',
+    children: [w('猫'), { type: 'predicate', predicate: { type: 'per_author', value: 1 } }]
+  },
   猫: rel(w('猫')),
   犬: rel(w('犬')),
   '猫 sort:relevance': rel(w('猫')),
@@ -109,7 +113,7 @@ beforeEach(() => {
     if (url === '/api/query/parse') {
       const ast = ASTS[body.q as string];
       return ast
-        ? json(200, { grammar_version: 3, ast, canonical: body.q, warnings: [] })
+        ? json(200, { grammar_version: 10, ast, canonical: body.q, warnings: [] })
         : json(400, { code: 'syntax', message: 'x', span: { start: 0, end: 1 } });
     }
     // searches never use HTTP (v3 §5)
@@ -154,6 +158,26 @@ describe('search version (T8b)', () => {
   });
 });
 
+it('a slow answer to the form is not cut off by the parse that waits for a pause in typing', async () => {
+  vi.useFakeTimers();
+  let release: () => void = () => {};
+  handler = (_url, body, signal) =>
+    new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new DOMException('', 'AbortError')));
+      const ast = ASTS[body.q as string];
+      release = () => resolve(json(200, { grammar_version: 10, ast, canonical: body.q, warnings: [] }));
+    });
+  const c = make();
+  c.setInput('a OR b');
+  const parsed = c.ensureParsed();
+  await vi.advanceTimersByTimeAsync(1_000);
+  release();
+  await parsed;
+  expect(c.openForm().form.anyOf).toHaveLength(2);
+  expect(calls).toHaveLength(1);
+  c.dispose();
+});
+
 describe('relative date words (grammar 3, v3 §3)', () => {
   const day = (type: 'since' | 'until', date: string): Expr => {
     const [year, month, d] = date.split('-').map(Number) as [number, number, number];
@@ -166,7 +190,7 @@ describe('relative date words (grammar 3, v3 §3)', () => {
       if (url === '/api/query/parse') {
         if (/今|日前|週/.test(body.q as string)) return json(400, { code: 'invalid_date', message: 'x' });
         const ast = rel({ type: 'and', children: [w('猫'), day('since', '2024-02-26'), day('until', '2024-03-03')] });
-        return json(200, { grammar_version: 3, ast, canonical: body.q, warnings: [] });
+        return json(200, { grammar_version: 10, ast, canonical: body.q, warnings: [] });
       }
       return json(404, { code: 'not_found' });
     };
@@ -276,17 +300,19 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     c.dispose();
   });
 
-  it('an expression with 5 operators stays open too (nothing is appended to it)', async () => {
+  it('an expression at the 8-operator limit stays open too (nothing is appended to it)', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
-    ASTS['kind:1 kind:2 kind:3 kind:4 kind:5'] = {
+    ASTS['kind:1 kind:2 kind:3 kind:4 kind:5 kind:6 kind:7 kind:8'] = {
       type: 'and',
-      children: [1, 2, 3, 4, 5].map((n) => ({ type: 'predicate', predicate: { type: 'kind', value: n } }) as Expr)
+      children: [1, 2, 3, 4, 5, 6, 7, 8].map(
+        (n) => ({ type: 'predicate', predicate: { type: 'kind', value: n } }) as Expr
+      )
     };
-    c.input = 'kind:1 kind:2 kind:3 kind:4 kind:5';
+    c.input = 'kind:1 kind:2 kind:3 kind:4 kind:5 kind:6 kind:7 kind:8';
     await c.search();
     const { req } = await open(sockets);
-    expect(req[2].search).toBe('kind:1 kind:2 kind:3 kind:4 kind:5');
+    expect(req[2].search).toBe('kind:1 kind:2 kind:3 kind:4 kind:5 kind:6 kind:7 kind:8');
     expect(c.liveOn).toBe(true);
     expect(c.liveNote).toBeNull();
     c.dispose();
@@ -345,6 +371,31 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     c.dispose();
   });
 
+  it('a refusal the page knows is told in its own words, before and after the first results', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const first = await open(sockets);
+    first.s.recv('CLOSED', first.req[1], 'invalid: feed not found');
+    expect(c.status).toBe('error');
+    expect(c.error).toMatchObject({ key: 'feed_not_found', code: 'feed_not_found', status: 422, retry: 'manual' });
+    expect(c.liveNote).toBeNull();
+    c.dispose();
+
+    const later: FakeWS[] = [];
+    const d = make(later);
+    d.input = 'a OR b';
+    await d.search();
+    const { s, req } = await open(later);
+    s.recv('EVENT', req[1], ev(1));
+    s.recv('EOSE', req[1]);
+    s.recv('CLOSED', req[1], 'invalid: feed not found');
+    expect(d.status).toBe('ready');
+    expect(d.liveNote).toContain('フィードが削除されたか変わった');
+    d.dispose();
+  });
+
   it('"もっと見る" asks for the page until the oldest post shown and drops ids it holds', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);
@@ -393,6 +444,37 @@ describe('newest order: one REQ, timeline (v3 §2)', () => {
     await more;
     expect(c.hits.map((h) => h.event.content)).toEqual(['c5', 'c4', 'c3', 'c2', 'c1']);
     expect(c.executedQuery).toBe('猫 offset:5');
+    c.dispose();
+  });
+
+  it('per_author: a page with only the known post is not the end', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.limit = 2;
+    c.input = '猫 per_author:1';
+    await c.search();
+    const { s, req } = await open(sockets);
+    s.recv('EVENT', req[1], ev(9));
+    s.recv('EVENT', req[1], ev(8));
+    s.recv('EOSE', req[1]);
+    const page = async (at: number, until: number, events: number[]) => {
+      await vi.waitFor(() => expect(s.reqs().length).toBe(at + 1));
+      const [, id, filter] = s.reqs()[at] as [string, string, Record<string, unknown>];
+      expect(filter.until).toBe(until);
+      for (const n of events) s.recv('EVENT', id, ev(n));
+      s.recv('EOSE', id);
+    };
+    const more = c.more();
+    await page(1, ev(8).created_at, [8]);
+    await page(2, ev(8).created_at - 1, [3]);
+    await more;
+    expect(c.hits.map((h) => h.event.content)).toEqual(['c9', 'c8', 'c3']);
+    expect(c.hasMore).toBe(true);
+    const last = c.more();
+    await page(3, ev(3).created_at, [3]);
+    await page(4, ev(3).created_at - 1, []);
+    await last;
+    expect(c.hasMore).toBe(false);
     c.dispose();
   });
 

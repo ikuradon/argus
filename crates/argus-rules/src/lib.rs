@@ -1,13 +1,20 @@
+mod thread;
+
+pub use thread::{ThreadTags, thread_tags};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use argus_nostr::{Address, Event, EventId, Pubkey, Sensitive};
 use argus_proto::{Annotations, Judged, Rejection, SourceId, SourcePosition, Verdict};
-pub use argus_proto::{Exclusion, ExclusionReason};
+pub use argus_proto::{Exclusion, ExclusionReason, ReactionKind, ReactionProgress};
 use serde::{Deserialize, Serialize};
 
-pub const INDEXED_KINDS: [u16; 6] = [0, 1, 20, 42, 1111, 30023];
+pub const INDEXED_KINDS: [u16; 10] = [0, 1, 3, 20, 42, 1111, 30000, 30023, 31890, 39089];
 pub const FORBIDDEN_KINDS: [u16; 11] =
   [4, 13, 14, 15, 1059, 1060, 10050, 22242, 23194, 23195, 24133];
+/// A request to vanish (NIP-62). Never indexed and never judged like a post: ingest reads it from the
+/// sources on a lane of its own and hands the rules only the pubkey and the time ([`MetaOp::Vanish`]).
+pub const VANISH_KIND: u16 = 62;
 pub const INVALID_TTL: u64 = 7 * 86_400;
 pub const REMOVAL_TTL: u64 = 30 * 86_400;
 
@@ -161,6 +168,70 @@ impl DocumentSummary {
 pub enum IndexOp {
   Put(Box<IndexedEvent>),
   Remove(EventId),
+  /// Scores and a vector of the scorer for a stored document (design §5.4): written by ingest
+  /// from the score spool, never by the rules. Applied only to a document that is still stored,
+  /// part by part where the version differs from the stored one. A release before the score
+  /// spool cannot decode it, so a journal or archive holding one cannot be replayed there.
+  Annotate(Box<argus_proto::ScoreRecord>),
+  /// The steps the reaction counts of a stored document have reached ([`REACTION_STEPS`]), written
+  /// by ingest from its private table, never by the rules. Like `Annotate`, a release before it
+  /// cannot decode it.
+  Steps {
+    id: EventId,
+    steps: Steps,
+  },
+}
+
+/// The steps of likes, reposts, zaps and replies, in this order.
+pub type Steps = [u32; 4];
+
+/// The counts a document is indexed with: the largest step its count has reached. Only a crossed
+/// step rewrites the document.
+pub const REACTION_STEPS: [u32; 18] = [
+  1, 2, 3, 5, 10, 20, 30, 50, 100, 200, 300, 500, 1000, 2000, 3000, 5000, 10_000, 20_000,
+];
+
+/// The largest step at or below `count`; 0 below the first.
+pub fn reaction_step(count: u64) -> u32 {
+  REACTION_STEPS
+    .into_iter()
+    .rev()
+    .find(|&step| u64::from(step) <= count)
+    .unwrap_or(0)
+}
+
+/// A keyed hash of a pubkey or of an event ID ([`ReactionOp`]).
+pub type Keyed = [u8; 8];
+
+/// Changes of the private table reactions are counted in (events.redb). A person and a reaction
+/// are keyed hashes only. Reactions are public, so who compares many rows with them, or reads the
+/// record of a deletion request beside its withdrawal, can still tell: such copies are private.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ReactionOp {
+  /// The hashes that follow are made with the key of this check value. Another one than before
+  /// empties the table: its rows cannot be compared any more.
+  Key { check: Keyed },
+  Count {
+    target: EventId,
+    kind: ReactionKind,
+    person: Keyed,
+    reaction: Keyed,
+    /// The day only: the exact time would name the reaction.
+    created_at: u64,
+  },
+  /// The person took the reaction back (kind 5).
+  Withdraw { person: Keyed, reaction: Keyed },
+  /// The person vanished (NIP-62) or was denied: every reaction up to `until` goes.
+  Forget { person: Keyed, until: u64 },
+  /// How far the reactions of `source` are read.
+  Read {
+    source: SourceId,
+    progress: ReactionProgress,
+  },
+  /// Read the replies among the next `events` stored events after the last one read.
+  ScanReplies { events: u32 },
+  /// The counts of these documents were compared with their steps.
+  Settled { ids: Vec<EventId> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -234,12 +305,25 @@ pub enum MetaOp {
     source: SourceId,
     removal: Option<Removal>,
   },
+  /// How far the score spool is consumed (`CommitPayload::score_spool`), in the record of its
+  /// annotations.
+  ScoreSpool {
+    position: argus_proto::SpoolPosition,
+  },
+  /// A request to vanish (NIP-62) of `pubkey` was honoured: nothing it created at or before
+  /// `created_at` is stored again, from any source. The latest one counts. A release before it
+  /// cannot decode it, so a journal or archive holding one cannot be replayed there.
+  Vanish {
+    pubkey: Pubkey,
+    created_at: u64,
+  },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
   Index(IndexOp),
   Meta(MetaOp),
+  Reaction(ReactionOp),
 }
 
 /// Committed data needed by a batch. The caller can materialize just the keys
@@ -260,6 +344,8 @@ pub struct State {
   pub invalid: BTreeMap<(EventId, SourceId), Invalid>,
   pub exclusions: BTreeMap<EventId, Exclusion>,
   pub positions: BTreeMap<SourceId, SourcePosition>,
+  /// Authors who asked to vanish: everything they created up to that time is refused.
+  pub vanished: BTreeMap<Pubkey, u64>,
 }
 
 /// Reconcile candidates reach the rules only after Panoptes checks completeness,
@@ -268,6 +354,8 @@ pub enum Input<'a> {
   Judged(&'a Judged),
   Expire(EventId),
   Allow(EventId),
+  /// A document (its summary is enough) of an author who vanished, created up to that time.
+  Vanished(EventId),
   Deny {
     id: EventId,
     judge_version: u64,
@@ -337,6 +425,11 @@ impl<'a> Batch<'a> {
           let author = doc.event.pubkey;
           self.remove(id, ExclusionReason::Denied, judge_version);
           self.meta(MetaOp::DeniedAuthor { id, author });
+        }
+      }
+      Input::Vanished(id) => {
+        if let Some(doc) = self.summary(id) {
+          self.remove(id, ExclusionReason::Tombstoned, doc.judge_version);
         }
       }
       Input::Allow(id) => {
@@ -416,6 +509,15 @@ impl<'a> Batch<'a> {
       .copied()
   }
 
+  /// Whether the author asked to vanish (NIP-62) at or after the time of `event`.
+  fn vanished(&self, event: &Event) -> bool {
+    self
+      .committed
+      .vanished
+      .get(&event.pubkey)
+      .is_some_and(|cutoff| event.created_at <= *cutoff)
+  }
+
   fn removal(&self, key: &(EventId, SourceId)) -> Option<Removal> {
     self
       .removals
@@ -441,6 +543,8 @@ impl<'a> Batch<'a> {
       Operation::Index(IndexOp::Remove(id)) => {
         self.documents.insert(*id, None);
       }
+      // Scores never change what the rules read of a document.
+      Operation::Index(IndexOp::Annotate(_) | IndexOp::Steps { .. }) | Operation::Reaction(_) => {}
       Operation::Meta(op) => match op {
         MetaOp::IdTombstone {
           id,
@@ -608,6 +712,15 @@ impl<'a> Batch<'a> {
     }) {
       return;
     }
+    // Before the winner of its address is recorded: nothing of the event is kept but its ID.
+    if self.vanished(event) {
+      if let Some(doc) = self.summary(id) {
+        self.remove(id, ExclusionReason::Tombstoned, doc.judge_version);
+      } else {
+        self.exclude(id, ExclusionReason::Tombstoned, version, None);
+      }
+      return;
+    }
     let address = event.address();
     if let Some(addr) = &address
       && !self.record_winner(addr, Replacement::from(event), version)
@@ -697,6 +810,10 @@ impl<'a> Batch<'a> {
       created_at: event.created_at,
       seen: true,
     });
+    // Its ID is enough to not ask for it again; its targets went with everything else.
+    if self.vanished(event) {
+      return;
+    }
     let signer = event.pubkey;
     let created_at = event.created_at;
     for id in event

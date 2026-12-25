@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Failure, Result, view::CURSOR};
 
-/// The cursor format ([`Cursor`]). 1 was the tantivy cursor and 2 the OpenSearch cursor without a
-/// mandatory bound; neither is accepted.
+/// The cursor format ([`Cursor`]). 1 (of the first search engine) and 2 (without a
+/// mandatory bound) are not accepted.
 const VERSION: u8 = 3;
 const START_BYTES: usize = 16;
 const NONCE_BYTES: usize = 12;
@@ -60,6 +60,10 @@ pub(crate) struct Cursor {
   /// The PIT of a relevance search, as a reference into serve's open PITs
   /// ([`crate::os::OsBackend::open_pit`]): PIT ids are long and the token is bounded.
   pub pit: Option<u64>,
+  /// A hybrid search in its semantic phase: the `knn` hits already returned (design §7.2). The
+  /// keyword key above is then of no use.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub semantic: Option<u16>,
 }
 
 impl Cursor {
@@ -208,6 +212,7 @@ mod tests {
       created_at: u64::MAX,
       id: EventId::from_bytes([42; 32]),
       pit,
+      semantic: None,
     }
   }
 
@@ -249,7 +254,7 @@ mod tests {
         .code,
       CURSOR_EXPIRED.code
     );
-    // Cursors of the earlier versions (1: tantivy, 2: OpenSearch) are not accepted.
+    // Cursors of the earlier versions are not accepted.
     for version in [1, 2] {
       let old = codec
         .seal(version, serde_json::to_vec(&page).unwrap())

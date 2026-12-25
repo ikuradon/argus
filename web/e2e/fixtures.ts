@@ -14,6 +14,7 @@ export interface Stack {
   publish(events: unknown[]): void;
   /** Resolves once the mirror has copied what was published (OpenSearch mode; immediate otherwise). */
   mirrored(): Promise<void>;
+  log(): string;
   metrics(): Promise<string>;
   stop(): Promise<void>;
 }
@@ -24,7 +25,7 @@ export const test = base.extend<
   {
     app: {
       origin: string;
-      goto(page: Page, hash?: string, opts?: { names?: boolean; images?: boolean }): Promise<void>;
+      goto(page: Page, hash?: string, opts?: { names?: boolean; images?: boolean; context?: boolean }): Promise<void>;
     };
   },
   { stack: Stack }
@@ -45,10 +46,11 @@ export const test = base.extend<
     // Author names are read over an extra one-shot WebSocket, and images come from other hosts; the
     // tests that count sockets, REQs or requests run without them (a stored preference wins, so a
     // test can still change it), the name and image tests ask for them.
-    const goto = async (page: Page, hash = '', opts: { names?: boolean; images?: boolean } = {}) => {
-      const prefs = { names: opts.names === true, images: opts.images === true };
-      // with both on (the defaults) nothing is stored
-      if (!prefs.names || !prefs.images)
+    const goto = async (page: Page, hash = '', opts: { names?: boolean; images?: boolean; context?: boolean } = {}) => {
+      // the posts a result answers or quotes are read like the names: only for the tests that ask
+      const prefs = { names: opts.names === true, images: opts.images === true, context: opts.context === true };
+      // with all on (the defaults) nothing is stored
+      if (!prefs.names || !prefs.images || !prefs.context)
         await page.addInitScript((p) => {
           if (localStorage.getItem('argus.v2.prefs') === null)
             localStorage.setItem('argus.v2.prefs', JSON.stringify(p));
@@ -66,6 +68,8 @@ export const test = base.extend<
         return route.fulfill({ status: 200, contentType: 'image/png', body: png(w, h, url.pathname) });
       });
       await page.goto(`${origin}/${hash}`);
+      // the page is drawn once its language has loaded, which can be after the load event: keys wait for it
+      await expect(searchBox(page)).toBeVisible();
     };
     await use({ origin, goto });
   }

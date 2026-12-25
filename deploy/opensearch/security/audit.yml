@@ -1,0 +1,8 @@
+# No audit log: it would keep searches and names. (No storage is set in opensearch.yml either.)
+_meta:
+  type: audit
+  config_version: 2
+config:
+  enabled: false
+  audit: { enable_rest: false, enable_transport: false, log_request_body: false, resolve_indices: false }
+  compliance: { enabled: false }

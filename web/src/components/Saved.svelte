@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolveDates } from '../lib/dates';
+  import { t } from '../lib/i18n/index.svelte';
   import { makeSaved, parseImport, type Saved } from '../lib/storage';
 
   let {
@@ -8,7 +9,8 @@
     available,
     onchange,
     onuse,
-    onclose
+    onclose,
+    onfeed
   }: {
     items: Saved[];
     current: string;
@@ -16,23 +18,26 @@
     onchange: (items: Saved[]) => void;
     onuse: (s: Saved) => void;
     onclose: () => void;
+    /** Publish the current search as a named feed; absent when the server has none. */
+    onfeed?: (() => void) | undefined;
   } = $props();
   let dialog: HTMLDialogElement;
   let name = $state('');
-  let message = $state('');
+  // a function, so it follows a change of the language
+  let say = $state.raw<(() => string) | null>(null);
   $effect(() => {
     dialog.showModal();
   });
 
   function save() {
     if (!current.trim()) {
-      message = '保存する検索式がありません。';
+      say = () => t().saved.nothing;
       return;
     }
     // relative date words are saved as the days they mean now, like a search or a shared link
     onchange([makeSaved(name.trim(), resolveDates(current)), ...items].slice(0, 100));
     name = '';
-    message = '保存しました。';
+    say = () => t().saved.done;
   }
   function download() {
     const url = URL.createObjectURL(new Blob([JSON.stringify(items, null, 1)], { type: 'application/json' }));
@@ -46,16 +51,16 @@
     const file = (e.currentTarget as HTMLInputElement).files?.[0];
     if (!file) return;
     if (file.size > 256 * 1024) {
-      message = 'ファイルが大きすぎます（256 KiB まで）。';
+      say = () => t().saved.too_big;
       return;
     }
     const r = parseImport(await file.text());
     if ('error' in r) {
-      message = r.error;
+      say = () => t().saved[r.error];
       return;
     }
     onchange([...r.items, ...items].slice(0, 100));
-    message = `${r.items.length} 件を取り込みました${r.dropped ? `（${r.dropped} 件は無効のため除外）` : ''}。`;
+    say = () => t().saved.imported(r.items.length, r.dropped);
   }
   function rename(s: Saved, value: string) {
     onchange(items.map((i) => (i.id === s.id ? { ...i, name: value.slice(0, 80) } : i)));
@@ -64,17 +69,36 @@
 
 <dialog bind:this={dialog} aria-labelledby="saved-title" {onclose} data-testid="saved">
   <div class="head">
-    <h2 id="saved-title">保存した検索</h2>
-    <button type="button" onclick={() => dialog.close()} aria-label="閉じる">×</button>
+    <h2 id="saved-title">{t().common.savedSearches}</h2>
+    <button type="button" onclick={() => dialog.close()} aria-label={t().common.close}>×</button>
   </div>
   {#if !available}<p class="banner warn">
-      このブラウザでは保存できません（ブラウザの保存領域が使えません）。保存は今のタブの間だけ有効です。
+      {t().saved.unavailable}
     </p>{/if}
   <div class="row grow">
-    <input type="text" bind:value={name} placeholder="名前（省略可）" aria-label="保存する名前" maxlength="80" />
-    <button type="button" class="primary" onclick={save} data-testid="saved-save">今の式を保存</button>
+    <input
+      type="text"
+      bind:value={name}
+      placeholder={t().saved.namePlaceholder}
+      aria-label={t().saved.nameLabel}
+      maxlength="80"
+    />
+    <button type="button" class="primary" onclick={save} data-testid="saved-save">{t().saved.save}</button>
   </div>
-  <p class="state" role="status" data-testid="saved-message">{message}</p>
+  <p class="state" role="status" data-testid="saved-message">{say?.() ?? ''}</p>
+  {#if onfeed}<p>
+      <button
+        type="button"
+        class="link"
+        data-testid="saved-feed"
+        onclick={() => {
+          dialog.close();
+          onfeed();
+        }}
+      >
+        {t().saved.asFeed}
+      </button>
+    </p>{/if}
   <ul class="plain">
     {#each items as s (s.id)}
       <li class="itemrow" data-testid="saved-item">
@@ -92,22 +116,28 @@
         <button
           type="button"
           onclick={() => {
-            const v = prompt('新しい名前', s.name);
+            const v = prompt(t().saved.newName, s.name);
             if (v !== null) rename(s, v);
           }}
         >
-          名前
+          {t().saved.rename}
         </button>
-        <button type="button" onclick={() => onchange(items.filter((i) => i.id !== s.id))} aria-label="{s.name} を削除">
-          削除
+        <button
+          type="button"
+          onclick={() => onchange(items.filter((i) => i.id !== s.id))}
+          aria-label={t().saved.removeNamed(s.name)}
+        >
+          {t().saved.remove}
         </button>
       </li>
     {:else}
-      <li class="state">まだありません。</li>
+      <li class="state">{t().saved.empty}</li>
     {/each}
   </ul>
   <div class="row">
-    <button type="button" onclick={download} disabled={items.length === 0}>JSON で書き出す</button>
-    <label class="field">JSON を取り込む <input type="file" accept="application/json,.json" onchange={upload} /></label>
+    <button type="button" onclick={download} disabled={items.length === 0}>{t().saved.export}</button>
+    <label class="field">
+      {t().saved.import} <input type="file" accept="application/json,.json" onchange={upload} />
+    </label>
   </div>
 </dialog>

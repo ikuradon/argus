@@ -13,12 +13,6 @@ trim_trailing_whitespace = true
 [{Makefile,makefile,GNUmakefile}]
 indent_style = tab
 
-# Match the existing Bash case indentation and spacing at redirects.
-[{*.sh,tools/prepare-s3-measurements,tools/run-s3-local-load}]
-shell_variant = bash
-switch_case_indent = true
-space_redirects = true
-
 # Keep Markdown hard line breaks.
 [*.md]
 trim_trailing_whitespace = false

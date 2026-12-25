@@ -83,6 +83,13 @@ pub struct RowCounts {
   pub kind5: u64,
   pub replacement: u64,
   pub exclusion: u64,
+  /// Authors who vanished (NIP-62). Left out when there are none, as in earlier releases.
+  #[serde(default, skip_serializing_if = "is_zero")]
+  pub vanished: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+  *count == 0
 }
 
 impl RowCounts {
@@ -93,6 +100,7 @@ impl RowCounts {
       MetaOp::Kind5 { .. } => &mut self.kind5,
       MetaOp::Replacement { .. } => &mut self.replacement,
       MetaOp::Exclusion { .. } => &mut self.exclusion,
+      MetaOp::Vanish { .. } => &mut self.vanished,
       // No export holds another row.
       _ => return,
     };
@@ -100,7 +108,12 @@ impl RowCounts {
   }
 
   pub fn total(&self) -> u64 {
-    self.id_tombstone + self.address_tombstone + self.kind5 + self.replacement + self.exclusion
+    self.id_tombstone
+      + self.address_tombstone
+      + self.kind5
+      + self.replacement
+      + self.exclusion
+      + self.vanished
   }
 }
 

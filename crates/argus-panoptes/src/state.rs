@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use argus_meta::Snapshot;
 use argus_nostr::{Address, EventId, Pubkey};
@@ -9,6 +11,7 @@ use crate::{store::Reader, writer::POLL_ROWS};
 pub(crate) struct View<'a> {
   pub store: &'a Reader,
   pub db: Snapshot,
+  pub vanished: &'a BTreeMap<Pubkey, u64>,
 }
 
 impl View<'_> {
@@ -23,6 +26,9 @@ impl View<'_> {
       if judged.verdict != Verdict::Accept {
         self.load_doc(&mut state, id)?;
         continue;
+      }
+      if let Some(cutoff) = self.vanished.get(&event.pubkey) {
+        state.vanished.insert(event.pubkey, *cutoff);
       }
       let source = &judged.sourced.source_id;
       if let Some(removal) = self.db.removal(id, source, now)? {

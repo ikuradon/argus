@@ -1,0 +1,23 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # Read once at the start, never again.
+      - series: 'argus_ingest_vanish_last_read_timestamp_seconds{job="argus-ingest",source="stuck"}'
+        values: '0+0x4320'
+      # Read once a day.
+      - series: 'argus_ingest_vanish_last_read_timestamp_seconds{job="argus-ingest",source="read"}'
+        values: '0+0x1439 86400+0x1439 172800+0x1439'
+    alert_rule_test:
+      - eval_time: 47h
+        alertname: ArgusVanishRequestsUnread
+      - eval_time: 49h
+        alertname: ArgusVanishRequestsUnread
+        exp_alerts:
+          - exp_labels:
+              source: stuck
+              job: argus-ingest
+            exp_annotations:
+              summary: Argus has not read the requests to vanish (NIP-62) of a source for two days

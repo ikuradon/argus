@@ -1,5 +1,4 @@
 import { expect, searchBox, test } from './fixtures';
-// @ts-expect-error plain JS helper
 
 test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
   test('a search shows results and the chips of the expression', async ({ page, app }) => {
@@ -126,6 +125,26 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await expect(searchBox(page)).toHaveValue('猫 -(犬 OR 鳥) kind:42 t:nostr');
   });
 
+  test('the advanced form filters by language', async ({ page, app }) => {
+    await app.goto(page);
+    await page.getByTestId('advanced-button').click();
+    await page.locator('[data-field=all]').fill('猫');
+    await page.locator('[data-field=language]').selectOption('ja');
+    await expect(page.getByTestId('advanced-preview')).toHaveText('猫 language:ja');
+    await page.getByTestId('advanced-search').click();
+    await expect(searchBox(page)).toHaveValue('猫 language:ja');
+    await expect(page.getByTestId('results')).toBeVisible();
+    await expect(page.getByTestId('results').locator('li').first()).toBeVisible();
+  });
+
+  test('the advanced form writes following:', async ({ page, app }) => {
+    await app.goto(page);
+    await page.getByTestId('advanced-button').click();
+    await page.locator('[data-field=all]').fill('猫');
+    await page.locator('[data-field=following]').fill('alice@example.org');
+    await expect(page.getByTestId('advanced-preview')).toHaveText('猫 following:alice@example.org');
+  });
+
   test('the advanced form groups kinds, sets the order and runs the search', async ({ page, app }) => {
     await app.goto(page);
     await page.getByTestId('advanced-button').click();
@@ -134,7 +153,7 @@ test.describe('search, chips, paging, detail (T7 T8 T10 T11 T14)', () => {
     await page.locator('[data-kind="0"]').check();
     await page.locator('[data-sort=relevance]').check();
     await expect(page.getByTestId('advanced-preview')).toHaveText('猫 (kind:1 OR kind:0) sort:relevance');
-    await expect(page.getByTestId('advanced-ops')).toHaveText('5/5');
+    await expect(page.getByTestId('advanced-ops')).toHaveText('4/8');
     await page.getByTestId('advanced-search').click();
     await expect(searchBox(page)).toHaveValue('猫 (kind:1 OR kind:0) sort:relevance');
     await expect(page.getByTestId('results')).toBeVisible();

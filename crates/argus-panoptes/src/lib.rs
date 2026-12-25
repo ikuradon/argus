@@ -5,7 +5,6 @@ mod export;
 mod files;
 mod meta_check;
 mod migrate;
-mod migrate_events;
 #[doc(hidden)]
 pub mod observe;
 mod open;
@@ -22,11 +21,10 @@ pub use export::{
 pub use meta_check::now_unix as weekly_check_now;
 pub use meta_check::{CheckState, STATE_FILE, Verdict, check_stopped_store, read_state};
 pub use migrate::{Migrated, migrate_stopped_store};
-pub use migrate_events::{FirstCopyFailed, MigrateOptions, migrate_events};
 pub use store::{CommitPayload, Store};
 pub use writer::{
-  COMMIT_ADDRESS_BYTES, COMMIT_DELETION_TARGETS, Changes, Committed, Options, Recovery, Startup,
-  Writer,
+  COMMIT_ADDRESS_BYTES, COMMIT_DELETION_TARGETS, Changes, Committed, Options, ReactionKey,
+  Recovery, Startup, VanishPlan, Writer,
 };
 
 /// The journal records archived after `batch` (tests and checks).

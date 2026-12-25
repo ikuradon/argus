@@ -357,6 +357,7 @@ fn a_deletion_request_is_limited_only_by_the_absolute_input_limit() {
       content_bytes: 0,
       tags: 0,
       event_bytes: 0,
+      kind3_event_bytes: 0,
     };
     let exact = Pipeline::standard(bytes, tight, Denylist::default());
     assert_eq!(
@@ -476,4 +477,58 @@ fn tampered_id_above_policy_limit_cannot_create_a_shared_exclusion() {
     batch.apply(Input::Judged(judged), 10);
     assert!(batch.into_operations().is_empty());
   }
+}
+
+/// A follow list (kind 3) has its own whole-event limit and no tag-count limit: a list of 10,000
+/// `p` tags (about 0.75 MB) is accepted, one byte over `kind3_event_bytes` is not, and the limit
+/// is part of the version.
+#[test]
+fn follow_lists_have_their_own_byte_limit() {
+  let limits = SizeLimits::default();
+  let input = 1_310_720;
+  let pipeline = Pipeline::standard(input, limits, Denylist::default());
+  let mut list = fixture(3, 10, "", IdForm::Tao);
+  list.event.tags = (0..10_000)
+    .map(|n| vec!["p".into(), format!("{n:064x}")])
+    .collect();
+  sign_fixture(&mut list.event);
+  assert!(list.event.tags.len() > limits.tags);
+  assert!(serde_json::to_vec(&list.event).unwrap().len() > limits.event_bytes);
+  assert_eq!(
+    pipeline.evaluate(list.clone(), 10, &()).unwrap().verdict,
+    Verdict::Accept
+  );
+  // Exactly at the limit is accepted, one byte more is not.
+  let mut wire = fixture(3, 10, "", IdForm::Tao);
+  wire.event.tags = vec![vec!["p".into(), String::new()]];
+  let overhead = serde_json::to_vec(&wire.event).unwrap().len();
+  wire.event.tags[0][1] = "x".repeat(limits.kind3_event_bytes - overhead);
+  sign_fixture(&mut wire.event);
+  assert_eq!(
+    pipeline.evaluate(wire.clone(), 10, &()).unwrap().verdict,
+    Verdict::Accept
+  );
+  wire.event.tags[0][1].push('x');
+  sign_fixture(&mut wire.event);
+  expect_rejection(
+    pipeline.evaluate(wire, 10, &()).unwrap().verdict,
+    Rejection::Size,
+  );
+  // A post of the same size is over event_bytes.
+  let mut post = list;
+  post.event.kind = 1;
+  sign_fixture(&mut post.event);
+  expect_rejection(
+    pipeline.evaluate(post, 10, &()).unwrap().verdict,
+    Rejection::Size,
+  );
+  let smaller = Pipeline::standard(
+    input,
+    SizeLimits {
+      kind3_event_bytes: 512 * 1024,
+      ..limits
+    },
+    Denylist::default(),
+  );
+  assert_ne!(smaller.version(), pipeline.version());
 }

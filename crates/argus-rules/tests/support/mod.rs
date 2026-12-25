@@ -445,6 +445,7 @@ pub fn commit(state: &mut State, ops: Vec<Operation>) {
       Operation::Index(IndexOp::Remove(id)) => {
         state.documents.remove(&id);
       }
+      Operation::Index(IndexOp::Annotate(_) | IndexOp::Steps { .. }) | Operation::Reaction(_) => (),
       Operation::Meta(MetaOp::Replacement {
         address,
         replacement,

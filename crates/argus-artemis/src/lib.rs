@@ -32,6 +32,21 @@ pub enum SourceMessage {
     reply: oneshot::Sender<u64>,
   },
   Control(SourceControl),
+  /// Every request to vanish (kind 62) `source` holds has been sent before this message.
+  VanishRead {
+    source: SourceId,
+  },
+  /// Reactions `source` holds, for counting only, and how far they are read with these.
+  Reactions {
+    source: SourceId,
+    reactions: Vec<argus_proto::Reaction>,
+    progress: Option<argus_proto::ReactionProgress>,
+  },
+  /// Asks how far the reactions of `source` are counted; none before the first.
+  ReactionCursor {
+    source: SourceId,
+    reply: oneshot::Sender<Option<argus_proto::ReactionProgress>>,
+  },
   /// The cursor of the kind 5 history walk of `source`: every kind 5 event the relay held newer
   /// than `low` has been sent before this message. The writer commits it in the batch of the
   /// events it follows or a later one, never before them.

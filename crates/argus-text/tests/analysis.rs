@@ -1,18 +1,7 @@
-use argus_text::{
-  CjkQueryTokenizer, CjkTokenizer, JapaneseTokenizer, Media, StandardTokenizer, contains_cjk,
-  extract_features, normalize,
-};
-use tantivy_tokenizer_api::{Token, TokenStream, Tokenizer};
-
-fn tokens(mut tokenizer: impl Tokenizer, text: &str) -> Vec<Token> {
-  let mut stream = tokenizer.token_stream(text);
-  let mut result = Vec::new();
-  stream.process(&mut |token| result.push(token.clone()));
-  result
-}
+use argus_text::{Media, contains_cjk, extract_features, normalize};
 
 #[test]
-fn standard_folds_width_kana_and_retains_each_symbol() {
+fn normalize_folds_width_kana_and_variation_selectors() {
   for group in [
     ["ｶﾀｶﾅ", "カタカナ", "かたかな"],
     ["ＡＢＣ", "AbC", "abc"],
@@ -21,54 +10,13 @@ fn standard_folds_width_kana_and_retains_each_symbol() {
     assert_eq!(normalize(group[0]), normalize(group[1]));
     assert_eq!(normalize(group[1]), normalize(group[2]));
   }
-  let text = "ＡＢＣ ⚡🍣 ＼(＾▽＾)／";
-  let tokens = tokens(StandardTokenizer, text);
-  assert_eq!(
-    tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
-    vec!["abc", "⚡", "🍣", "\\", "(", "^", "▽", "^", ")", "/"]
-  );
-  assert_eq!(&text[tokens[0].offset_from..tokens[0].offset_to], "ＡＢＣ");
+  assert_eq!(normalize("ヶ"), "ゖ");
+  assert_eq!(normalize("ヶ月"), "ゖ月");
+  assert_ne!(normalize("ヶ月"), normalize("か月"));
+  assert_eq!(normalize("⚡︎"), "⚡");
+  assert_eq!(normalize("⚡️1️⃣"), "⚡1\u{20e3}");
   assert!(contains_cjk("𠮷 ㄅ 한 ｶ ー"));
   assert!(!contains_cjk("abc ⚡"));
-}
-
-#[test]
-fn unidic_segments_normalized_japanese() {
-  let tokenizer = JapaneseTokenizer::new().unwrap();
-  let input = "ｶﾀｶﾅでリンゴを食べる。";
-  let tokens = tokens(tokenizer, input);
-  assert!(tokens.len() > 4);
-  assert!(tokens.iter().any(|t| t.text == "りんご"));
-  assert!(
-    tokens
-      .iter()
-      .all(|t| input.get(t.offset_from..t.offset_to).is_some())
-  );
-}
-
-#[test]
-fn cjk_runs_emit_overlapping_bigrams_and_single_character_terms() {
-  let index = tokens(CjkTokenizer, "雪が降る ⚡");
-  let query = tokens(CjkQueryTokenizer, "雪が降");
-  assert_eq!(
-    query
-      .iter()
-      .map(|token| token.text.as_str())
-      .collect::<Vec<_>>(),
-    vec!["雪が", "が降"]
-  );
-  assert!(query.iter().all(|q| {
-    index
-      .iter()
-      .any(|i| i.text == q.text && i.position == q.position)
-  }));
-  assert_eq!(tokens(CjkQueryTokenizer, "雪")[0].text, "雪");
-  assert!(
-    index
-      .iter()
-      .any(|token| token.text == "降" && token.position == 2)
-  );
-  assert!(!index.iter().any(|token| token.text.contains(' ')));
 }
 
 #[test]
@@ -109,52 +57,5 @@ fn finds_markdown_and_links_adjacent_to_japanese_text() {
       "image.example.invalid",
       "video.example.invalid"
     ]
-  );
-}
-
-#[test]
-fn standard_splits_latin_and_cjk_and_keeps_whole_emoji() {
-  let input = "Rustを勉強 iPhone１２を買う 🇯🇵🇺🇸 👍🏽 👨‍👩‍👧 ⚡️1️⃣";
-  let tokens = tokens(StandardTokenizer, input);
-  assert_eq!(
-    tokens
-      .iter()
-      .map(|token| token.text.as_str())
-      .collect::<Vec<_>>(),
-    [
-      "rust",
-      "を勉強",
-      "iphone12",
-      "を買う",
-      "🇯🇵",
-      "🇺🇸",
-      "👍🏽",
-      "👨‍👩‍👧",
-      "⚡",
-      "1\u{20e3}",
-    ]
-  );
-  for token in &tokens[4..] {
-    assert_eq!(
-      normalize(&input[token.offset_from..token.offset_to]),
-      token.text
-    );
-  }
-  assert_eq!(&input[tokens[8].offset_from..tokens[8].offset_to], "⚡️");
-  assert_eq!(normalize("⚡︎"), "⚡");
-}
-
-#[test]
-fn small_kana_and_the_final_character_of_a_cjk_run_are_searchable() {
-  assert_eq!(normalize("ヶ"), "ゖ");
-  assert_eq!(normalize("ヶ月"), "ゖ月");
-  assert_ne!(normalize("ヶ月"), normalize("か月"));
-  let index = tokens(CjkTokenizer, "雪が降る！");
-  let query = tokens(CjkQueryTokenizer, "る");
-  assert_eq!(query[0].text, "る");
-  assert!(
-    index
-      .iter()
-      .any(|token| token.text == query[0].text && token.position == 3)
   );
 }

@@ -2,7 +2,7 @@
 //! with external versioning.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::{BTreeMap, BTreeSet, VecDeque},
   num::NonZeroUsize,
   path::PathBuf,
@@ -23,9 +23,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::{
-  REBUILD_REQUEST, RECONCILE_REQUEST,
+  DROP_PREVIOUS_REQUEST, REBUILD_REQUEST, RECONCILE_REQUEST,
   metrics::Metrics,
-  mirror::{Failure, Mirror, Tuning, unix_now},
+  mirror::{Failure, Mirror, RolledBack, Tuning, unix_now},
   target::Target,
   write_sources,
 };
@@ -193,6 +193,8 @@ struct Index {
   uuid: String,
   /// The mapping version recorded at creation.
   mapping: Option<u32>,
+  /// The only top-level fields it takes (an older mapping); None is all of today's.
+  fields: Option<BTreeSet<String>>,
   /// Id to external version and document.
   docs: BTreeMap<String, (u64, Value)>,
 }
@@ -211,6 +213,8 @@ enum Fault {
   /// The first item is refused for good.
   Reject,
 }
+
+type StateCheck = Box<dyn Fn(&MirrorState, &BTreeMap<String, (u64, Value)>)>;
 
 #[derive(Default)]
 struct Server {
@@ -235,8 +239,23 @@ struct Server {
   down: bool,
   /// What every bulk request and page of the id scan takes.
   slow: Option<Duration>,
+  /// Bulk requests to this index are not answered until the flag is set.
+  held_back: Option<(String, Rc<Cell<bool>>)>,
   /// Run when the next bulk request arrives: a commit during a fill.
   on_bulk: Option<Box<dyn FnOnce()>>,
+  /// Requests answered until the process dies: every one after them fails for good.
+  lives: Option<usize>,
+  /// Requests received.
+  requests: usize,
+  /// Run at every request with its number: commits while the mirror works.
+  on_request: Option<Box<dyn FnMut(usize)>>,
+  /// Looks at every state written, with the documents of the index searched then.
+  on_state: Option<StateCheck>,
+  previous: Option<MirrorState>,
+  /// No index can be created.
+  no_new_index: bool,
+  /// Bulk requests to this index are answered 503 for every item.
+  red: Option<String>,
   /// Refresh intervals set, as `(index, interval)`.
   intervals: Vec<(String, String)>,
   /// Operations received, for asserting what a step sends.
@@ -295,6 +314,16 @@ fn apply(index: &mut Index, op: &BulkOp) -> (String, u16, BulkOutcome) {
       document,
     } => {
       let id = id.to_hex();
+      if let Some(fields) = &index.fields
+        && let Some(field) = document
+          .as_object()
+          .unwrap()
+          .keys()
+          .find(|field| !fields.contains(*field))
+      {
+        let reason = format!("strict_dynamic_mapping_exception: {field}");
+        return (id, 400, BulkOutcome::Rejected(reason));
+      }
       match index.docs.get(&id) {
         Some((held, _)) if held >= version => (id, 409, BulkOutcome::VersionConflict),
         _ => {
@@ -333,6 +362,20 @@ impl Fake {
   }
 
   fn answers(&self) -> Result<(), Error> {
+    let (number, hook) = {
+      let mut server = self.0.borrow_mut();
+      match &mut server.lives {
+        Some(0) => return Err(Error::Decode),
+        Some(lives) => *lives -= 1,
+        None => {}
+      }
+      server.requests += 1;
+      (server.requests, server.on_request.take())
+    };
+    if let Some(mut hook) = hook {
+      hook(number);
+      self.0.borrow_mut().on_request = Some(hook);
+    }
     match self.0.borrow().down {
       true => Err(Error::Unreachable),
       false => Ok(()),
@@ -348,7 +391,11 @@ impl Target for &Fake {
 
   async fn put_state(&self, state: &MirrorState) -> Result<(), Error> {
     self.answers()?;
-    self.0.borrow_mut().state = Some(state.clone());
+    let mut server = self.0.borrow_mut();
+    if let (Some(check), Some(alias)) = (&server.on_state, &server.alias) {
+      check(state, &server.indexes[alias].docs);
+    }
+    server.state = Some(state.clone());
     Ok(())
   }
 
@@ -404,6 +451,44 @@ impl Target for &Fake {
     Ok(())
   }
 
+  async fn previous(&self) -> Result<Option<MirrorState>, Error> {
+    self.answers()?;
+    Ok(self.0.borrow().previous.clone())
+  }
+
+  async fn put_previous(&self, previous: &MirrorState) -> Result<(), Error> {
+    self.answers()?;
+    self.0.borrow_mut().previous = Some(previous.clone());
+    Ok(())
+  }
+
+  async fn delete_previous(&self) -> Result<(), Error> {
+    self.answers()?;
+    self.0.borrow_mut().previous = None;
+    Ok(())
+  }
+
+  async fn index_of(&self, uuid: &str) -> Result<Option<String>, Error> {
+    self.answers()?;
+    let server = self.0.borrow();
+    let held = server.indexes.iter().find(|(_, index)| index.uuid == uuid);
+    Ok(held.map(|(name, _)| name.clone()))
+  }
+
+  async fn mapped_fields(&self, index: &str) -> Result<BTreeSet<String>, Error> {
+    self.answers()?;
+    let server = self.0.borrow();
+    let held = server.indexes.get(index).ok_or_else(missing_index)?;
+    Ok(held.fields.clone().unwrap_or_else(|| {
+      mapping::events_index_body()["mappings"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+    }))
+  }
+
   async fn mapping_version(&self, index: &str) -> Result<Option<u32>, Error> {
     self.answers()?;
     let server = self.0.borrow();
@@ -413,11 +498,19 @@ impl Target for &Fake {
   async fn create_index(&self, index: &str) -> Result<String, Error> {
     self.answers()?;
     let mut server = self.0.borrow_mut();
+    if server.no_new_index {
+      return Err(Error::Status {
+        status: 400,
+        kind: Some("refused_by_the_test".into()),
+        reason: None,
+      });
+    }
     server.created += 1;
     let uuid = format!("uuid-{}", server.created);
     let entry = server.indexes.entry(index.into()).or_insert_with(|| Index {
       uuid,
       mapping: Some(mapping::MAPPING_VERSION),
+      fields: None,
       docs: BTreeMap::new(),
     });
     Ok(entry.uuid.clone())
@@ -465,6 +558,12 @@ impl Target for &Fake {
 
   async fn bulk(&self, index: &str, ops: &[BulkOp]) -> Result<Vec<BulkItem>, Error> {
     self.delay().await;
+    let held_back = self.0.borrow().held_back.clone();
+    if let Some((_, answered)) = held_back.filter(|(held, _)| held == index) {
+      while !answered.get() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+    }
     self.answers()?;
     let mut server = self.0.borrow_mut();
     if let Some(commit) = server.on_bulk.take() {
@@ -476,6 +575,7 @@ impl Target for &Fake {
     }
     server.sent.extend(ops.iter().map(name));
     let poison = server.poison.clone();
+    let red = server.red.as_deref() == Some(index);
     let Some(held) = server.indexes.get_mut(index) else {
       return Ok(
         ops
@@ -491,6 +591,7 @@ impl Target for &Fake {
     let mut items = Vec::new();
     for (n, op) in ops.iter().enumerate() {
       let (id, status, outcome) = match fault {
+        _ if red => (name(op).1, 503, BulkOutcome::Retry),
         Some(Fault::Partial) if n % 2 == 1 => (name(op).1, 429, BulkOutcome::Retry),
         Some(Fault::Reject) if n == 0 => (
           name(op).1,
@@ -695,6 +796,114 @@ async fn documents_carry_the_original_its_sources_and_judgement() {
   );
   assert_eq!(document["event"], original);
   assert!(document["seq"].as_u64() > document["origin_seq"].as_u64());
+}
+
+#[tokio::test]
+async fn a_scored_document_is_indexed_again_with_its_scores() {
+  let mut store = Store::new();
+  store.commit((0..3).map(note));
+  let fake = Fake::default();
+  let (mut mirror, _) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  fake.sent();
+  store
+    .writer
+    .annotate(
+      vec![argus_proto::ScoreRecord {
+        id: id(1),
+        ml: Some(argus_proto::MlScore {
+          v: "laya-x".into(),
+          spam: 91,
+          nsfw: 4,
+        }),
+        emb: None,
+      }],
+      argus_proto::SpoolPosition {
+        file: "00000000000000000001.jsonl".into(),
+        offset: 1,
+        complete: true,
+      },
+      &store.metrics,
+    )
+    .unwrap();
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  assert_eq!(fake.sent(), [("index".into(), hex_id(1))]);
+  let document = held_document(&fake, &hex_id(1));
+  assert_eq!(
+    (&document["spam"], &document["nsfw"], &document["ml"]),
+    (
+      &serde_json::json!(91),
+      &serde_json::json!(4),
+      &serde_json::json!("laya-x")
+    )
+  );
+  // Same origin: live never delivers it again.
+  assert!(document["seq"].as_u64() > document["origin_seq"].as_u64());
+  // A second source rewrites it: the scores stay.
+  store.commit([judged(1, 1, vec![], "relay-b")]);
+  mirror.step().await.unwrap();
+  assert_eq!(held_document(&fake, &hex_id(1))["spam"], 91);
+  assert!(held_document(&fake, &hex_id(2)).get("spam").is_none());
+}
+
+#[tokio::test]
+async fn an_embedded_document_carries_its_vector_and_version_also_after_a_put() {
+  let dimensions = argus_os::mapping::EMB_DIMENSIONS;
+  let mut store = Store::new();
+  store.commit((0..3).map(note));
+  let fake = Fake::default();
+  let (mut mirror, _) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  fake.sent();
+  let values: Vec<i8> = (0..dimensions)
+    .map(|n| ((n % 255) as i16 - 127) as i8)
+    .collect();
+  let record = |id, q: Option<Vec<i8>>| argus_proto::ScoreRecord {
+    id,
+    ml: None,
+    emb: Some(argus_proto::EmbScore {
+      v: "ruri-x".into(),
+      s: q.as_ref().map(|_| 0.5),
+      q,
+    }),
+  };
+  store
+    .writer
+    .annotate(
+      vec![record(id(1), Some(values.clone())), record(id(2), None)],
+      argus_proto::SpoolPosition {
+        file: "00000000000000000001.jsonl".into(),
+        offset: 2,
+        complete: true,
+      },
+      &store.metrics,
+    )
+    .unwrap();
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  let document = held_document(&fake, &hex_id(1));
+  assert_eq!(document["emb_v"], "ruri-x");
+  let vector: Vec<f64> = document["emb"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|value| value.as_f64().unwrap())
+    .collect();
+  assert_eq!(vector.len(), dimensions);
+  for (got, q) in vector.iter().zip(&values) {
+    assert_eq!(*got, f64::from(*q) * 0.5);
+  }
+  // Empty after cleaning: the version without a vector.
+  let empty = held_document(&fake, &hex_id(2));
+  assert_eq!(empty["emb_v"], "ruri-x");
+  assert!(empty.get("emb").is_none());
+  // A second source rewrites it: the vector stays (events.redb keeps it, design §5.4).
+  store.commit([judged(1, 1, vec![], "relay-b")]);
+  mirror.step().await.unwrap();
+  let document = held_document(&fake, &hex_id(1));
+  assert_eq!(document["emb"].as_array().unwrap().len(), dimensions);
+  assert!(held_document(&fake, &hex_id(0)).get("emb_v").is_none());
 }
 
 fn committed(batch: u64, max_seq: u64) -> Committed {
@@ -1099,7 +1308,8 @@ async fn a_state_ahead_of_the_store_or_a_requested_backfill_rebuilds() {
   let metrics = Arc::new(Metrics::new().unwrap());
   let mut third = Mirror::new(&fake, store.db(), store.root(), metrics, tuning(), true);
   third.step().await.unwrap();
-  assert_eq!(fake.indexes(), ["argus-events-v3"]);
+  // The index the alias left is kept.
+  assert_eq!(fake.indexes(), ["argus-events-v2", "argus-events-v3"]);
   assert_mirrored(&fake, &store);
   // Once: the next batch is a difference.
   fake.sent();
@@ -1110,7 +1320,7 @@ async fn a_state_ahead_of_the_store_or_a_requested_backfill_rebuilds() {
   // Asked for with a request file, while it runs.
   store.request(REBUILD_REQUEST);
   third.step().await.unwrap();
-  assert_eq!(fake.indexes(), ["argus-events-v4"]);
+  assert_eq!(fake.indexes(), ["argus-events-v3", "argus-events-v4"]);
   assert!(!store.root().join(REBUILD_REQUEST).exists(), "done");
   assert_mirrored(&fake, &store);
 }
@@ -1199,14 +1409,23 @@ async fn an_index_of_another_mapping_version_is_rebuilt() {
   let fake = Fake::default();
   mirror(&fake, &store).0.step().await.unwrap();
 
-  // An older mapping, then an index from before versions were recorded.
-  for (mapping, next) in [(Some(1), "argus-events-v2"), (None, "argus-events-v3")] {
+  // An older mapping (an upgrade), a newer one (a rollback), then an index from before versions
+  // were recorded.
+  for (mapping, kept, next) in [
+    (Some(1), "argus-events-v1", "argus-events-v2"),
+    (
+      Some(mapping::MAPPING_VERSION + 1),
+      "argus-events-v2",
+      "argus-events-v3",
+    ),
+    (None, "argus-events-v3", "argus-events-v4"),
+  ] {
     let alias = fake.0.borrow().alias.clone().unwrap();
     fake.0.borrow_mut().indexes.get_mut(&alias).unwrap().mapping = mapping;
     let (mut restarted, metrics) = mirror(&fake, &store);
     restarted.step().await.unwrap();
     assert_eq!(fake.0.borrow().alias.as_deref(), Some(next));
-    assert_eq!(fake.indexes(), [next]);
+    assert_eq!(fake.indexes(), [kept, next]);
     assert_eq!(metrics.indexed.get(), 5);
     assert_mirrored(&fake, &store);
   }
@@ -1261,11 +1480,14 @@ async fn a_requested_backfill_resumes_the_fill_under_way() {
   assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
 
   // Left on the command line: the same fill goes on, then a completed one is built again.
-  for (expected, created) in [("argus-events-v2", 2), ("argus-events-v3", 3)] {
+  for (kept, expected, created) in [
+    ("argus-events-v1", "argus-events-v2", 2),
+    ("argus-events-v2", "argus-events-v3", 3),
+  ] {
     let metrics = Arc::new(Metrics::new().unwrap());
     let mut restarted = Mirror::new(&fake, store.db(), store.root(), metrics, tuning(), true);
     restarted.step().await.unwrap();
-    assert_eq!(fake.indexes(), [expected]);
+    assert_eq!(fake.indexes(), [kept, expected]);
     assert_eq!(fake.0.borrow().created, created);
     assert_mirrored(&fake, &store);
   }
@@ -1532,7 +1754,6 @@ async fn a_rebuild_keeps_the_searched_indexs_state_fresh_until_the_alias_moves()
   let (mut first, _) = mirror(&fake, &store);
   assert!(first.step().await.unwrap());
   drop(first);
-  store.commit([note(10)]);
   let old = MirrorState {
     updated_at: 0,
     ..fake.state()
@@ -1611,6 +1832,639 @@ async fn a_large_fill_is_built_and_sent_in_parallel_without_refresh() {
   assert_mirrored(&fake, &store);
 }
 
+/// The changes of [`rebuild_dying_after`], in order: additions, a second source (a rewrite), kind 5
+/// deletions of what the fill has, will have and what came meanwhile, and an expiry.
+fn change(store: &mut Store, step: usize) {
+  match step {
+    0 => store.commit([note(60), judged(39, 1, vec![], "relay-b")]),
+    1 => store.commit([deletion(100, &[0, 38])]),
+    2 => store.commit([note(61), note(62), judged(1, 1, vec![], "relay-b")]),
+    3 => store.commit([deletion(101, &[1, 60])]),
+    4 => store.purge(unix_now() + 2000),
+    5 => store.commit([deletion(102, &[61, 20]), note(63)]),
+    // To the end, what was filled first goes: a fill that ran cannot meet it again.
+    _ => {
+      let n = step as u64;
+      store.commit([note(300 + n), deletion(500 + n, &[n - 4])]);
+    }
+  }
+}
+
+const CHANGES: usize = 40;
+
+/// Rebuild an index of 40 documents while the store changes at every seventh request, dying after
+/// `lives` requests; start again; go back to the old index, dying after `rollback_lives` requests
+/// of that; start again. Whether each of the two deaths came before the work was done.
+async fn rebuild_dying_after(lives: usize, rollback_lives: usize) -> (bool, bool) {
+  let store = Rc::new(RefCell::new(Store::new()));
+  store.borrow_mut().commit(
+    (0..39)
+      .map(note)
+      .chain([note(39), expiring(40, unix_now() + 1000)]),
+  );
+  let fake = Fake::default();
+  let (mut first, metrics) = mirror(&fake, &store.borrow());
+  first.step().await.unwrap();
+  drop(first);
+  // `gone` rows go as soon as the searched index has them, as after the retention.
+  let progress = Arc::clone(&metrics.progress);
+  store.borrow_mut().writer.set_mirrored(Box::new(move || {
+    progress
+      .acked_seq
+      .load(std::sync::atomic::Ordering::Acquire)
+  }));
+
+  let next = Rc::new(RefCell::new(0));
+  {
+    let mut server = fake.0.borrow_mut();
+    let (store, next) = (Rc::clone(&store), Rc::clone(&next));
+    let from = server.requests;
+    server.on_request = Some(Box::new(move |number| {
+      let mut next = next.borrow_mut();
+      if (number - from + lives).is_multiple_of(7) && *next < CHANGES {
+        change(&mut store.borrow_mut(), *next);
+        // What makes the pruning run.
+        store.borrow_mut().purge(unix_now() + 10);
+        *next += 1;
+      }
+    }));
+  }
+  // Whatever is searched holds what its state says, and no state goes back.
+  {
+    let db = store.borrow().db();
+    let last = RefCell::new(0);
+    fake.0.borrow_mut().on_state = Some(Box::new(move |state, docs| {
+      let reader = Reader::of(&*db).unwrap();
+      for (seq, id) in reader.seqs(0, state.max_seq, usize::MAX).unwrap() {
+        let held = docs.get(&id.to_hex()).map(|(version, _)| *version);
+        assert_eq!(held, Some(seq), "a document is missing");
+      }
+      if reader.payload().unwrap().max_seq == state.max_seq {
+        assert_eq!(
+          docs.len(),
+          reader.sorted_ids().unwrap().len(),
+          "one is back"
+        );
+      }
+      assert!(state.max_seq >= last.replace(state.max_seq), "went back");
+    }));
+  }
+
+  let start = || {
+    Mirror::new(
+      &fake,
+      store.borrow().db(),
+      store.borrow().root(),
+      Arc::clone(&metrics),
+      // Writing the state is tried again for as long as an outage may last.
+      Tuning {
+        outage_limit: Duration::from_millis(50),
+        ..tuning()
+      },
+      false,
+    )
+  };
+  let settle = async || {
+    let mut mirror = start();
+    while mirror.step().await.unwrap() {}
+  };
+  store.borrow().request(REBUILD_REQUEST);
+  fake.0.borrow_mut().lives = Some(lives);
+  let died = start().step().await.is_err();
+  fake.0.borrow_mut().lives = None;
+  settle().await;
+  while *next.borrow() < CHANGES {
+    settle().await;
+  }
+  settle().await;
+  assert_mirrored(&fake, &store.borrow());
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_eq!(fake.indexes(), ["argus-events-v1", "argus-events-v2"]);
+  assert_eq!(fake.0.borrow().fill, None);
+  assert_eq!(metrics.rejected.get(), 0);
+  let floor = store.borrow().writer.payload().gone_floor;
+  assert!(floor > 50, "the log of removals was pruned meanwhile");
+
+  // More comes and goes while the old index rests, then back to it: its position is older.
+  store
+    .borrow_mut()
+    .commit([note(90), deletion(103, &[62, 19])]);
+  settle().await;
+  fake.0.borrow_mut().on_state = None;
+  let refused = || !store.borrow().root().join(REBUILD_REQUEST).exists();
+  assert!(refused());
+  fake.0.borrow_mut().lives = Some(rollback_lives);
+  let rollback_died = start().roll_back().await.is_err();
+  fake.0.borrow_mut().lives = None;
+  // From the moment the old index is searched it holds nothing that was removed since.
+  let nothing_removed_is_found = || {
+    let store = store.borrow();
+    let held = store.documents();
+    for id in fake.documents().keys() {
+      assert!(held.contains_key(id), "a removed document is back");
+    }
+  };
+  nothing_removed_is_found();
+  if rollback_died {
+    // Run again; one that had only to forget the index is done.
+    let _ = start().roll_back().await;
+  }
+  nothing_removed_is_found();
+  store.borrow_mut().commit([note(91), deletion(104, &[90])]);
+  settle().await;
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
+  assert_eq!(
+    fake.indexes(),
+    ["argus-events-v1"],
+    "the other is left over"
+  );
+  assert_mirrored(&fake, &store.borrow());
+  assert_eq!(fake.0.borrow().previous, None);
+  (died, rollback_died)
+}
+
+/// The process dies at each request of a rebuild in turn, so in every phase of it: creating the
+/// index, the fill, catching up, comparing, and either side of the swap. Likewise a rollback.
+#[test]
+fn a_rebuild_or_rollback_that_dies_at_any_request_loses_and_revives_nothing() {
+  const LANES: usize = 16;
+  let deaths = std::thread::scope(|scope| {
+    let lanes: Vec<_> = (0..LANES)
+      .map(|lane| {
+        scope.spawn(move || {
+          let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+          let (mut deaths, mut rollback_deaths) = (0, 0);
+          for lives in (lane..).step_by(LANES) {
+            let (died, rollback_died) = runtime.block_on(rebuild_dying_after(lives, lives));
+            deaths += usize::from(died);
+            rollback_deaths += usize::from(rollback_died);
+            if !died {
+              break;
+            }
+          }
+          (deaths, rollback_deaths)
+        })
+      })
+      .collect();
+    lanes
+      .into_iter()
+      .map(|lane| lane.join().unwrap())
+      .fold((0, 0), |sum, lane| (sum.0 + lane.0, sum.1 + lane.1))
+  });
+  assert!(deaths.0 > 60, "{deaths:?}");
+  assert!(deaths.1 >= 7, "{deaths:?}");
+}
+
+#[tokio::test]
+async fn the_searched_index_follows_the_store_during_a_rebuild() {
+  let store = Rc::new(RefCell::new(Store::new()));
+  store.borrow_mut().commit((0..200).map(note));
+  let fake = Fake::default();
+  let (mut first, _) = mirror(&fake, &store.borrow());
+  first.step().await.unwrap();
+  drop(first);
+  let old = fake.state().index_uuid;
+  fake.0.borrow_mut().slow = Some(Duration::from_millis(20));
+  store.borrow().request(REBUILD_REQUEST);
+  let (mut rebuilding, metrics) = mirror(&fake, &store.borrow());
+
+  let mut seen = 0;
+  let writes = async {
+    for n in 300.. {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      store
+        .borrow_mut()
+        .commit([note(n), deletion(n + 1000, &[n - 300])]);
+      let wanted = store.borrow().published().max_seq;
+      while fake.state().max_seq < wanted {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      if fake.state().index_uuid == old {
+        assert_eq!(fake.alias().as_deref(), Some("argus-events-v1"));
+        assert!(fake.documents().contains_key(&hex_id(n)));
+        assert!(!fake.documents().contains_key(&hex_id(n - 300)));
+        assert_eq!(metrics.rebuilding.get(), 1);
+        seen += 1;
+      }
+    }
+  };
+  tokio::select! {
+    worked = rebuilding.step() => assert!(worked.unwrap()),
+    () = writes => unreachable!("the writes never end"),
+  }
+  assert!(seen >= 3, "{seen} changes were searched before the swap");
+  assert_eq!(metrics.rebuilding.get(), 0);
+  while rebuilding.step().await.unwrap() {}
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_mirrored(&fake, &store.borrow());
+}
+
+/// The searched index can end ahead of the filled one: it was being written while the fill was done.
+#[tokio::test]
+async fn a_search_does_not_go_back_when_the_searched_index_was_ahead_at_the_swap() {
+  let store = Rc::new(RefCell::new(Store::new()));
+  store.borrow_mut().commit((0..10).map(note));
+  let fake = Fake::default();
+  let (mut first, _) = mirror(&fake, &store.borrow());
+  first.step().await.unwrap();
+  drop(first);
+  let answered = Rc::new(Cell::new(false));
+  {
+    let last = RefCell::new(0);
+    let mut server = fake.0.borrow_mut();
+    server.held_back = Some(("argus-events-v1".into(), Rc::clone(&answered)));
+    server.on_state = Some(Box::new(move |state, _| {
+      assert!(state.max_seq >= last.replace(state.max_seq), "went back");
+    }));
+  }
+  store.borrow_mut().commit([note(10)]);
+  store.borrow().request(REBUILD_REQUEST);
+  let (mut rebuilding, metrics) = mirror(&fake, &store.borrow());
+  let late = async {
+    // The new index is filled and has caught up; the old one still waits for its first request.
+    let filled = |fake: &Fake| {
+      let server = fake.0.borrow();
+      let fill = server.fill.as_ref().map(|fill| fill.max_seq);
+      fill == Some(store.borrow().published().max_seq)
+    };
+    while !filled(&fake) {
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(metrics.rebuilding.get(), 1);
+    store.borrow_mut().commit([note(11), deletion(100, &[3])]);
+    answered.set(true);
+  };
+  let (worked, ()) = tokio::join!(rebuilding.step(), late);
+  assert!(worked.unwrap());
+  let swapped = fake.0.borrow().swapped_fill.clone().unwrap();
+  assert_eq!(swapped.max_seq, store.borrow().published().max_seq);
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_mirrored(&fake, &store.borrow());
+}
+
+#[tokio::test]
+async fn an_older_index_takes_only_its_own_fields_during_a_rebuild() {
+  let store = Rc::new(RefCell::new(Store::new()));
+  store.borrow_mut().commit((0..20).map(note));
+  let fake = Fake::default();
+  let (mut first, _) = mirror(&fake, &store.borrow());
+  first.step().await.unwrap();
+  drop(first);
+  {
+    let mut server = fake.0.borrow_mut();
+    let index = server.indexes.get_mut("argus-events-v1").unwrap();
+    index.mapping = Some(mapping::MAPPING_VERSION - 1);
+    let fields = ["id", "seq", "origin_seq", "kind", "event"];
+    index.fields = Some(fields.map(str::to_owned).into());
+  }
+  let during = Rc::clone(&store);
+  fake.0.borrow_mut().on_bulk = Some(Box::new(move || during.borrow_mut().commit([note(20)])));
+  let (mut upgraded, metrics) = mirror(&fake, &store.borrow());
+  while upgraded.step().await.unwrap() {}
+  assert_eq!(metrics.rejected.get(), 0);
+  assert_mirrored(&fake, &store.borrow());
+  let server = fake.0.borrow();
+  let fields = |index: &str| {
+    let document = &server.indexes[index].docs[&hex_id(20)].1;
+    document.as_object().unwrap().len()
+  };
+  assert_eq!(fields("argus-events-v1"), 5);
+  assert!(fields("argus-events-v2") > 5);
+}
+
+/// A store with ten notes, their index, and a rebuild asked for.
+async fn about_to_rebuild() -> (Rc<RefCell<Store>>, Fake) {
+  let mut store = Store::new();
+  store.commit((0..10).map(note));
+  let fake = Fake::default();
+  let (mut first, _) = mirror(&fake, &store);
+  first.step().await.unwrap();
+  store.request(REBUILD_REQUEST);
+  (Rc::new(RefCell::new(store)), fake)
+}
+
+/// Whatever phase a rebuild died in, going back leaves nothing of it for any release to take up.
+#[tokio::test]
+async fn a_rollback_before_the_swap_gives_the_rebuild_up() {
+  let mut given_up = 0;
+  for lives in 0.. {
+    let (store, fake) = about_to_rebuild().await;
+    let old = fake.state();
+    fake.0.borrow_mut().lives = Some(lives);
+    let (mut rebuilding, _) = mirror(&fake, &store.borrow());
+    // Writing the state is tried again for as long as an outage may last.
+    rebuilding.set_outage_limit(Duration::from_millis(50));
+    let died = rebuilding.step().await.is_err();
+    fake.0.borrow_mut().lives = None;
+    if fake.alias().as_deref() == Some("argus-events-v2") {
+      break;
+    }
+    if !died {
+      continue;
+    }
+    given_up += 1;
+    let (back, _) = mirror(&fake, &store.borrow());
+    let index = "argus-events-v1".to_owned();
+    assert_eq!(
+      back.roll_back().await.unwrap(),
+      RolledBack::RebuildGivenUp { index }
+    );
+    assert_eq!(fake.indexes(), ["argus-events-v1"]);
+    assert_eq!(fake.state().index_uuid, old.index_uuid);
+    let server = fake.0.borrow();
+    assert_eq!((&server.fill, &server.previous), (&None, &None));
+  }
+  assert!(given_up > 20, "{given_up}");
+}
+
+/// A rebuild asked for but not begun has not deleted the index kept before: only it is given up.
+#[tokio::test]
+async fn a_rollback_gives_up_a_rebuild_that_has_not_begun_and_keeps_the_kept_index() {
+  let (store, fake) = about_to_rebuild().await;
+  let (mut rebuilding, _) = mirror(&fake, &store.borrow());
+  while rebuilding.step().await.unwrap() {}
+  store.borrow().request(REBUILD_REQUEST);
+  let (back, metrics) = mirror(&fake, &store.borrow());
+  let index = "argus-events-v2".to_owned();
+  assert_eq!(
+    back.roll_back().await.unwrap(),
+    RolledBack::RebuildGivenUp { index }
+  );
+  assert_eq!(fake.indexes(), ["argus-events-v1", "argus-events-v2"]);
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  std::fs::remove_file(store.borrow().root().join(REBUILD_REQUEST)).unwrap();
+
+  // It does not go back to an index that refuses the removals.
+  store.borrow_mut().commit([deletion(100, &[3])]);
+  fake.fault([Fault::Reject]);
+  let error = back.roll_back().await.unwrap_err().to_string();
+  assert!(error.contains("does not take the removals"), "{error}");
+  assert_eq!(metrics.rejected.get(), 1);
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+
+  let RolledBack::To { index, removed, .. } = back.roll_back().await.unwrap() else {
+    panic!("there is no rebuild any more");
+  };
+  assert_eq!((index.as_str(), removed), ("argus-events-v1", 1));
+}
+
+/// Until its state is written, the fill is all that says what the first index holds.
+#[tokio::test]
+async fn a_rollback_leaves_a_first_index_whose_state_is_not_written() {
+  let (store, fake) = about_to_rebuild().await;
+  std::fs::remove_file(store.borrow().root().join(REBUILD_REQUEST)).unwrap();
+  let fill = fake.0.borrow_mut().state.take().unwrap();
+  fake.0.borrow_mut().fill = Some(fill.clone());
+  let (back, _) = mirror(&fake, &store.borrow());
+  assert!(back.roll_back().await.is_err());
+  assert_eq!(fake.0.borrow().fill, Some(fill));
+  assert_eq!(fake.indexes(), ["argus-events-v1"]);
+}
+
+/// A resumed fill compares ids, which does not show a document written again meanwhile.
+#[tokio::test]
+async fn a_resumed_fill_takes_rewrites_that_never_stop() {
+  const NOTES: u64 = 2000;
+  let mut first = Store::new();
+  first.commit((0..NOTES).map(note));
+  let fake = Fake::default();
+  let (mut filled, _) = mirror(&fake, &first);
+  filled.step().await.unwrap();
+  first.request(REBUILD_REQUEST);
+  let store = Rc::new(RefCell::new(first));
+  fake.0.borrow_mut().lives = Some(40);
+  let start = |metrics: &Arc<Metrics>| {
+    // Few requests, so that the rewrites last beyond the comparison.
+    let tuning = Tuning {
+      batch_ops: 200,
+      checkpoint_docs: 200,
+      scan_page: 500,
+      // Its requests would count as well.
+      heartbeat: Duration::from_secs(60),
+      outage_limit: Duration::from_millis(50),
+      ..tuning()
+    };
+    let store = store.borrow();
+    Mirror::new(
+      &fake,
+      store.db(),
+      store.root(),
+      Arc::clone(metrics),
+      tuning,
+      false,
+    )
+  };
+  let metrics = Arc::new(Metrics::new().unwrap());
+  let mut dying = start(&metrics);
+  assert!(dying.step().await.is_err());
+  assert!(fake.0.borrow().fill.as_ref().unwrap().max_seq > 0);
+  fake.0.borrow_mut().lives = None;
+  let next = Rc::new(Cell::new(0));
+  {
+    let (store, next) = (Rc::clone(&store), Rc::clone(&next));
+    fake.0.borrow_mut().on_request = Some(Box::new(move |_| {
+      // Each document once: a later rewrite would hide that this one was missed.
+      let n = next.replace(next.get() + 1);
+      if n >= NOTES {
+        return;
+      }
+      let store = &mut *store.borrow_mut();
+      let score = argus_proto::ScoreRecord {
+        id: id(n),
+        ml: Some(argus_proto::MlScore {
+          v: "laya-x".into(),
+          spam: 1,
+          nsfw: 1,
+        }),
+        emb: None,
+      };
+      let position = argus_proto::SpoolPosition {
+        file: "00000000000000000001.jsonl".into(),
+        offset: n + 1,
+        complete: false,
+      };
+      store
+        .writer
+        .annotate(vec![score], position, &store.metrics)
+        .unwrap();
+    }));
+  }
+  let mut resumed = start(&metrics);
+  resumed.step().await.unwrap();
+  assert!(next.get() < NOTES, "the rewrites ended too early");
+  fake.0.borrow_mut().on_request = None;
+  while resumed.step().await.unwrap() {}
+  assert_eq!(metrics.reconciles.get(), 1);
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_mirrored(&fake, &store.borrow());
+}
+
+#[tokio::test]
+async fn a_reconcile_ends_while_the_store_never_rests() {
+  let (store, fake) = about_to_rebuild().await;
+  std::fs::remove_file(store.borrow().root().join(REBUILD_REQUEST)).unwrap();
+  store.borrow().request(RECONCILE_REQUEST);
+  {
+    let (store, mut n) = (Rc::clone(&store), 1000);
+    fake.0.borrow_mut().on_request = Some(Box::new(move |_| {
+      n += 1;
+      store.borrow_mut().commit([note(n)]);
+    }));
+  }
+  let (mut comparing, _) = mirror(&fake, &store.borrow());
+  tokio::time::timeout(Duration::from_secs(20), comparing.step())
+    .await
+    .expect("the reconcile goes on")
+    .unwrap();
+  fake.0.borrow_mut().on_request = None;
+  while comparing.step().await.unwrap() {}
+  assert_mirrored(&fake, &store.borrow());
+}
+
+#[tokio::test]
+async fn searches_go_on_getting_what_is_new_while_the_next_index_cannot_be_made() {
+  let (store, fake) = about_to_rebuild().await;
+  fake.0.borrow_mut().no_new_index = true;
+  let (mut rebuilding, _) = mirror(&fake, &store.borrow());
+  for n in 20..23 {
+    store
+      .borrow_mut()
+      .commit([note(n), deletion(n + 100, &[n - 20])]);
+    assert!(rebuilding.step().await.is_err());
+    assert_mirrored(&fake, &store.borrow());
+  }
+  assert_eq!(fake.indexes(), ["argus-events-v1"]);
+  fake.0.borrow_mut().no_new_index = false;
+  while rebuilding.step().await.unwrap() {}
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_mirrored(&fake, &store.borrow());
+}
+
+/// A rebuild is also the way out of a damaged index.
+#[tokio::test]
+async fn a_searched_index_that_takes_nothing_does_not_hold_the_swap_up() {
+  let (store, fake) = about_to_rebuild().await;
+  let position = fake.state().max_seq;
+  store.borrow_mut().commit([note(20), deletion(100, &[3])]);
+  fake.0.borrow_mut().red = Some("argus-events-v1".into());
+  let (mut rebuilding, _) = mirror(&fake, &store.borrow());
+  // Far below the outage limit of a minute.
+  tokio::time::timeout(Duration::from_secs(10), rebuilding.step())
+    .await
+    .expect("the swap waits")
+    .unwrap();
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  assert_mirrored(&fake, &store.borrow());
+  let previous = fake.0.borrow().previous.clone().unwrap();
+  assert_eq!(previous.max_seq, position, "kept as far as it got");
+}
+
+#[tokio::test]
+async fn a_store_that_never_rests_does_not_put_the_swap_off() {
+  let (store, fake) = about_to_rebuild().await;
+  {
+    let store = Rc::clone(&store);
+    let mut n = 1000;
+    fake.0.borrow_mut().on_request = Some(Box::new(move |_| {
+      n += 1;
+      store.borrow_mut().commit([note(n)]);
+    }));
+  }
+  let (mut rebuilding, _) = mirror(&fake, &store.borrow());
+  tokio::time::timeout(Duration::from_secs(20), rebuilding.step())
+    .await
+    .expect("the swap waits")
+    .unwrap();
+  assert_eq!(fake.alias().as_deref(), Some("argus-events-v2"));
+  fake.0.borrow_mut().on_request = None;
+  while rebuilding.step().await.unwrap() {}
+  assert_mirrored(&fake, &store.borrow());
+}
+
+#[tokio::test]
+async fn the_kept_index_is_deleted_on_request_and_by_the_next_rebuild() {
+  let mut store = Store::new();
+  store.commit((0..5).map(note));
+  let fake = Fake::default();
+  let (mut mirror, _) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  let error = mirror.roll_back().await.unwrap_err().to_string();
+  assert!(error.contains("no earlier index"), "{error}");
+  for (kept, next) in [
+    ("argus-events-v1", "argus-events-v2"),
+    ("argus-events-v2", "argus-events-v3"),
+  ] {
+    store.request(REBUILD_REQUEST);
+    // Asked for before the swap: it does not reach the index the swap leaves.
+    store.request(DROP_PREVIOUS_REQUEST);
+    mirror.step().await.unwrap();
+    assert!(!store.root().join(DROP_PREVIOUS_REQUEST).exists());
+    mirror.step().await.unwrap();
+    assert_eq!(fake.indexes(), [kept, next]);
+  }
+  store.request(DROP_PREVIOUS_REQUEST);
+  mirror.step().await.unwrap();
+  assert_eq!(fake.indexes(), ["argus-events-v3"]);
+  assert_eq!(fake.0.borrow().previous, None);
+  assert!(!store.root().join(DROP_PREVIOUS_REQUEST).exists());
+  assert_mirrored(&fake, &store);
+}
+
+/// What is removed from the store must not stay readable in the index kept to go back to.
+#[tokio::test]
+async fn a_removal_reaches_the_kept_index_too() {
+  let mut store = Store::new();
+  store.commit((0..5).map(note));
+  let fake = Fake::default();
+  let (mut mirror, metrics) = mirror(&fake, &store);
+  mirror.step().await.unwrap();
+  store.request(REBUILD_REQUEST);
+  mirror.step().await.unwrap();
+  mirror.step().await.unwrap();
+  assert_eq!(fake.indexes(), ["argus-events-v1", "argus-events-v2"]);
+  let previous = fake.0.borrow().previous.clone();
+
+  store.commit([deletion(100, &[1, 3])]);
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  let kept = |fake: &Fake| {
+    fake.0.borrow().indexes["argus-events-v1"]
+      .docs
+      .keys()
+      .cloned()
+      .collect::<BTreeSet<_>>()
+  };
+  let left: BTreeSet<_> = [0, 2, 4].map(hex_id).into();
+  assert_eq!(kept(&fake), left);
+  assert_eq!(fake.0.borrow().previous, previous, "its position stays");
+
+  // Found by comparing the ids instead of in the feed.
+  store.commit([deletion(102, &[4])]);
+  store.request(RECONCILE_REQUEST);
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  assert_eq!(kept(&fake), [0, 2].map(hex_id).into());
+
+  // A kept index that takes nothing holds the feed up for seconds only, one that is gone not at all.
+  fake.0.borrow_mut().red = Some("argus-events-v1".into());
+  store.commit([deletion(103, &[0]), note(6)]);
+  tokio::time::timeout(Duration::from_secs(10), mirror.step())
+    .await
+    .expect("the feed waits")
+    .unwrap();
+  assert_mirrored(&fake, &store);
+  fake.0.borrow_mut().red = None;
+  fake.0.borrow_mut().indexes.remove("argus-events-v1");
+  store.commit([deletion(101, &[2])]);
+  mirror.step().await.unwrap();
+  assert_mirrored(&fake, &store);
+  assert_eq!(metrics.rejected.get(), 0);
+}
+
 /// Against a real OpenSearch (the `argus-opensearch` image, `action.auto_create_index=false` as in
 /// production), when `ARGUS_OS_URL` is set. The test owns the cluster's `argus-*` indexes.
 mod container {
@@ -1679,6 +2533,7 @@ mod container {
       url,
       timeout: LIMIT,
       connect_timeout: Duration::from_secs(5),
+      credentials: None,
     })
     .unwrap();
     client.delete_index(mapping::STATE_INDEX).await.unwrap();
@@ -1686,7 +2541,7 @@ mod container {
     if let Some(index) = client.alias_target().await.unwrap() {
       client.delete_index(&index).await.unwrap();
     }
-    for version in 1..=3 {
+    for version in 1..=4 {
       client
         .delete_index(&mapping::events_index_name(version))
         .await
@@ -1785,7 +2640,14 @@ mod container {
       client.alias_target().await.unwrap().as_deref(),
       Some("argus-events-v2")
     );
-    assert_eq!(client.index_uuid("argus-events-v1").await.unwrap(), None);
+    assert!(
+      client
+        .index_uuid("argus-events-v1")
+        .await
+        .unwrap()
+        .is_some(),
+      "kept to go back to"
+    );
     assert_eq!(metrics.rejected.get(), 0);
     assert_eq!(client.get_fill().await.unwrap(), None);
     drop(third);
@@ -1812,6 +2674,77 @@ mod container {
       Some(uuid)
     );
     assert_eq!(client.get_fill().await.unwrap(), None);
-    assert_eq!(client.index_uuid("argus-events-v2").await.unwrap(), None);
+    assert!(
+      client
+        .index_uuid("argus-events-v2")
+        .await
+        .unwrap()
+        .is_some()
+    );
+    drop(fourth);
+
+    // Back to v2, whose position is older than what came and went since.
+    store.commit([note(12), deletion(102, &[4])]);
+    let (mut fifth, _) = client_mirror(&client, &store, false);
+    step(&mut fifth).await;
+    drop(fifth);
+    let (back, _) = client_mirror(&client, &store, false);
+    let RolledBack::To { index, removed, .. } = back.roll_back().await.unwrap() else {
+      panic!("there was no rebuild to give up");
+    };
+    assert_eq!((index.as_str(), removed), ("argus-events-v2", 1));
+    let searched = ids(&client).await;
+    assert!(!searched.contains(&hex_id(4)), "removed since the swap");
+    assert!(!searched.contains(&hex_id(12)), "the feed brings it");
+    assert_eq!(client.get_previous().await.unwrap(), None);
+    store.commit([note(13), deletion(103, &[12])]);
+    let (mut sixth, metrics) = client_mirror(&client, &store, false);
+    step(&mut sixth).await;
+    assert_mirrored(&client, &store).await;
+    assert_eq!(metrics.reconciles.get(), 0);
+    assert_eq!(client.index_uuid("argus-events-v3").await.unwrap(), None);
+    drop(sixth);
+
+    // An index of an older mapping (no `lang`, no vectors) is written while the next is filled.
+    let mut older = mapping::events_index_body();
+    older["mappings"]["_meta"][mapping::MAPPING_VERSION_KEY] = 5.into();
+    let fields = older["mappings"]["properties"].as_object_mut().unwrap();
+    for field in ["lang", mapping::EMB_FIELD, "emb_v"] {
+      fields.remove(field);
+    }
+    older["mappings"]["_source"] = serde_json::json!({"includes": ["event", "seq", "origin_seq"]});
+    client.create_index("argus-events-v3", older).await.unwrap();
+    client.swap_alias("argus-events-v3").await.unwrap();
+    client.delete_index("argus-events-v2").await.unwrap();
+    let uuid = client.index_uuid("argus-events-v3").await.unwrap().unwrap();
+    let published = store.published();
+    let state = MirrorState {
+      store_id: published.store_id,
+      index_uuid: uuid.clone(),
+      generation: 0,
+      max_seq: 0,
+      updated_at: 0,
+    };
+    client.put_state(&state).await.unwrap();
+    let mapped = client.mapped_fields("argus-events-v3").await.unwrap();
+    assert!(mapped.contains("content") && !mapped.contains("lang"));
+    let (mut upgraded, metrics) = client_mirror(&client, &store, false);
+    step(&mut upgraded).await;
+    assert_mirrored(&client, &store).await;
+    assert_eq!(metrics.rejected.get(), 0);
+    assert_eq!(
+      client.alias_target().await.unwrap().as_deref(),
+      Some("argus-events-v4")
+    );
+    let expected = store.documents().len() as u64;
+    client.refresh("argus-events-v3").await.unwrap();
+    let all = serde_json::json!({"match_all": {}});
+    assert_eq!(
+      client.count("argus-events-v3", &all).await.unwrap(),
+      expected
+    );
+    store.request(DROP_PREVIOUS_REQUEST);
+    upgraded.step().await.unwrap();
+    assert_eq!(client.index_uuid("argus-events-v3").await.unwrap(), None);
   }
 }

@@ -1,0 +1,39 @@
+# Dashboards while the OpenID provider is away: on the loopback address of the host, with the password of the account
+# argus-emergency, and not behind the reverse proxy (docs/operations.md §10.4). For an SSH tunnel. Only when this file is
+# named: docker compose -f compose.yaml -f dashboards/emergency.yaml … up -d dashboards-gate dashboards. Without it `up -d` goes back.
+services:
+  dashboards-gate:
+    environment:
+      # A token of the provider that is still valid does not replace the password.
+      ARGUS_GATE_PASSWORDS_ONLY: 'true'
+  dashboards:
+    command:
+      - --opensearch_security.auth.type=basicauth
+      # http, from the tunnel to the browser.
+      - --opensearch_security.cookie.secure=false
+      - --opensearch_security.cookie.name=argus-dashboards-emergency
+    networks: !override
+      dashboards-gate: {}
+      dashboards-front: {}
+    volumes: !override # Without the secret of the client.
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/dashboards-emergency.yml
+        target: /run/secrets/dashboards.yml
+        read_only: true
+        bind: { create_host_path: false }
+    # Never another address: here a password is all that is asked for.
+    ports: ['127.0.0.1:${ARGUS_DASHBOARDS_PORT:-5601}:5601']
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '5', -o, /dev/null, 'http://127.0.0.1:5601/api/authtype']
+    labels: !override
+      traefik.enable: 'false'
+
+networks:
+  # Dashboards alone, for the port: no way out.
+  dashboards-front:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: 'false'
+      com.docker.network.bridge.host_binding_ipv4: 127.0.0.1
+    ipam:
+      config:
+        - subnet: ${ARGUS_DASHBOARDS_FRONT_SUBNET:-10.88.9.0/29}

@@ -16,8 +16,12 @@ use tungstenite::protocol::{
   frame::coding::{CloseCode, Data, OpCode},
 };
 
+#[path = "feeds.rs"]
+mod feeds;
 #[path = "limits_capacity.rs"]
 mod limits_capacity;
+#[path = "lists.rs"]
+mod lists;
 
 const C10_LIVE_LIMIT_SECONDS: f64 = 0.5;
 
@@ -519,7 +523,8 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
   );
   let mut targets = vec![protected.clone()];
   targets.extend((0..205).map(|n| post(&signer, env.now - 30, n, vec![])));
-  let mut disallowed: Vec<_> = [4, 5, 1059, 65535]
+  // Kind 3 is indexed for `following:` and never a search result.
+  let mut disallowed: Vec<_> = [3, 4, 5, 1059, 65535]
     .into_iter()
     .map(|kind| {
       let mut event = post(&signer, env.now - 30, kind.into(), vec![]);
@@ -557,7 +562,7 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
   );
   assert_eq!(status, 200);
   let info: Value = serde_json::from_str(&info).unwrap();
-  assert_eq!(info["supported_nips"], json!([1, 11, 45, 50]));
+  assert_eq!(info["supported_nips"], json!([1, 11, 40, 45, 50]));
   assert_eq!(info["limitation"]["max_limit"], 100);
   assert_eq!(info["limitation"]["max_message_length"], 524288);
   // Without NIP-11 in Accept the same URL is the embedded WebUI (or its stub), never NIP-11 JSON.
@@ -658,11 +663,11 @@ fn s3_read_only_wire_and_cursor_use_real_ingest_and_serve_processes() {
     initial(
       &mut socket,
       "kinds",
-      &[json!({"search":"sample live:true","kinds":[4,5,1059,65535]})]
+      &[json!({"search":"sample live:true","kinds":[3,4,5,1059,65535]})]
     ),
     []
   );
-  for q in ["kind:4 OR kind:5 OR kind:1059", "kind:65535"] {
+  for q in ["kind:3", "kind:4 OR kind:5 OR kind:1059", "kind:65535"] {
     let (status, page) = serve.search(q, 20, None);
     assert_eq!(status, 200);
     assert_eq!(page["hits"], json!([]));
@@ -881,6 +886,25 @@ fn s3_nip11_boundaries_backed_by_wire_and_http_ingress() {
     .0,
     200
   );
+  // Grammar 4: `lang:` is canonicalised, modifiers are parsed and not counted as operators.
+  let (status, parsed) = curl(
+    serve.addr,
+    "/api/query/parse",
+    &[
+      "-H",
+      "Content-Type: application/json",
+      "-d",
+      r#"{"q":"猫 lang:ja kind:1 kind:1 kind:1 kind:1 include:spam nsfw:true sort:newest"}"#,
+    ],
+  );
+  assert_eq!(status, 200, "{parsed}");
+  let parsed: Value = serde_json::from_str(&parsed).unwrap();
+  assert_eq!(parsed["grammar_version"], 10);
+  assert_eq!(
+    parsed["canonical"],
+    "猫 language:ja kind:1 kind:1 kind:1 kind:1 include:spam nsfw:true sort:newest"
+  );
+  assert_eq!(parsed["warnings"], json!([]));
   let mut slow = TcpStream::connect(serve.addr).unwrap();
   slow.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
   slow.write_all(b"POST /api/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n").unwrap();
@@ -1283,4 +1307,261 @@ fn s3_thousand_registered_subscriptions_receive_the_entire_burst() {
   assert!(measurements.iter().all(
     |sample| sample["match_and_enqueue_ms"].as_f64().unwrap() <= C10_LIVE_LIMIT_SECONDS * 1000.0
   ));
+}
+
+/// Signed `kind` event of `signer` with `content`.
+fn text_event(signer: &Signer, kind: u16, time: u64, nonce: usize, content: &str) -> Event {
+  let mut event = signer.event(kind, time, nonce, vec![]);
+  event.content = Sensitive::new(content.into());
+  signer.sign(&mut event);
+  event
+}
+
+fn id_set(events: &[&Event]) -> std::collections::BTreeSet<EventId> {
+  events.iter().map(|event| event.id).collect()
+}
+
+fn hit_set(page: &Value) -> std::collections::BTreeSet<EventId> {
+  page["hits"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .map(|hit| serde_json::from_value(hit["event"]["id"].clone()).unwrap())
+    .collect()
+}
+
+/// The mirror derives the post language (`lang`, mapping 5), and `language:`
+/// (alias `lang:`) filters HTTP search, REQ, COUNT and live alike. Profiles and posts without a
+/// detectable language have none.
+#[test]
+fn s7_language_filters_search_count_and_live() {
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
+  let mut ingest = env.relay_ingest();
+  ready(&mut ingest, A);
+  let serve = Serve::start(
+    env.root(),
+    env.opensearch_url(),
+    "serve",
+    "requests_per_minute = 6000\nrequest_burst = 1000",
+  );
+  serve.ready();
+  let signer = Signer::new(11);
+  let english = "The weather is lovely today and we are going for a long walk in the park.";
+  let at = env.now - 30;
+  let ja = text_event(&signer, 1, at, 1, "今日はいい天気ですね。散歩に行きます");
+  let han = text_event(&signer, 1, at, 2, "今日晴天");
+  let en = text_event(&signer, 1, at, 3, english);
+  let unknown = text_event(&signer, 1, at, 4, "🍣🍣🍣");
+  let profile = text_event(&signer, 0, at, 5, english);
+  let records: Vec<_> = [&ja, &han, &en, &unknown, &profile]
+    .iter()
+    .map(|event| env.sourced(event, "local-spool", env.now))
+    .collect();
+  let pending = env.spool(&records);
+  wait("language fixture committed", || {
+    (!pending.exists()).then_some(())
+  });
+  wait("language fixture searchable", || {
+    let (status, page) = serve.search("kind:1 OR kind:0", 100, None);
+    (status == 200 && page["hits"].as_array()?.len() == 5).then_some(())
+  });
+  // The index is of the current mapping and names the detector.
+  let output = Command::new("curl")
+    .args(["--silent", "--fail", "--noproxy", "*"])
+    .arg(format!("{}/argus-events/_mapping", env.opensearch_url()))
+    .output()
+    .unwrap();
+  assert!(output.status.success());
+  let mapping: Value = serde_json::from_slice(&output.stdout).unwrap();
+  let meta = &mapping.as_object().unwrap().values().next().unwrap()["mappings"]["_meta"];
+  assert_eq!(meta["argus_mapping_version"], 7);
+  assert!(
+    meta["argus_lang_version"]
+      .as_str()
+      .unwrap()
+      .starts_with("cld2-")
+  );
+
+  for (q, expected) in [
+    ("language:ja", id_set(&[&ja, &han])),
+    ("lang:en", id_set(&[&en])),
+    ("kind:1 -language:ja", id_set(&[&en, &unknown])),
+    ("language:en OR kind:0", id_set(&[&en, &profile])),
+    ("language:ko", id_set(&[])),
+  ] {
+    let (status, page) = serve.search(q, 100, None);
+    assert_eq!(status, 200, "{q}: {page}");
+    assert_eq!(hit_set(&page), expected, "{q}");
+  }
+  let mut socket = dial(serve.ws_addr).unwrap();
+  socket
+    .get_ref()
+    .set_read_timeout(Some(Duration::from_secs(10)))
+    .unwrap();
+  send(
+    &mut socket,
+    json!(["COUNT", "count", {"search": "language:ja"}]),
+  );
+  let count = recv(&mut socket);
+  assert_eq!(count[0], "COUNT", "{count}");
+  assert_eq!(count[2]["count"], 2, "{count}");
+  // Live: only the new English post of the two is delivered.
+  let got = initial(&mut socket, "live", &[json!({"search": "language:en"})]);
+  assert_eq!(got, vec![en.id]);
+  serve.registered(1);
+  let ja2 = text_event(
+    &signer,
+    1,
+    env.now - 10,
+    6,
+    "新しい投稿です。よろしくお願いします",
+  );
+  let en2 = text_event(
+    &signer,
+    1,
+    env.now - 10,
+    7,
+    "Another lovely English post about the weather and a walk in the park.",
+  );
+  let pending = env.spool(&[
+    env.sourced(&ja2, "local-spool", env.now),
+    env.sourced(&en2, "local-spool", env.now),
+  ]);
+  wait("live fixture committed", || {
+    (!pending.exists()).then_some(())
+  });
+  let frame = recv(&mut socket);
+  assert_eq!(frame[0], "EVENT", "{frame}");
+  assert_eq!(frame[2]["id"], json!(en2.id), "{frame}");
+  let en3 = text_event(
+    &signer,
+    1,
+    env.now - 5,
+    8,
+    "A third English post: the walk in the park was long and the weather stayed lovely.",
+  );
+  let pending = env.spool(&[env.sourced(&en3, "local-spool", env.now)]);
+  wait("second live fixture committed", || {
+    (!pending.exists()).then_some(())
+  });
+  let frame = recv(&mut socket);
+  assert_eq!(
+    frame[2]["id"],
+    json!(en3.id),
+    "the Japanese post was not delivered: {frame}"
+  );
+}
+
+/// `following:` (design §4): the newest follow list (kind 3) of a pubkey names the authors; kind 3
+/// itself is never a result; a list over the general tag limit is admitted; a pubkey without a
+/// list matches nothing with a warning; COUNT and live use the same list.
+#[test]
+fn s8_following_searches_the_authors_of_the_newest_list() {
+  let env = Fixture::new(1, 10_000, 10_000).with_opensearch();
+  let mut ingest = env.relay_ingest();
+  ready(&mut ingest, A);
+  let serve = Serve::start(
+    env.root(),
+    env.opensearch_url(),
+    "serve",
+    "requests_per_minute = 6000\nrequest_burst = 1000",
+  );
+  serve.ready();
+  let owner = Signer::new(21);
+  let followed = Signer::new(22);
+  let other = Signer::new(23);
+  let stranger = Signer::new(24);
+  let key = |signer: &Signer| signer.event(1, 0, 0, vec![]).pubkey.to_hex();
+  let at = env.now - 100;
+  let p = |hex: String| vec!["p".to_owned(), hex];
+  // The older list follows `other`; the newer one `followed` and 2,999 unknown keys (more tags
+  // than the general limit of 2,000).
+  let old_list = owner.event(3, at - 50, 1, vec![p(key(&other))]);
+  let mut tags = vec![p(key(&followed))];
+  tags.extend((0..2_999).map(|n| p(format!("{n:064x}"))));
+  let list = owner.event(3, at, 2, tags);
+  let followed_post = text_event(&followed, 1, at, 3, "猫が好きです");
+  let other_post = text_event(&other, 1, at, 4, "猫が好きです");
+  let own_post = text_event(&owner, 1, at, 5, "猫が好きです");
+  let records: Vec<_> = [&old_list, &list, &followed_post, &other_post, &own_post]
+    .iter()
+    .map(|event| env.sourced(event, "local-spool", env.now))
+    .collect();
+  let pending = env.spool(&records);
+  wait("following fixture committed", || {
+    (!pending.exists()).then_some(())
+  });
+  wait("following fixture searchable", || {
+    let (status, page) = serve.search("猫", 100, None);
+    (status == 200 && page["hits"].as_array()?.len() == 3).then_some(())
+  });
+  let owner_key = key(&owner);
+  for (q, expected) in [
+    (format!("following:{owner_key}"), id_set(&[&followed_post])),
+    (
+      format!("猫 following:{owner_key}"),
+      id_set(&[&followed_post]),
+    ),
+    (
+      format!("猫 -following:{owner_key}"),
+      id_set(&[&other_post, &own_post]),
+    ),
+    (
+      format!("following:{owner_key} OR from:{owner_key}"),
+      id_set(&[&followed_post, &own_post]),
+    ),
+    // kind 3 never a result, also asked for by kind or author
+    ("kind:3".to_owned(), id_set(&[])),
+    (format!("from:{owner_key}"), id_set(&[&own_post])),
+  ] {
+    let (status, page) = serve.search(&q, 100, None);
+    assert_eq!(status, 200, "{q}: {page}");
+    assert_eq!(hit_set(&page), expected, "{q}");
+    assert!(page.get("warnings").is_none(), "{q}: {page}");
+  }
+  // No list: nothing, and a warning.
+  let (status, page) = serve.search(&format!("following:{}", key(&stranger)), 100, None);
+  assert_eq!(status, 200, "{page}");
+  assert_eq!(hit_set(&page), id_set(&[]));
+  assert_eq!(page["warnings"], json!(["following_unknown"]));
+
+  let mut socket = dial(serve.ws_addr).unwrap();
+  socket
+    .get_ref()
+    .set_read_timeout(Some(Duration::from_secs(10)))
+    .unwrap();
+  send(
+    &mut socket,
+    json!(["COUNT", "count", {"search": format!("猫 following:{owner_key}")}]),
+  );
+  let count = recv(&mut socket);
+  assert_eq!(count[2]["count"], 1, "{count}");
+  // A REQ by the authors of kind 3 gets no list.
+  let got = initial(
+    &mut socket,
+    "lists",
+    &[json!({"search": "猫 OR kind:3", "kinds": [3], "authors": [owner_key]})],
+  );
+  assert!(got.is_empty());
+  send(&mut socket, json!(["CLOSE", "lists"]));
+  // Live: a new post of a followed author is delivered, one of another author is not.
+  let got = initial(
+    &mut socket,
+    "live",
+    &[json!({"search": format!("following:{owner_key}")})],
+  );
+  assert_eq!(got, vec![followed_post.id]);
+  serve.registered(1);
+  let skipped = text_event(&other, 1, env.now - 10, 6, "新しい投稿です");
+  let delivered = text_event(&followed, 1, env.now - 5, 7, "新しい投稿です");
+  let pending = env.spool(&[
+    env.sourced(&skipped, "local-spool", env.now),
+    env.sourced(&delivered, "local-spool", env.now),
+  ]);
+  wait("live following fixture committed", || {
+    (!pending.exists()).then_some(())
+  });
+  let frame = recv(&mut socket);
+  assert_eq!(frame[0], "EVENT", "{frame}");
+  assert_eq!(frame[2]["id"], json!(delivered.id), "{frame}");
 }

@@ -1,3 +1,5 @@
+mod reactions;
+
 use std::{
   collections::{BTreeMap, BTreeSet},
   fs::{self, File, OpenOptions},
@@ -8,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use argus_meta::{BatchRecord, Kind5Receipt, MetaDb, PinnedFile, Snapshot};
-use argus_nostr::EventId;
+use argus_nostr::{EventId, Pubkey};
 use argus_obs::{BackupFailure, IngestResult, Metrics};
 use argus_proto::{
   Basis, Judged, ReconcileRequest, ReconcileSnapshot, Rejection, Resolution, SkipReason,
@@ -29,6 +31,8 @@ use crate::{
   state::View,
   store::{self, CommitPayload, Reader, Store},
 };
+
+pub use reactions::ReactionKey;
 
 pub struct Options {
   pub root: PathBuf,
@@ -80,6 +84,15 @@ pub struct Writer {
   /// After a failed archive append, the next try waits until then: each try reads every record
   /// meta.redb keeps, and that grows while the archive fails.
   archive_retry_at: Option<std::time::Instant>,
+  /// Authors who vanished (NIP-62) and up to when, as meta.redb has them.
+  vanished: BTreeMap<Pubkey, u64>,
+  /// Those whose documents may still be stored: every one of them after a start (a stop may have
+  /// come between the request and the end of its removals), then each new one.
+  vanish_due: BTreeMap<Pubkey, u64>,
+  /// Set while reactions are counted.
+  reaction_key: Option<ReactionKey>,
+  /// When [`MetaDb::purge_vanished`] may run next: it reads whole tables.
+  vanish_purge_at: Instant,
   // Release process ownership after redb finishes dropping.
   _lock: File,
 }
@@ -113,17 +126,10 @@ impl Writer {
     }
     let events_exist = events.try_exists()?;
     if !events_exist {
-      if opts.root.join("index").join("meta.json").try_exists()? {
-        bail!(
-          "the store has a tantivy index and no events.redb: stop ingest and run \
-           `argus events-migrate`, after `argus meta-migrate` if meta.redb has metadata schema 1 \
-           (docs/operations.md)"
-        );
-      }
       if meta.try_exists()? {
         bail!(
           "events.redb is missing: restore it with `argus ingest --restore-events <copy>` \
-           (docs/operations.md)"
+           (docs/operations.md §6.6), or convert a store of before 2026-12-18 (§5.7)"
         );
       }
       ensure!(
@@ -226,6 +232,12 @@ impl Writer {
       batch: payload.batch,
       max_seq: payload.max_seq,
     });
+    let vanished: BTreeMap<_, _> = db
+      .read()?
+      .vanished()?
+      .into_iter()
+      .map(|(pubkey, (cutoff, _))| (pubkey, cutoff))
+      .collect();
     let mut state = Self {
       opts,
       _lock: lock,
@@ -238,6 +250,10 @@ impl Writer {
       mirrored: None,
       gone_retention: Duration::from_secs(7 * 86_400),
       archive_retry_at: None,
+      vanish_due: vanished.clone(),
+      vanished,
+      reaction_key: None,
+      vanish_purge_at: Instant::now(),
     };
     metrics.ingest_journal_pending.set(pending.len() as i64);
     for record in pending {
@@ -439,7 +455,7 @@ impl Writer {
   }
 
   /// The writer's answer to a reconcile snapshot request: the local `(created_at, id)` set of the
-  /// window, sorted, and the exclusions of the window. Posts come from Tantivy, kind 5 events from
+  /// window, sorted, and the exclusions of the window. Posts come from events.redb, kind 5 events from
   /// a range read of `k5_seen`, exclusions from range reads of `excl_seen` and `k5_seen` (the cost
   /// of the window, not of the store). `stop` is polled while
   /// the store is read, so a long request does not delay a shutdown. `Ok(None)` means `stop` asked
@@ -663,6 +679,7 @@ impl Writer {
     let view = View {
       store: &reader,
       db: self.db.read()?,
+      vanished: &self.vanished,
     };
     let in_window = |created_at| (window.since..=window.until).contains(&created_at);
     let mut documents = BTreeMap::new();
@@ -762,6 +779,7 @@ impl Writer {
   /// until they are received again, so a part before the last one writes nothing that would keep a
   /// reconciliation from asking for them ([`Held`]).
   pub fn commit(&mut self, mut changes: Changes, now: u64, metrics: &Metrics) -> Result<()> {
+    self.vanish(std::mem::take(&mut changes.vanish), metrics)?;
     let mut held = Held::default();
     while let Some(fit) = fitting_prefix(&changes.events) {
       let rest = changes.events.split_off(fit);
@@ -772,6 +790,107 @@ impl Writer {
       self.commit_part(head, &mut held, false, now, metrics)?;
     }
     self.commit_part(changes, &mut held, true, now, metrics)
+  }
+
+  /// Record requests to vanish (NIP-62), before the events they came with: from here on nothing
+  /// these authors created up to then is stored. What is stored goes in [`Writer::maintain`].
+  fn vanish(&mut self, mut requests: BTreeMap<Pubkey, u64>, metrics: &Metrics) -> Result<()> {
+    requests.retain(|pubkey, at| self.vanished.get(pubkey).is_none_or(|old| *at > *old));
+    if requests.is_empty() {
+      return Ok(());
+    }
+    let operations = requests
+      .iter()
+      .map(|(&pubkey, &created_at)| Operation::Meta(MetaOp::Vanish { pubkey, created_at }))
+      .collect();
+    crate::with_commit_cause("vanish", None, || {
+      self.commit_operations(operations, metrics)
+    })?;
+    tracing::info!(phase = "vanish_recorded", authors = requests.len());
+    self.vanished.extend(&requests);
+    self.forget_reactions(requests.clone(), metrics)?;
+    self.vanish_due.extend(requests);
+    Ok(())
+  }
+
+  /// Whether documents of authors who vanished may still be stored.
+  pub fn vanish_pending(&self) -> bool {
+    !self.vanish_due.is_empty()
+  }
+
+  /// How many stored documents `requests` would remove, and of how many authors: the dry run.
+  /// `Ok(None)` when `stop` asked to give up.
+  pub fn vanish_plan(
+    &self,
+    requests: &BTreeMap<Pubkey, u64>,
+    stop: &dyn Fn() -> bool,
+  ) -> Result<Option<VanishPlan>> {
+    let reader = self.store.read()?;
+    let mut plan = VanishPlan::default();
+    for (pubkey, cutoff) in requests {
+      let Some(ids) = vanished_ids(&reader, pubkey, *cutoff, usize::MAX, stop)? else {
+        return Ok(None);
+      };
+      let events = ids.len() as u64;
+      plan.events += events;
+      plan.authors += u64::from(events > 0);
+      plan.largest = plan.largest.max(events);
+    }
+    Ok(Some(plan))
+  }
+
+  /// Remove up to `limit` documents of authors who vanished. Returns whether more may be waiting.
+  fn sweep_vanished(
+    &mut self,
+    limit: usize,
+    now: u64,
+    stop: &dyn Fn() -> bool,
+    metrics: &Metrics,
+  ) -> Result<bool> {
+    if self.vanish_due.is_empty() {
+      return Ok(false);
+    }
+    let reader = self.store.read()?;
+    let mut state = argus_rules::State::default();
+    let mut done = Vec::new();
+    for (pubkey, cutoff) in &self.vanish_due {
+      let room = limit - state.summaries.len();
+      let Some(ids) = vanished_ids(&reader, pubkey, *cutoff, room, stop)? else {
+        return Ok(false);
+      };
+      let full = ids.len() == room;
+      for id in ids {
+        let summary = reader
+          .summary(id)?
+          .context("by_author row without its document")?;
+        state.summaries.insert(id, summary);
+      }
+      if full {
+        break;
+      }
+      done.push(*pubkey);
+    }
+    drop(reader);
+    let removed = state.summaries.len() as u64;
+    let mut batch = Batch::new(&state);
+    for &id in state.summaries.keys() {
+      batch.apply(Input::Vanished(id), now);
+    }
+    crate::with_commit_cause("vanish", None, || {
+      self.commit_operations(batch.into_operations(), metrics)
+    })?;
+    for pubkey in done {
+      self.vanish_due.remove(&pubkey);
+    }
+    metrics.ingest_vanish_removed_total.inc_by(removed);
+    if removed > 0 {
+      tracing::info!(
+        phase = "vanish_removed",
+        events = removed,
+        authors_left = self.vanish_due.len()
+      );
+    }
+    Ok(!self.vanish_due.is_empty())
   }
 
   fn commit_part(
@@ -786,6 +905,7 @@ impl Writer {
     let view = View {
       store: &reader,
       db: self.db.read()?,
+      vanished: &self.vanished,
     };
     let state = view.for_events(&changes.events, now)?;
     let mut batch = Batch::new(&state);
@@ -814,6 +934,7 @@ impl Writer {
       );
     }
     let mut operations = batch.into_operations();
+    operations.extend(self.withdrawn(&reader, &changes.events)?);
     for judged in &changes.events {
       let event = &judged.sourced.event;
       if judged.sourced.via != Via::Spool
@@ -888,6 +1009,79 @@ impl Writer {
     Ok(())
   }
 
+  /// Commit one chunk of the score spool (design §5.3–§5.4): an `Annotate` for each record that
+  /// changes its document, and the spool position, in one journal record. A record whose document
+  /// is gone, or whose versions the document has already, is left out (and counted); of two records
+  /// of one id the later wins part by part, as the apply would do.
+  pub fn annotate(
+    &mut self,
+    records: Vec<argus_proto::ScoreRecord>,
+    position: SpoolPosition,
+    metrics: &Metrics,
+  ) -> Result<()> {
+    let reader = self.store.read()?;
+    // What each id has after the records before it: (ml version, embedding version).
+    let mut state = BTreeMap::<EventId, (Option<String>, Option<String>)>::new();
+    let mut operations = Vec::with_capacity(records.len() + 1);
+    let (mut applied, mut gone, mut same) = (0u64, 0u64, 0u64);
+    for mut record in records {
+      let current = match state.get(&record.id) {
+        Some(current) => current.clone(),
+        None => match reader.doc(record.id)? {
+          None => {
+            gone += 1;
+            continue;
+          }
+          Some(row) => {
+            let emb = row
+              .emb_v
+              .map(|no| {
+                reader
+                  .emb_version(no)
+                  .map(str::to_owned)
+                  .context("unknown embedding version number")
+              })
+              .transpose()?;
+            (row.ml.map(|ml| ml.version), emb)
+          }
+        },
+      };
+      if record.ml.as_ref().map(|ml| &ml.v) == current.0.as_ref() {
+        record.ml = None;
+      }
+      if record.emb.as_ref().map(|emb| &emb.v) == current.1.as_ref() {
+        record.emb = None;
+      }
+      if record.ml.is_none() && record.emb.is_none() {
+        same += 1;
+        continue;
+      }
+      let next = (
+        record.ml.as_ref().map(|ml| ml.v.clone()).or(current.0),
+        record.emb.as_ref().map(|emb| emb.v.clone()).or(current.1),
+      );
+      state.insert(record.id, next);
+      applied += 1;
+      operations.push(Operation::Index(IndexOp::Annotate(Box::new(record))));
+    }
+    drop(reader);
+    operations.push(Operation::Meta(MetaOp::ScoreSpool { position }));
+    crate::with_commit_cause("score", None, || {
+      self.commit_operations(operations, metrics)
+    })?;
+    for (result, count) in [
+      ("applied", applied),
+      ("skipped_gone", gone),
+      ("skipped_same", same),
+    ] {
+      metrics
+        .ingest_annotate_total
+        .with_label_values(&[result])
+        .inc_by(count);
+    }
+    Ok(())
+  }
+
   /// Expire, deny and allow up to `limit` documents, then drop what expired in the metadata and the
   /// old snapshots. Returns whether more is waiting. `stop` is polled while the store is read, so a
   /// long step does not delay a shutdown; the step it interrupts changes nothing and runs again on
@@ -901,10 +1095,14 @@ impl Writer {
     stop: &dyn Fn() -> bool,
     metrics: &Metrics,
   ) -> Result<bool> {
+    if self.sweep_vanished(limit.get(), now, stop, metrics)? {
+      return Ok(true);
+    }
     let reader = self.store.read()?;
     let view = View {
       store: &reader,
       db: self.db.read()?,
+      vanished: &self.vanished,
     };
     let Some((state, actions)) = view.maintenance(denylist, version, now, limit.get(), stop)?
     else {
@@ -922,6 +1120,19 @@ impl Writer {
       return Ok(more);
     }
     self.prune_gone(now)?;
+    if self.vanish_due.is_empty() && Instant::now() >= self.vanish_purge_at {
+      let started = Instant::now();
+      if let Some(rows) = self.db.purge_vanished(stop)? {
+        self.vanish_purge_at = Instant::now() + VANISH_PURGE_INTERVAL;
+        if rows > 0 {
+          tracing::info!(
+            phase = "vanish_metadata_purged",
+            rows,
+            duration_ms = started.elapsed().as_millis() as u64
+          );
+        }
+      }
+    }
     Ok(more)
   }
 
@@ -1007,6 +1218,9 @@ impl Writer {
     }
     metrics.ingest_seq.set(self.payload.max_seq as i64);
     metrics.ingest_batch.set(self.payload.batch as i64);
+    metrics
+      .ingest_events_schema
+      .set(self.payload.schema_version as i64);
     // A kind whose last document went has no row: its gauge falls to 0.
     let counts = self.store.read()?.kind_counts()?;
     for kind in Metrics::COUNTED_KINDS {
@@ -1163,8 +1377,55 @@ fn fitting_prefix(events: &[Judged]) -> Option<usize> {
   })
 }
 
+/// The rows naming an author who vanished are dropped at most this often: it reads whole tables,
+/// whoever sends the requests.
+const VANISH_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// What requests to vanish would remove (counts only).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VanishPlan {
+  pub events: u64,
+  /// Authors with at least one such event.
+  pub authors: u64,
+  /// The most events of one author.
+  pub largest: u64,
+}
+
+/// Up to `limit` documents `pubkey` created at or before `cutoff`. `Ok(None)` when `stop` asked to
+/// give up.
+fn vanished_ids(
+  reader: &Reader,
+  pubkey: &Pubkey,
+  cutoff: u64,
+  limit: usize,
+  stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<EventId>>> {
+  let mut ids = Vec::new();
+  let mut rows = 0usize;
+  let mut stopped = false;
+  if limit > 0 {
+    reader.by_author(pubkey, |id| {
+      if rows.is_multiple_of(POLL_ROWS) && stop() {
+        stopped = true;
+        return Ok(false);
+      }
+      rows += 1;
+      let row = reader
+        .doc(id)?
+        .context("by_author row without its document")?;
+      if row.created_at <= cutoff {
+        ids.push(id);
+      }
+      Ok(ids.len() < limit)
+    })?;
+  }
+  Ok((!stopped).then_some(ids))
+}
+
 #[derive(Default)]
 pub struct Changes {
+  /// Requests to vanish (NIP-62) to honour: author -> up to when. Committed before `events`.
+  pub vanish: BTreeMap<Pubkey, u64>,
   pub events: Vec<Judged>,
   pub positions: BTreeMap<SourceId, SourcePosition>,
   pub spool: Option<(SourceId, SpoolPosition)>,
@@ -1492,6 +1753,7 @@ mod tests {
     View {
       store: reader,
       db: writer.db.read().unwrap(),
+      vanished: Box::leak(Box::default()),
     }
   }
 

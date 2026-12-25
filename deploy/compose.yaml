@@ -20,6 +20,7 @@ x-metrics-ip-range: &metrics-ip-range ${ARGUS_METRICS_IP_RANGE:-10.88.3.128/25}
 x-metrics-gateway: &metrics-gateway ${ARGUS_METRICS_GATEWAY_IP:-10.88.3.1}
 x-serve-metrics-ip: &serve-metrics-ip ${ARGUS_SERVE_METRICS_IP:-10.88.3.3}
 x-ingest-metrics-ip: &ingest-metrics-ip ${ARGUS_INGEST_METRICS_IP:-10.88.3.4}
+x-scorer-metrics-ip: &scorer-metrics-ip ${ARGUS_SCORER_METRICS_IP:-10.88.3.5}
 
 # Serve's fixed addresses (argus.toml `listen`, `ws_listen` and `trusted_proxies` name them too).
 x-serve-backend-ip: &serve-backend-ip ${ARGUS_SERVE_BACKEND_IP:-10.88.0.3}
@@ -30,6 +31,12 @@ x-serve-edge-ip: &serve-edge-ip ${ARGUS_SERVE_EDGE_IP:-10.88.1.3}
 # address (10.88.4.2 by default). No address is handed out dynamically: both members are fixed.
 x-upstream-subnet: &upstream-subnet ${ARGUS_UPSTREAM_SUBNET:-10.88.4.0/29}
 x-serve-upstream-ip: &serve-upstream-ip ${ARGUS_SERVE_UPSTREAM_IP:-10.88.4.3}
+
+# OpenSearch Dashboards (docs/operations.md §10), only with `--profile dashboards`: small networks of its own.
+x-dashboards-gate-subnet: &dashboards-gate-subnet ${ARGUS_DASHBOARDS_GATE_SUBNET:-10.88.5.0/29}
+x-dashboards-sso-subnet: &dashboards-sso-subnet ${ARGUS_DASHBOARDS_SSO_SUBNET:-10.88.8.0/29}
+# On the network it shares with the reverse proxy (external, made by hand: docs/operations.md §10.2).
+x-dashboards-ip: &dashboards-ip ${ARGUS_DASHBOARDS_IP:-10.88.7.3}
 
 x-argus: &argus
   image: '${ARGUS_IMAGE:?Set ARGUS_IMAGE to the approved Argus image}'
@@ -60,7 +67,7 @@ x-config: &config
 services:
   ingest:
     <<: *argus
-    entrypoint: &backup-marker-entrypoint
+    entrypoint:
       - /bin/sh
       - -ec
       - |
@@ -80,12 +87,16 @@ services:
       # The mirror to OpenSearch runs inside ingest (docs/operations.md §3.6). auto: on, since the
       # URL is set here; off only to run ingest without OpenSearch for a while.
       ARGUS_OPENSEARCH_URL: *opensearch-url
+      ARGUS_OPENSEARCH_CREDENTIALS_FILE: /run/secrets/opensearch
       ARGUS_MIRROR: ${ARGUS_MIRROR:-auto}
       # Write load of a rebuild or a repair; set in .env, empty means the default.
       ARGUS_MIRROR_BULK_CONCURRENCY: ${ARGUS_MIRROR_BULK_CONCURRENCY:-} # default 8 requests
       ARGUS_MIRROR_BUILDERS: ${ARGUS_MIRROR_BUILDERS:-} # default 4 threads
       ARGUS_MIRROR_BULK_BYTES: ${ARGUS_MIRROR_BULK_BYTES:-} # default 6291456
       ARGUS_MIRROR_MAX_DOCS_PER_SEC: ${ARGUS_MIRROR_MAX_DOCS_PER_SEC:-} # default 0 = unlimited
+      # OpenSearch's container memory, written by its healthcheck (design §8.3), answered with
+      # ingest's /metrics (argus_opensearch_*).
+      ARGUS_OPENSEARCH_METRICS_FILE: /run/argus-opensearch/memory.prom
     # The writer, the mirror, the daily events.redb copy and the export (docs/operations.md §2.1, §6.6).
     cpus: 4
     mem_limit: 6g
@@ -103,6 +114,12 @@ services:
         ipv4_address: *ingest-metrics-ip
     volumes:
       - *config
+      # The account of OpenSearch (docs/operations.md §11).
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/ingest
+        target: /run/secrets/opensearch
+        read_only: true
+        bind: { create_host_path: false }
       - type: bind
         source: ./state
         target: /var/lib/argus
@@ -115,6 +132,12 @@ services:
       - type: bind
         source: '${ARGUS_BACKUP_DIR:?Set ARGUS_BACKUP_DIR to the separate backup mount}'
         target: /var/backups/argus
+        bind: { create_host_path: false }
+      - &opensearch-metrics
+        type: bind
+        source: ./opensearch-metrics
+        target: /run/argus-opensearch
+        read_only: true
         bind: { create_host_path: false }
     # Fresh metrics without safe mode, or a weekly check in progress (it stops the writer for
     # minutes; at most 30 since its last state change, as the alerts it holds back).
@@ -144,6 +167,7 @@ services:
     environment:
       ARGUS_CONFIG: /etc/argus.toml
       ARGUS_OPENSEARCH_URL: *opensearch-url
+      ARGUS_OPENSEARCH_CREDENTIALS_FILE: /run/secrets/opensearch
       ARGUS_SERVE_METRICS_IP: *serve-metrics-ip
       # Addresses a NIP-05 lookup never connects to, on top of the reserved and private ranges:
       # every public address of the host itself, and the organisation's own public ranges.
@@ -190,6 +214,12 @@ services:
         ipv4_address: *serve-upstream-ip
     volumes:
       - *config
+      # The account of OpenSearch (docs/operations.md §11).
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/serve
+        target: /run/secrets/opensearch
+        read_only: true
+        bind: { create_host_path: false }
       - type: bind
         source: ./resolver.conf
         target: /etc/resolv.conf
@@ -209,11 +239,69 @@ services:
       retries: 3
       start_period: 30s
 
+  # Spam/NSFW scores (design §5): reads OpenSearch, writes the score spool that ingest applies. It
+  # never opens events.redb and never writes OpenSearch. No profile: stopping it only pauses scoring.
+  scorer:
+    <<: *argus
+    command: [scorer]
+    # ingest's identity: the score spool is inside ingest's state/ (mode 0700 files of 23101).
+    user: '23101:23101'
+    environment:
+      ARGUS_CONFIG: /etc/argus.toml
+      ARGUS_OPENSEARCH_URL: *opensearch-url
+      ARGUS_OPENSEARCH_CREDENTIALS_FILE: /run/secrets/opensearch
+      ARGUS_SCORER_METRICS_ADDR: ${ARGUS_SCORER_METRICS_IP:-10.88.3.5}:9092
+    # 4 CPUs at a quarter of the default weight (design §8.3): it yields to the others under
+    # contention. 4 workers of one thread each, so the quota is not oversubscribed.
+    cpus: 4
+    cpu_shares: 256
+    mem_limit: 6g
+    memswap_limit: 6g
+    restart: unless-stopped
+    stop_grace_period: 60s
+    extra_hosts:
+      opensearch: *opensearch-ip
+    networks:
+      search: {}
+      metrics:
+        ipv4_address: *scorer-metrics-ip
+    volumes:
+      - *config
+      # The account of OpenSearch (docs/operations.md §11).
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/scorer
+        target: /run/secrets/opensearch
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./state/score-spool
+        target: /var/lib/argus/score-spool
+        bind: { create_host_path: false }
+      - scorer-state:/var/lib/argus-scorer
+    # Up, and a loop turn started in the last 15 min (a turn is at most one new-lane page; a worker
+    # stuck for 5 min ends the process).
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/$${ARGUS_SCORER_METRICS_ADDR%:*}/9092;
+          printf 'GET /metrics HTTP/1.0\r\n\r\n' >&3;
+          m=$$(cat <&3);
+          grep -qx 'argus_scorer_up 1' <<<"$$m";
+          t=$$(sed -n 's/^argus_scorer_heartbeat_timestamp_seconds //p' <<<"$$m");
+          test $$(( $$(date +%s) - t )) -lt 900
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 2m
+
   # Started only with `--profile search` (docs/operations.md).
   opensearch:
     profiles: [search]
     build: ./opensearch
-    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.5.0-sudachi}
+    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.10.1-sudachi-security}
     pull_policy: never
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -221,14 +309,16 @@ services:
     init: true
     stop_grace_period: 60s
     environment:
-      # The heap. Keep mem_limit at heap + 1.5 GiB (off-heap and the page cache of the index).
+      # The heap. With the knn field (mapping 6, ruri-v3-130m, Lucene 8x) mem_limit is heap + ~8 GiB:
+      # off-heap and the page cache of the index and its vectors (design §6.4). It grows with the
+      # number of vectors. A model of more dimensions needs more (scale the page cache by d / 512).
       OPENSEARCH_JAVA_OPTS: >-
         -Xms${ARGUS_OPENSEARCH_HEAP:-1g}
         -Xmx${ARGUS_OPENSEARCH_HEAP:-1g}
         -XX:-HeapDumpOnOutOfMemoryError
     cpus: ${ARGUS_OPENSEARCH_CPUS:-4}
-    mem_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-2560m}
-    memswap_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-2560m}
+    mem_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-9g}
+    memswap_limit: ${ARGUS_OPENSEARCH_MEM_LIMIT:-9g}
     ulimits:
       nofile: { soft: 65536, hard: 65536 }
     restart: unless-stopped
@@ -237,11 +327,52 @@ services:
         ipv4_address: *opensearch-ip
     volumes:
       - opensearch-data:/usr/share/opensearch/data
+      # The memory metrics the healthcheck writes (owned by the image's uid 1000, mode 0755).
+      - <<: *opensearch-metrics
+        read_only: false
+      # Made by opensearch-accounts; the plugin reads the first three at its first start only (docs/operations.md §11).
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/internal_users.yml
+        target: /usr/share/opensearch/config/opensearch-security/internal_users.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/config.yml
+        target: /usr/share/opensearch/config/opensearch-security/config.yml
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/roles_mapping.yml
+        target: /usr/share/opensearch/config/opensearch-security/roles_mapping.yml
+        read_only: true
+        bind: { create_host_path: false }
+      # For the healthcheck (health only), and for the operator: curl -K.
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/monitor.curlrc
+        target: /run/secrets/monitor.curlrc
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/admin.curlrc
+        target: /run/secrets/admin.curlrc
+        read_only: true
+        bind: { create_host_path: false }
+    # Healthy when the cluster answers green or yellow. Each run first writes the container's own
+    # anonymous memory and limit (cgroup v2) for ingest's /metrics (ArgusOpenSearchMemory, design
+    # §8.3); a failed write never fails the check, the stale alert catches it.
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          curl -fsS --max-time 5 http://127.0.0.1:9200/_cluster/health
+          { a=; m=;
+          while read -r k v; do test "$$k" = anon && a=$$v; done < /sys/fs/cgroup/memory.stat;
+          read -r m < /sys/fs/cgroup/memory.max;
+          test -n "$$a" &&
+          { printf '# HELP argus_opensearch_memory_anon_bytes Anonymous memory of the OpenSearch container (heap and off-heap, not the page cache).\n# TYPE argus_opensearch_memory_anon_bytes gauge\nargus_opensearch_memory_anon_bytes %s\n' "$$a";
+          test "$$m" = max || printf '# HELP argus_opensearch_memory_limit_bytes Memory limit of the OpenSearch container.\n# TYPE argus_opensearch_memory_limit_bytes gauge\nargus_opensearch_memory_limit_bytes %s\n' "$$m"; }
+          > /run/argus-opensearch/.memory.prom &&
+          mv -f /run/argus-opensearch/.memory.prom /run/argus-opensearch/memory.prom; } 2>/dev/null || true;
+          curl -fsS -K /run/secrets/monitor.curlrc --max-time 5 http://127.0.0.1:9200/_cluster/health
           | grep -Eq '"status":"(green|yellow)"'
       interval: 15s
       timeout: 10s
@@ -255,30 +386,168 @@ services:
         max-size: '10m'
         max-file: '3'
 
-  # The one-shot conversion of the tantivy working index to events.redb (R3), with ingest stopped:
-  # `docker compose run --rm events-migrate` (docs/operations.md §5.7). No network.
-  events-migrate:
-    <<: *argus
-    profiles: [migrate]
-    command: [events-migrate]
-    # The first copy goes to the backup volume: refused when it is not mounted.
-    entrypoint: *backup-marker-entrypoint
-    user: '23101:23101'
-    cpus: 6
-    mem_limit: 8g
-    memswap_limit: 8g
+  # Makes the accounts of OpenSearch and the secrets of Dashboards, and sends changes to a running OpenSearch
+  # (docs/operations.md §11): `docker compose run --rm opensearch-accounts prepare | apply | rotate NAME`.
+  opensearch-accounts:
+    profiles: [accounts]
+    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.10.1-sudachi-security}
+    pull_policy: never
+    entrypoint: [/usr/share/opensearch/accounts/accounts.sh]
+    # Root, to give each file to the one user that reads it.
+    user: '0:0'
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    ipc: private
+    init: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,nodev,size=64m']
+    environment:
+      ARGUS_OPENSEARCH_URL: *opensearch-url
+      # Who opens Dashboards. All three, or none.
+      LOGIN_ISSUER: ${ARGUS_DASHBOARDS_OIDC_ISSUER:-}
+      LOGIN_CLIENT: ${ARGUS_DASHBOARDS_OIDC_CLIENT_ID:-}
+      LOGIN_GROUP: ${ARGUS_DASHBOARDS_ALLOWED_GROUP:-}
+    cpus: 1
+    mem_limit: 512m
+    memswap_limit: 512m
     restart: 'no'
-    network_mode: none
+    extra_hosts:
+      opensearch: *opensearch-ip
+    networks: [search]
     volumes:
-      - *config
       - type: bind
-        source: ./state
-        target: /var/lib/argus
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}
+        target: /secrets
         bind: { create_host_path: false }
+    labels:
+      traefik.enable: 'false'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+  # The operator's private OpenSearch Dashboards (docs/operations.md §10), started only with `--profile dashboards`.
+  # The roles of OpenSearch say who may do what; they do not bound a search, and one regular expression can stop the
+  # node. So Dashboards reaches only this gate, which sends on searches of the events (bounded, one at a time) and the
+  # reads and writes of Dashboards' own index, each with the caller's own token.
+  dashboards-gate: &dashboards
+    profiles: [dashboards]
+    build: ./dashboards
+    image: ${ARGUS_DASHBOARDS_IMAGE:-argus-dashboards:3.10.0-sso}
+    pull_policy: never
+    entrypoint: [/usr/share/opensearch-dashboards/node/bin/node, /usr/share/opensearch-dashboards/gate/gate.mjs]
+    user: '1000:1000'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ipc: private
+    init: true
+    environment:
+      ARGUS_GATE_OPENSEARCH_URL: *opensearch-url
+      NODE_OPTIONS: --max-old-space-size=192
+    cpus: 1
+    mem_limit: 384m
+    memswap_limit: 384m
+    restart: unless-stopped
+    extra_hosts:
+      opensearch: *opensearch-ip
+    networks:
+      search: {}
+      dashboards-gate:
+        aliases: [gate]
+    # Its own health only: with OpenSearch away it says so to Dashboards.
+    healthcheck:
+      test:
+        - CMD
+        - /usr/share/opensearch-dashboards/node/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:9200/_gate/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    labels:
+      traefik.enable: 'false'
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+  dashboards:
+    <<: *dashboards
+    entrypoint:
+      - /usr/share/opensearch-dashboards/bin/opensearch-dashboards
+      - --config=/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml
+      - --config=/run/secrets/dashboards.yml
+    environment:
+      NODE_OPTIONS: --max-old-space-size=640
+      DASHBOARDS_HOST: ${ARGUS_DASHBOARDS_HOST:-dashboards.invalid}
+      DASHBOARDS_ISSUER: ${ARGUS_DASHBOARDS_OIDC_ISSUER:-https://issuer.invalid}
+      DASHBOARDS_CLIENT: ${ARGUS_DASHBOARDS_OIDC_CLIENT_ID:-none}
+    # It serves files and draws nothing itself; the rest of the CPU is for the search.
+    cpus: 1
+    cpu_shares: 256
+    mem_limit: 1g
+    memswap_limit: 1g
+    extra_hosts: {}
+    networks:
+      dashboards-edge:
+        ipv4_address: *dashboards-ip
+      # The way to the provider, for the login alone.
+      dashboards-sso:
+        gw_priority: 1
+      dashboards-gate: {}
+    volumes:
+      # The password of the server's account, the key of the cookie and the secret of the client.
       - type: bind
-        source: '${ARGUS_BACKUP_DIR:?Set ARGUS_BACKUP_DIR to the separate backup mount}'
-        target: /var/backups/argus
+        source: ${ARGUS_OPENSEARCH_SECRETS_DIR:-./opensearch-secrets}/dashboards.yml
+        target: /run/secrets/dashboards.yml
+        read_only: true
         bind: { create_host_path: false }
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+      - /usr/share/opensearch-dashboards/data:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=1000,gid=1000
+    # The first page of the login, which is there once the provider was found. (`/api/status` asks for a login.)
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '5', -o, /dev/null, 'http://127.0.0.1:5601/auth/openid/captureUrlFragment']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+    labels:
+      traefik.enable: 'true'
+      traefik.docker.network: ${ARGUS_DASHBOARDS_EDGE_NETWORK:-argus_dashboards}
+      traefik.http.services.argus-dashboards.loadbalancer.server.port: '5601'
+      traefik.http.routers.argus-dashboards.rule: 'Host(`${ARGUS_DASHBOARDS_HOST:-dashboards.invalid}`)'
+      traefik.http.routers.argus-dashboards.priority: '10010'
+      traefik.http.routers.argus-dashboards.entrypoints: websecure
+      traefik.http.routers.argus-dashboards.tls: 'true'
+      traefik.http.routers.argus-dashboards.service: argus-dashboards
+      traefik.http.routers.argus-dashboards.middlewares: argus-dashboards-headers
+      traefik.http.routers.argus-dashboards.observability.accesslogs: 'false'
+      traefik.http.routers.argus-dashboards.observability.tracing: 'false'
+      traefik.http.routers.argus-dashboards.observability.metrics: 'true'
+      # The login itself, at most a few times a second from one address.
+      traefik.http.routers.argus-dashboards-login.rule: 'Host(`${ARGUS_DASHBOARDS_HOST:-dashboards.invalid}`) && PathPrefix(`/auth/`)'
+      traefik.http.routers.argus-dashboards-login.priority: '10020'
+      traefik.http.routers.argus-dashboards-login.entrypoints: websecure
+      traefik.http.routers.argus-dashboards-login.tls: 'true'
+      traefik.http.routers.argus-dashboards-login.service: argus-dashboards
+      traefik.http.routers.argus-dashboards-login.middlewares: argus-dashboards-rate,argus-dashboards-headers
+      traefik.http.routers.argus-dashboards-login.observability.accesslogs: 'false'
+      traefik.http.routers.argus-dashboards-login.observability.tracing: 'false'
+      traefik.http.routers.argus-dashboards-login.observability.metrics: 'true'
+      traefik.http.middlewares.argus-dashboards-rate.ratelimit.average: '1'
+      traefik.http.middlewares.argus-dashboards-rate.ratelimit.burst: '20'
+      # An `Authorization` of the browser would be a second way in, with a password of OpenSearch: it stops here.
+      traefik.http.middlewares.argus-dashboards-headers.headers.customRequestHeaders.Authorization: ''
+      traefik.http.middlewares.argus-dashboards-headers.headers.stsSeconds: '31536000'
+      traefik.http.middlewares.argus-dashboards-headers.headers.contentTypeNosniff: 'true'
+      traefik.http.middlewares.argus-dashboards-headers.headers.referrerPolicy: no-referrer
+      traefik.http.middlewares.argus-dashboards-headers.headers.customResponseHeaders.X-Robots-Tag: noindex, nofollow
 
   backfill:
     <<: *argus
@@ -340,6 +609,26 @@ networks:
     ipam:
       config:
         - subnet: *upstream-subnet
+  # Dashboards and its gate, nothing else.
+  dashboards-gate:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: *dashboards-gate-subnet
+  # Dashboards' way to the OpenID provider: the only one here that leads out.
+  dashboards-sso:
+    ipam:
+      config:
+        - subnet: *dashboards-sso-subnet
+  # The reverse proxy and Dashboards, nothing else: internal, both with fixed addresses.
+  dashboards-edge:
+    external: true
+    name: ${ARGUS_DASHBOARDS_EDGE_NETWORK:-argus_dashboards}
 
 volumes:
   opensearch-data:
+  # The scorer's state.json (the new lane's cursor, the spool counter). Created by Compose; the
+  # scorer needs it writable by 23101 (docs/operations.md §5.8).
+  scorer-state:

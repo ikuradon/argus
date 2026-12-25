@@ -12,7 +12,11 @@
 //!   index has another mapping version, the store is another one, `max_seq` went back, or a
 //!   rebuild was asked for (`state/mirror-rebuild`). It is filled in `seq` order with the progress
 //!   recorded, so a fill that stopped is taken up again, and it follows the feed before the alias
-//!   moves.
+//!   moves. Meanwhile the searched index goes on following the feed, if its state can be continued
+//!   ([`Mirror::while_following`]): new posts and removals reach searches as ever.
+//! - The index the alias left is kept as it was, with its position (the `previous` document), so
+//!   the alias can go back to it ([`Mirror::roll_back`]) and the feed bring it up to date. It is deleted on
+//!   request (`state/mirror-drop-previous`) or when the next rebuild starts.
 //!
 //! Requests OpenSearch could not take now are repeated in place. The state document is written
 //! after every item of a page was answered and the index refreshed, and again while there is
@@ -28,8 +32,8 @@
 //! No read transaction of events.redb is held across an `.await`: every read builds owned data.
 
 use std::{
-  cell::Cell,
-  collections::HashMap,
+  cell::{Cell, RefCell},
+  collections::{BTreeSet, HashMap},
   path::PathBuf,
   pin::Pin,
   sync::{Arc, atomic::AtomicUsize},
@@ -52,9 +56,12 @@ use crate::{
 /// The request files in the data directory.
 pub const REBUILD_REQUEST: &str = "mirror-rebuild";
 pub const RECONCILE_REQUEST: &str = "mirror-reconcile";
+pub const DROP_PREVIOUS_REQUEST: &str = "mirror-drop-previous";
 
 /// Seqs a feed page covers at most (whole batches; one larger batch is taken whole).
 const PAGE_SEQS: u64 = 4096;
+/// How long the index kept to go back to may refuse a batch of deletions.
+const KEPT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How often a long indexing run says how far it is.
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -190,7 +197,31 @@ impl Head {
   }
 }
 
+/// `(seq, id)` of documents.
+type Versions = Vec<(u64, EventId)>;
+
+/// What [`Mirror::roll_back`] did.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RolledBack {
+  /// The alias is on the index searched before the last swap, `removed` removals after it.
+  To {
+    index: String,
+    max_seq: u64,
+    removed: usize,
+  },
+  /// The index a rebuild was filling is deleted; the searched one is as it was.
+  RebuildGivenUp { index: String },
+}
+
+fn failed(failure: Failure) -> anyhow::Error {
+  match failure {
+    Failure::Store(error) => error,
+    other => anyhow::anyhow!("{other}"),
+  }
+}
+
 /// The position the index is equal to, and where it was written.
+#[derive(Clone)]
 struct Held {
   index: String,
   uuid: String,
@@ -216,6 +247,12 @@ pub(crate) struct Mirror<T> {
   stalled_since: Cell<Option<Instant>>,
   /// The position was given up: compare both sides next.
   after_outage: Cell<bool>,
+  /// The searched index while it is of another mapping than this release's, and the only fields it
+  /// takes.
+  narrow: RefCell<Option<(String, Arc<BTreeSet<String>>)>>,
+  /// The next index is built: the searched one beside it is not to hold the swap up by repeating
+  /// what OpenSearch does not take.
+  closing: Cell<bool>,
 }
 
 impl<T: Target> Mirror<T> {
@@ -239,7 +276,14 @@ impl<T: Target> Mirror<T> {
       paced_until: Cell::new(None),
       stalled_since: Cell::new(None),
       after_outage: Cell::new(false),
+      narrow: RefCell::new(None),
+      closing: Cell::new(false),
     }
+  }
+
+  #[cfg(test)]
+  pub fn set_outage_limit(&mut self, limit: Duration) {
+    self.tuning.outage_limit = limit;
   }
 
   fn head(&self) -> Result<Head, Failure> {
@@ -290,6 +334,10 @@ impl<T: Target> Mirror<T> {
       self.backfill.set(true);
       self.held = None;
     }
+    if self.requested(DROP_PREVIOUS_REQUEST) && !self.backfill.get() && self.held.is_some() {
+      self.drop_previous().await?;
+      self.clear_request(DROP_PREVIOUS_REQUEST);
+    }
     let reconcile = self.requested(RECONCILE_REQUEST);
     if let Some(held) = &mut self.held
       && !reconcile
@@ -335,7 +383,7 @@ impl<T: Target> Mirror<T> {
             } else {
               "max_seq-regression"
             };
-            self.rebuild(head, reason).await
+            self.rebuild(head, reason, None).await
           }
           Some(held) if reconcile => {
             let position = self
@@ -344,7 +392,10 @@ impl<T: Target> Mirror<T> {
             self.clear_request(RECONCILE_REQUEST);
             Ok(Held { position, ..held })
           }
-          Some(held) => self.advance(held).await,
+          Some(mut held) => {
+            self.advance(&mut held).await?;
+            Ok(held)
+          }
         }
       })
       .await;
@@ -514,10 +565,27 @@ impl<T: Target> Mirror<T> {
     if let (Some(index), Some(_)) = (&index, &uuid) {
       self.set_refresh(index, REFRESH).await?;
     }
+    // The searched index and where it is, if the feed can bring it further.
+    let searched = match (&state, &index, &uuid) {
+      (Some(state), Some(index), Some(uuid))
+        if state.index_uuid == *uuid && continues(state, &head.position) =>
+      {
+        Some(Held {
+          index: index.clone(),
+          uuid: uuid.clone(),
+          position: Position {
+            store_id: state.store_id.clone(),
+            batch: state.generation,
+            max_seq: state.max_seq,
+          },
+        })
+      }
+      _ => None,
+    };
     // A fill under way is finished first, whatever else would be done.
     let (_, following) = self.next_index().await?;
     if self.unfinished(&following, &head.position).await?.is_some() {
-      return self.rebuild(head, "resume").await;
+      return self.rebuild(head, "resume", searched).await;
     }
     // An index made for another mapping cannot be written or searched as this one expects.
     let mapped = match (&index, &uuid) {
@@ -542,53 +610,49 @@ impl<T: Target> Mirror<T> {
       {
         "max_seq-regression"
       }
-      (Some(state), Some(index), Some(uuid)) => {
-        let (index, uuid) = (index.clone(), uuid.clone());
-        let from = Position {
-          store_id: state.store_id.clone(),
-          batch: state.generation,
-          max_seq: state.max_seq,
+      _ => {
+        let Some(mut held) = searched else {
+          return Err(Failure::IndexChanged);
         };
         let reconcile = self.requested(RECONCILE_REQUEST);
-        let held = if self.after_outage.get()
-          || reconcile
-          || state.max_seq.saturating_add(1) < head.gone_floor
-        {
-          tracing::info!(
-            index,
-            after_seq = state.max_seq,
-            gone_floor = head.gone_floor,
-            "catching up with a reconcile"
-          );
-          let position = self.catch_up(&index, &uuid, state.max_seq).await?;
-          if reconcile {
-            self.clear_request(RECONCILE_REQUEST);
-          }
-          Held {
-            index,
-            uuid,
-            position,
-          }
-        } else {
-          tracing::info!(
-            index,
-            generation = state.generation,
-            max_seq = state.max_seq,
-            "continuing from the mirror state"
-          );
-          self
-            .advance(Held {
-              index,
-              uuid,
-              position: from,
-            })
-            .await?
-        };
+        tracing::info!(
+          index = held.index,
+          generation = held.position.batch,
+          max_seq = held.position.max_seq,
+          "continuing from the mirror state"
+        );
+        let compare = reconcile || self.after_outage.get();
+        self.bring_up(&mut held, head.gone_floor, compare).await?;
+        if reconcile {
+          self.clear_request(RECONCILE_REQUEST);
+        }
         self.delete_leftovers(&held.index).await?;
         return Ok(held);
       }
     };
-    self.rebuild(head, reason).await
+    self.rebuild(head, reason, searched).await
+  }
+
+  /// Bring an index to the store from the position a state gave: by the feed, or with a reconcile
+  /// when asked to, after an outage, or when the `gone` log no longer reaches back to it.
+  async fn bring_up(
+    &self,
+    held: &mut Held,
+    gone_floor: u64,
+    reconcile: bool,
+  ) -> Result<(), Failure> {
+    let after_seq = held.position.max_seq;
+    if reconcile || after_seq.saturating_add(1) < gone_floor {
+      tracing::info!(
+        index = held.index,
+        after_seq,
+        gone_floor,
+        "catching up with a reconcile"
+      );
+      held.position = self.catch_up(&held.index, &held.uuid, after_seq).await?;
+      return Ok(());
+    }
+    self.advance(held).await
   }
 
   async fn set_refresh(&self, index: &str, interval: &str) -> Result<(), Failure> {
@@ -636,60 +700,71 @@ impl<T: Target> Mirror<T> {
   }
 
   /// Fill the next version of the event index from the store, or go on filling it, and swap the
-  /// alias to it.
-  async fn rebuild(&self, head: Head, reason: &'static str) -> Result<Held, Failure> {
+  /// alias to it. `searched`, the index the alias is on, follows the store meanwhile and is kept
+  /// afterwards; without a position to follow from it stays as it is and is deleted.
+  async fn rebuild(
+    &self,
+    head: Head,
+    reason: &'static str,
+    searched: Option<Held>,
+  ) -> Result<Held, Failure> {
+    self.metrics.rebuilding.set(1);
+    let built = self.build_and_swap(head, reason, searched).await;
+    self.metrics.rebuilding.set(0);
+    built
+  }
+
+  async fn build_and_swap(
+    &self,
+    head: Head,
+    reason: &'static str,
+    searched: Option<Held>,
+  ) -> Result<Held, Failure> {
     let (old, index) = self.next_index().await?;
     let started = Instant::now();
     let target = head.position;
-    let (uuid, filled) = match self.unfinished(&index, &target).await? {
-      Some(fill) => {
-        tracing::info!("mirror: resuming fill of {index} from seq {}", fill.max_seq);
-        (fill.index_uuid, Some(fill.max_seq))
+    *self.narrow.borrow_mut() = None;
+    if let Some(searched) = &searched {
+      self.learn_fields(&searched.index).await?;
+    }
+    // Making the index is part of it: while that fails, searches go on getting what is new.
+    let build = async {
+      let (uuid, filled) = self.begin_fill(&index, reason, &target).await?;
+      self.set_refresh(&index, NO_REFRESH).await?;
+      let done = self.fill(&index, &uuid, &target, filled.unwrap_or(0)).await;
+      // Restored however the fill ended.
+      let restored = self.set_refresh(&index, REFRESH).await;
+      let documents = done?;
+      restored?;
+      if self
+        .call("index", async || self.target.index_uuid(&index).await)
+        .await?
+        .as_deref()
+        != Some(uuid.as_str())
+      {
+        return Err(Failure::IndexChanged);
       }
-      None => {
-        tracing::info!("mirror: rebuild {reason} into {index}");
-        // What an earlier fill left is of no use.
-        self
-          .call("fill", async || self.target.delete_fill().await)
-          .await?;
-        self
-          .call("delete", async || self.target.delete_index(&index).await)
-          .await?;
-        let uuid = self
-          .call("create", async || self.target.create_index(&index).await)
-          .await?;
-        let start = Position {
-          max_seq: 0,
-          batch: 0,
-          ..target.clone()
-        };
-        self.record_fill(&uuid, &start).await?;
-        (uuid, None)
-      }
+      // What an earlier run indexed may have been removed since, beyond the `gone` log.
+      let reached = self
+        .keep_up(&index, &uuid, target.clone(), filled.is_some())
+        .await?;
+      Ok((uuid, documents, reached))
     };
-    self.set_refresh(&index, NO_REFRESH).await?;
-    let done = self.fill(&index, &uuid, &target, filled.unwrap_or(0)).await;
-    // Restored however the fill ended.
-    let restored = self.set_refresh(&index, REFRESH).await;
-    let documents = done?;
-    restored?;
-    if self
-      .call("index", async || self.target.index_uuid(&index).await)
-      .await?
-      .as_deref()
-      != Some(uuid.as_str())
-    {
-      return Err(Failure::IndexChanged);
-    }
-    // Documents an earlier run indexed may have been removed since, beyond the gone log.
-    let mut reached = target.clone();
-    if filled.is_some() {
-      reached = self.reconcile(&index).await?;
-    }
-    let reached = self.keep_up(&index, &uuid, reached).await?;
+    let ((uuid, documents, reached), searched) = self.while_following(searched, build).await?;
+    // The searched index is not written any more. This reads the store after that, so the new
+    // index is at least as far and no search goes back at the swap.
+    let reached = self.keep_up(&index, &uuid, reached, false).await?;
     self
       .call("refresh", async || self.target.refresh(&index).await)
       .await?;
+    if let Some(searched) = &searched {
+      let previous = state_of(&searched.uuid, &searched.position);
+      self
+        .call("previous", async || {
+          self.target.put_previous(&previous).await
+        })
+        .await?;
+    }
     self
       .call("alias", async || self.target.swap_alias(&index).await)
       .await?;
@@ -697,10 +772,22 @@ impl<T: Target> Mirror<T> {
     // The index asked for is built; what fails from here on does not build it again.
     self.backfill.set(false);
     self.clear_request(REBUILD_REQUEST);
+    // Asked for before the swap, it meant another index than the one kept now.
+    if self.requested(DROP_PREVIOUS_REQUEST) {
+      tracing::warn!("mirror: the index to go back to is new: ask again to delete it");
+      self.clear_request(DROP_PREVIOUS_REQUEST);
+    }
     self.publish_state(&index, &uuid, &reached).await?;
     self
       .call("fill", async || self.target.delete_fill().await)
       .await?;
+    // What was removed after the searched index was followed for the last time.
+    if let Some(searched) = &searched {
+      let floor = self.head()?.gone_floor;
+      self
+        .withdraw(&searched.index, &searched.position, floor, true)
+        .await?;
+    }
     let seconds = started.elapsed().as_secs_f64();
     tracing::info!(
       index,
@@ -709,16 +796,164 @@ impl<T: Target> Mirror<T> {
       documents_per_second = documents as f64 / seconds.max(f64::EPSILON),
       "backfill complete"
     );
-    if let Some(old) = old.filter(|old| *old != index) {
-      self
-        .call("delete", async || self.target.delete_index(&old).await)
-        .await?;
+    match (old.filter(|old| *old != index), searched) {
+      (Some(old), Some(_)) => tracing::info!("mirror: {old} is kept to go back to"),
+      (Some(old), None) => {
+        self
+          .call("delete", async || self.target.delete_index(&old).await)
+          .await?;
+      }
+      (None, _) => {}
     }
     Ok(Held {
       index,
       uuid,
       position: reached,
     })
+  }
+
+  /// The next index to fill, made for it or left by a fill that stopped: its uuid, and how far that
+  /// one was.
+  async fn begin_fill(
+    &self,
+    index: &str,
+    reason: &'static str,
+    target: &Position,
+  ) -> Result<(String, Option<u64>), Failure> {
+    if let Some(fill) = self.unfinished(index, target).await? {
+      tracing::info!("mirror: resuming fill of {index} from seq {}", fill.max_seq);
+      return Ok((fill.index_uuid, Some(fill.max_seq)));
+    }
+    tracing::info!("mirror: rebuild {reason} into {index}");
+    // No third index on the disk.
+    self.drop_previous().await?;
+    // What an earlier fill left is of no use.
+    self
+      .call("fill", async || self.target.delete_fill().await)
+      .await?;
+    self
+      .call("delete", async || self.target.delete_index(index).await)
+      .await?;
+    let uuid = self
+      .call("create", async || self.target.create_index(index).await)
+      .await?;
+    let start = Position {
+      max_seq: 0,
+      batch: 0,
+      ..target.clone()
+    };
+    self.record_fill(&uuid, &start).await?;
+    Ok((uuid, None))
+  }
+
+  /// Run `build` (the fill of the next index) while the searched index `held` follows the store,
+  /// a state per page. Both write to indexes of their own, each in order, so neither can undo what
+  /// the other wrote. Returns where the searched index got. If it cannot be followed that is tried
+  /// again until the build ends, and does not keep the new index from taking its place.
+  async fn while_following<R>(
+    &self,
+    held: Option<Held>,
+    build: impl Future<Output = Result<R, Failure>>,
+  ) -> Result<(R, Option<Held>), Failure> {
+    let Some(mut held) = held else {
+      return Ok((build.await?, None));
+    };
+    let (done, mut finished) = oneshot::channel::<()>();
+    let build = async {
+      let result = build.await;
+      self.closing.set(true);
+      drop(done);
+      result
+    };
+    let follow = async {
+      let mut backoff = self.tuning.backoff;
+      let mut compare = self.after_outage.get();
+      // At least once: a build that fails at once must not keep searches from what is new.
+      loop {
+        let followed = async {
+          let head = self.head()?;
+          if compare || head.position != held.position {
+            self.bring_up(&mut held, head.gone_floor, compare).await?;
+            compare = false;
+          }
+          Ok::<_, Failure>(())
+        }
+        .await;
+        let wait = match followed {
+          Ok(()) => {
+            backoff = self.tuning.backoff;
+            self.tuning.poll
+          }
+          Err(failure) => {
+            tracing::warn!(
+              index = held.index,
+              max_seq = held.position.max_seq,
+              error = %failure,
+              "cannot follow the searched index during the rebuild"
+            );
+            let wait = backoff;
+            backoff = (backoff * 2).min(self.tuning.max_backoff);
+            wait
+          }
+        };
+        let _ = tokio::time::timeout(wait, &mut finished).await;
+        if self.closing.get() {
+          break held;
+        }
+      }
+    };
+    let (built, held) = tokio::join!(build, follow);
+    self.closing.set(false);
+    let built = built?;
+    // It may have been the searched index alone that took nothing.
+    self.stalled_since.set(None);
+    Ok((built, Some(held)))
+  }
+
+  /// Which fields the searched index takes, if it is of another mapping than this release writes.
+  async fn learn_fields(&self, index: &str) -> Result<(), Failure> {
+    let mapped = self
+      .call("mapping version", async || {
+        self.target.mapping_version(index).await
+      })
+      .await?;
+    let narrow = if mapped == Some(mapping::MAPPING_VERSION) {
+      None
+    } else {
+      let fields = self
+        .call("mapping", async || self.target.mapped_fields(index).await)
+        .await?;
+      Some((index.to_owned(), Arc::new(fields)))
+    };
+    *self.narrow.borrow_mut() = narrow;
+    Ok(())
+  }
+
+  /// Delete the index kept after the last swap, never the one searched.
+  async fn drop_previous(&self) -> Result<(), Failure> {
+    let Some(previous) = self
+      .call("previous", async || self.target.previous().await)
+      .await?
+    else {
+      return Ok(());
+    };
+    let kept = self
+      .call("index", async || {
+        self.target.index_of(&previous.index_uuid).await
+      })
+      .await?;
+    let searched = self
+      .call("alias", async || self.target.alias_target().await)
+      .await?;
+    if let Some(kept) = kept.filter(|kept| searched.as_ref() != Some(kept)) {
+      self
+        .call("delete", async || self.target.delete_index(&kept).await)
+        .await?;
+      tracing::info!("mirror: {kept} deleted, there is no index to go back to");
+    }
+    self
+      .call("previous", async || self.target.delete_previous().await)
+      .await
   }
 
   /// Index the documents with `seq` in `(filled, target.max_seq]`, ascending, recording how far it
@@ -731,9 +966,15 @@ impl<T: Target> Mirror<T> {
     target: &Position,
     mut filled: u64,
   ) -> Result<usize, Failure> {
-    let total = Reader::of(&*self.db)?
-      .seqs(filled, target.max_seq, usize::MAX)?
-      .len();
+    // Off this thread: every row is read, and the searched index is being followed.
+    let total = tokio::task::spawn_blocking({
+      let (db, upto) = (Arc::clone(&self.db), target.max_seq);
+      move || -> anyhow::Result<usize> {
+        Ok(Reader::of(&*db)?.seqs(filled, upto, usize::MAX)?.len())
+      }
+    })
+    .await
+    .context("document counter stopped")??;
     let progress = Progress::new(total);
     let mut documents = 0;
     loop {
@@ -769,40 +1010,109 @@ impl<T: Target> Mirror<T> {
     Ok(())
   }
 
-  /// Follow the feed into a new index from `reached`, before its alias moves. Returns where it got.
+  /// Follow the feed into a new index from `reached`, before its alias moves; then compare the ids
+  /// if asked to, or if removals after where it began were pruned from the `gone` log before they
+  /// were read here (the searched index follows, so rows are pruned by age). Returns where it got.
   async fn keep_up(
     &self,
     index: &str,
     uuid: &str,
     mut reached: Position,
+    mut reconcile: bool,
   ) -> Result<Position, Failure> {
-    // Exactly, so a start can continue from this if it dies before the state is written.
-    self.record_fill(uuid, &reached).await?;
-    for _ in 0..CATCH_UP_ROUNDS {
-      let head = self.head()?;
-      if head.position.store_id != reached.store_id || head.position.max_seq < reached.max_seq {
-        break;
+    loop {
+      let began = reached.max_seq;
+      // Exactly, so a start can continue from this if it dies before the state is written.
+      self.record_fill(uuid, &reached).await?;
+      for _ in 0..CATCH_UP_ROUNDS {
+        let head = self.head()?;
+        if head.position.store_id != reached.store_id || head.position.max_seq < reached.max_seq {
+          break;
+        }
+        if head.position.max_seq == reached.max_seq {
+          reached.batch = reached.batch.max(head.position.batch);
+          break;
+        }
+        // To there and no further: a store that never rests must not put the swap off.
+        while reached.max_seq < head.position.max_seq
+          && let Some((next, _, _)) = self.apply_page(index, &reached, true).await?
+        {
+          reached = next;
+          self.record_fill(uuid, &reached).await?;
+        }
       }
-      if head.position.max_seq == reached.max_seq {
-        reached.batch = reached.batch.max(head.position.batch);
-        break;
+      if !reconcile && self.head()?.gone_floor <= began.saturating_add(1) {
+        return Ok(reached);
       }
-      while let Some((next, _)) = self.apply_page(index, &reached, true).await? {
-        reached = next;
-        self.record_fill(uuid, &reached).await?;
-      }
+      (reached, _) = self.reconcile(index, reached.max_seq).await?;
+      reconcile = false;
     }
-    Ok(reached)
   }
 
-  /// Apply the next feed page after `from` to `index`. The position it reached and whether it sent
-  /// anything; none if nothing is newer.
+  /// Remove the same documents from the index kept to go back to, before the page counts as
+  /// written: what its author deleted, or had removed by a request to vanish (NIP-62), must not
+  /// stay readable there until it is dropped. Its position stays, so going back to it still
+  /// follows the feed from there (a removal applied twice changes nothing). An index that is gone
+  /// meanwhile holds nothing to remove.
+  async fn delete_from_previous(
+    &self,
+    searched: &str,
+    deletes: &[(u64, EventId)],
+  ) -> Result<(), Failure> {
+    if deletes.is_empty() {
+      return Ok(());
+    }
+    let Some(previous) = self
+      .call("previous", async || self.target.previous().await)
+      .await?
+    else {
+      return Ok(());
+    };
+    let kept = self
+      .call("index", async || {
+        self.target.index_of(&previous.index_uuid).await
+      })
+      .await?;
+    let Some(kept) = kept.filter(|kept| kept != searched) else {
+      return Ok(());
+    };
+    self.delete_kept(&kept, deletes).await?;
+    Ok(())
+  }
+
+  /// Delete from the index kept to go back to. One that takes nothing (damaged, gone) must not hold
+  /// up the searched one, so that is only said; false then. While OpenSearch itself is away this
+  /// waits like every other request.
+  async fn delete_kept(&self, kept: &str, ids: &[(u64, EventId)]) -> Result<bool, Failure> {
+    for chunk in ids.chunks(self.tuning.batch_ops.max(1)) {
+      loop {
+        match tokio::time::timeout(KEPT_PATIENCE, self.delete(kept, chunk)).await {
+          Ok(Ok(())) => break,
+          Ok(Err(Failure::IndexChanged)) => return Ok(false),
+          Ok(Err(error)) => return Err(error),
+          Err(_) if self.metrics.opensearch_up.get() == 0 => {}
+          Err(_) => {
+            self.stalled_since.set(None);
+            tracing::warn!(
+              phase = "mirror_kept_index_not_cleaned",
+              "mirror: {kept} takes no deletions, removed posts stay in it; delete it with --drop-previous"
+            );
+            return Ok(false);
+          }
+        }
+      }
+    }
+    Ok(true)
+  }
+
+  /// Apply the next feed page after `from` to `index`. The position it reached, whether it sent
+  /// anything and what it deleted; none if nothing is newer.
   async fn apply_page(
     &self,
     index: &str,
     from: &Position,
     paced: bool,
-  ) -> Result<Option<(Position, bool)>, Failure> {
+  ) -> Result<Option<(Position, bool, Vec<(u64, EventId)>)>, Failure> {
     let Some(page) = Reader::of(&*self.db)?.page(
       from.max_seq,
       PAGE_SEQS,
@@ -824,24 +1134,27 @@ impl<T: Target> Mirror<T> {
         ..from.clone()
       },
       changed,
+      page.deletes,
     )))
   }
 
   /// Without a position the feed can continue from: index what is newer than `after`, then compare
   /// the ids of both sides. Returns the position reached.
   async fn catch_up(&self, index: &str, uuid: &str, after: u64) -> Result<Position, Failure> {
+    // To where the store is now; the reconcile takes what comes meanwhile.
+    let upto = self.head()?.position.max_seq;
     let mut from = after;
     let progress = Progress::new(0);
     loop {
-      let chunk =
-        Reader::of(&*self.db)?.seqs(from, u64::MAX, self.tuning.checkpoint_docs.max(1))?;
+      let chunk = Reader::of(&*self.db)?.seqs(from, upto, self.tuning.checkpoint_docs.max(1))?;
       let Some(&(reached, _)) = chunk.last() else {
         break;
       };
       self.index_documents(index, chunk, true, &progress).await?;
       from = reached;
     }
-    let position = self.reconcile(index).await?;
+    let (position, gone) = self.reconcile(index, from).await?;
+    self.delete_from_previous(index, &gone).await?;
     self
       .call("refresh", async || self.target.refresh(index).await)
       .await?;
@@ -850,7 +1163,7 @@ impl<T: Target> Mirror<T> {
   }
 
   /// Delete what a rebuild that stopped left beside `index`: the new index before the alias swap,
-  /// or the old one after.
+  /// or the old one after, unless it is kept to go back to.
   async fn delete_leftovers(&self, index: &str) -> Result<(), Failure> {
     self
       .call("fill", async || self.target.delete_fill().await)
@@ -858,9 +1171,25 @@ impl<T: Target> Mirror<T> {
     let Some(version) = mapping::events_index_version(index) else {
       return Ok(());
     };
+    let previous = self
+      .call("previous", async || self.target.previous().await)
+      .await?;
+    let kept = match previous {
+      Some(previous) => {
+        self
+          .call("index", async || {
+            self.target.index_of(&previous.index_uuid).await
+          })
+          .await?
+      }
+      None => None,
+    };
     let older = version.checked_sub(1).filter(|older| *older > 0);
     for version in [older, version.checked_add(1)].into_iter().flatten() {
       let left = mapping::events_index_name(version);
+      if kept.as_ref() == Some(&left) {
+        continue;
+      }
       self
         .call("delete", async || self.target.delete_index(&left).await)
         .await?;
@@ -868,8 +1197,9 @@ impl<T: Target> Mirror<T> {
     Ok(())
   }
 
-  /// Follow the feed from the held position to the store's head, a state per page.
-  async fn advance(&self, held: Held) -> Result<Held, Failure> {
+  /// Follow the feed from the held position to where the store is now, a state per page. `held` is
+  /// what the last state says even if this fails.
+  async fn advance(&self, held: &mut Held) -> Result<(), Failure> {
     if !self
       .call("index", async || {
         self.is_target(&held.index, &held.uuid).await
@@ -878,29 +1208,38 @@ impl<T: Target> Mirror<T> {
     {
       return Err(Failure::IndexChanged);
     }
-    let mut position = held.position.clone();
-    while let Some((next, changed)) = self.apply_page(&held.index, &position, false).await? {
+    let from = held.position.clone();
+    let upto = self.head()?.position.max_seq;
+    while held.position.max_seq < upto
+      && let Some((next, changed, deletes)) =
+        self.apply_page(&held.index, &held.position, false).await?
+    {
+      self.delete_from_previous(&held.index, &deletes).await?;
       if changed {
         self
           .call("refresh", async || self.target.refresh(&held.index).await)
           .await?;
       }
       self.publish_state(&held.index, &held.uuid, &next).await?;
-      position = next;
+      held.position = next;
     }
     // Batches without a seq after the last page.
     let head = self.head()?;
-    if head.position.max_seq == position.max_seq && head.position.batch > position.batch {
-      position.batch = head.position.batch;
+    if head.position.max_seq == held.position.max_seq && head.position.batch > held.position.batch {
+      let position = Position {
+        batch: head.position.batch,
+        ..held.position.clone()
+      };
       self
         .publish_state(&held.index, &held.uuid, &position)
         .await?;
-    } else if position == held.position {
+      held.position = position;
+    } else if held.position == from {
       self
-        .publish_state(&held.index, &held.uuid, &position)
+        .publish_state(&held.index, &held.uuid, &held.position)
         .await?;
     }
-    Ok(Held { position, ..held })
+    Ok(())
   }
 
   /// Say that the index is equal to the store at `position`, unless it was replaced meanwhile.
@@ -970,10 +1309,26 @@ impl<T: Target> Mirror<T> {
     read
   }
 
-  /// Delete the documents the store does not have and index the ones only it has, as of one read
-  /// transaction of events.redb. Returns the position of that transaction.
-  async fn reconcile(&self, index: &str) -> Result<Position, Failure> {
+  /// Delete the documents the store does not have and index the ones only it has, and those put
+  /// after `after`, up to where `index` has every put, as of one read transaction of events.redb.
+  /// Returns the position of that transaction and what it deleted.
+  async fn reconcile(&self, index: &str, after: u64) -> Result<(Position, Versions), Failure> {
     self.metrics.reconciles.inc();
+    let (absent, gone, position) = self.compare(index).await?;
+    self.delete(index, &gone).await?;
+    let progress = Progress::new(absent.len());
+    self.index_documents(index, absent, true, &progress).await?;
+    // Written again since then, under an id the index has: comparing the ids does not tell.
+    let newer = Reader::of(&*self.db)?.seqs(after, position.max_seq, usize::MAX)?;
+    let progress = Progress::new(newer.len());
+    self.index_documents(index, newer, true, &progress).await?;
+    Ok((position, gone))
+  }
+
+  /// Compare the ids of `index` with one read transaction of events.redb: the documents only the
+  /// store has, with their seqs, those only the index has, with the version to delete them at, and
+  /// the position of that transaction.
+  async fn compare(&self, index: &str) -> Result<(Versions, Versions, Position), Failure> {
     if self.after_outage.get() {
       tracing::info!("mirror: reconcile after outage");
     }
@@ -1025,10 +1380,7 @@ impl<T: Target> Mirror<T> {
       seconds = started.elapsed().as_secs_f64(),
       "ids reconciled"
     );
-    self.delete(index, &gone).await?;
-    let progress = Progress::new(absent.len());
-    self.index_documents(index, absent, true, &progress).await?;
-    Ok(head.position)
+    Ok((absent, gone, head.position))
   }
 
   /// Index `documents` (seq, id): built on their own threads, several requests in flight. The
@@ -1044,7 +1396,14 @@ impl<T: Target> Mirror<T> {
     if total == 0 {
       return Ok(());
     }
+    let fields = self
+      .narrow
+      .borrow()
+      .as_ref()
+      .filter(|(narrow, _)| narrow == index)
+      .map(|(_, fields)| Arc::clone(fields));
     let work = Arc::new(Work {
+      fields,
       db: Arc::clone(&self.db),
       metrics: Arc::clone(&self.metrics),
       documents,
@@ -1267,13 +1626,188 @@ impl<T: Target> Mirror<T> {
     self.stalled_since.set(None);
   }
 
-  /// [`Self::pause`] while holding generations: not past the outage limit.
+  /// [`Self::pause`] while holding generations: not past the outage limit, nor while only the index
+  /// about to be left takes nothing.
   async fn wait(&self, backoff: &mut Duration) -> Result<(), Failure> {
-    if self.stalled() {
+    if self.stalled() || self.closing.get() {
       return Err(Failure::Outage);
     }
     self.pause(backoff).await;
     Ok(())
+  }
+
+  /// Go back to the index searched before the last swap, or give up a rebuild that did not get to
+  /// its swap. No mirror may be running. The order is that of a swap, so one that died halfway is
+  /// taken up by the next start or by running it again.
+  pub async fn roll_back(&self) -> anyhow::Result<RolledBack> {
+    let head = self.head().map_err(failed)?;
+    self
+      .roll_back_at(&head)
+      .await
+      .map_err(failed)?
+      .context("no earlier index is kept to go back to, and no rebuild is under way")
+  }
+
+  async fn roll_back_at(&self, head: &Head) -> Result<Option<RolledBack>, Failure> {
+    let fill = self.call("fill", async || self.target.fill().await).await?;
+    let previous = self
+      .call("previous", async || self.target.previous().await)
+      .await?;
+    let searched = self
+      .call("alias", async || self.target.alias_target().await)
+      .await?;
+    let kept = match &previous {
+      Some(previous) => {
+        self
+          .call("index", async || {
+            self.target.index_of(&previous.index_uuid).await
+          })
+          .await?
+      }
+      None => None,
+    };
+    let searched_uuid = match &searched {
+      Some(searched) => {
+        self
+          .call("index", async || self.target.index_uuid(searched).await)
+          .await?
+      }
+      None => None,
+    };
+    let filled = fill.as_ref().map(|fill| &fill.index_uuid);
+    let swapped = filled.is_some() && filled == searched_uuid.as_ref();
+    let going_back = filled.is_some() && filled == previous.as_ref().map(|kept| &kept.index_uuid);
+    if self.requested(REBUILD_REQUEST) && !swapped && !going_back {
+      return self.give_up_rebuild(searched, fill.is_some()).await;
+    }
+    // A rebuild deletes the kept index first and names the searched one just before the swap.
+    let Some((previous, index)) = previous
+      .zip(kept)
+      .filter(|(_, kept)| searched.as_ref() != Some(kept) || going_back)
+    else {
+      // The searched index was the first: until its state is written `fill` is all there is of it.
+      if swapped {
+        return Ok(None);
+      }
+      return self.give_up_rebuild(searched, fill.is_some()).await;
+    };
+    let position = Position {
+      store_id: previous.store_id.clone(),
+      batch: previous.generation,
+      max_seq: previous.max_seq,
+    };
+    if !continues(&previous, &head.position) {
+      return Err(Failure::Store(anyhow::anyhow!(
+        "the index kept to go back to is of another store"
+      )));
+    }
+    // Before it is searched: what was removed since is not to be found again.
+    let refused = self.metrics.rejected.get();
+    let removed = self
+      .withdraw(&index, &position, head.gone_floor, false)
+      .await?;
+    if self.metrics.rejected.get() != refused {
+      return Err(Failure::Store(anyhow::anyhow!(
+        "the kept index does not take the removals since the swap; the alias stays"
+      )));
+    }
+    self
+      .call("refresh", async || self.target.refresh(&index).await)
+      .await?;
+    // Until the state is written, this says what the index holds.
+    self.record_fill(&previous.index_uuid, &position).await?;
+    self
+      .call("alias", async || self.target.swap_alias(&index).await)
+      .await?;
+    let state = state_of(&previous.index_uuid, &position);
+    self
+      .call("state", async || self.target.put_state(&state).await)
+      .await?;
+    self
+      .call("fill", async || self.target.delete_fill().await)
+      .await?;
+    self
+      .call("previous", async || self.target.delete_previous().await)
+      .await?;
+    Ok(Some(RolledBack::To {
+      index,
+      max_seq: position.max_seq,
+      removed,
+    }))
+  }
+
+  /// Delete from `index`, which holds the store at `from`, what the store removed since. What was
+  /// put since is left to the feed, which meets these removals again to no effect. `kept`: the index
+  /// is not about to be searched, see [`Self::delete_kept`].
+  async fn withdraw(
+    &self,
+    index: &str,
+    from: &Position,
+    gone_floor: u64,
+    kept: bool,
+  ) -> Result<usize, Failure> {
+    let mut removed = 0;
+    if from.max_seq.saturating_add(1) < gone_floor {
+      let (_, gone, _) = self.compare(index).await?;
+      if kept {
+        self.delete_kept(index, &gone).await?;
+      } else {
+        self.delete(index, &gone).await?;
+      }
+      return Ok(gone.len());
+    }
+    let mut after = from.max_seq;
+    while let Some(page) = Reader::of(&*self.db)?.page(after, PAGE_SEQS, usize::MAX)? {
+      if !kept {
+        self.delete(index, &page.deletes).await?;
+      } else if !self.delete_kept(index, &page.deletes).await? {
+        break;
+      }
+      removed += page.deletes.len();
+      after = page.end;
+    }
+    Ok(removed)
+  }
+
+  /// Delete the index a rebuild was filling, so that no release goes on with it.
+  async fn give_up_rebuild(
+    &self,
+    searched: Option<String>,
+    filling: bool,
+  ) -> Result<Option<RolledBack>, Failure> {
+    let Some(searched) = searched else {
+      return Ok(None);
+    };
+    let (_, next) = self.next_index().await?;
+    let begun = self
+      .call("index", async || self.target.index_uuid(&next).await)
+      .await?;
+    if !filling && begun.is_none() && !self.requested(REBUILD_REQUEST) {
+      return Ok(None);
+    }
+    self
+      .call("delete", async || self.target.delete_index(&next).await)
+      .await?;
+    self
+      .call("fill", async || self.target.delete_fill().await)
+      .await?;
+    // The swap was next if it names the searched index; another one stays to go back to.
+    let previous = self
+      .call("previous", async || self.target.previous().await)
+      .await?;
+    if let Some(previous) = previous {
+      let kept = self
+        .call("index", async || {
+          self.target.index_of(&previous.index_uuid).await
+        })
+        .await?;
+      if kept.is_none_or(|kept| kept == searched) {
+        self
+          .call("previous", async || self.target.delete_previous().await)
+          .await?;
+      }
+    }
+    Ok(Some(RolledBack::RebuildGivenUp { index: searched }))
   }
 
   async fn pause(&self, backoff: &mut Duration) {

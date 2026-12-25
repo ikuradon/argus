@@ -1,5 +1,9 @@
+mod reaction;
+pub mod score;
 mod serve_config;
-pub use serve_config::{LiveAccess, MirrorMode, OpenSearchConfig, SearchBackend, ServeConfig};
+pub use reaction::{Reaction, ReactionKind, ReactionProgress, ReactionTarget};
+pub use score::{EmbScore, MlScore, ScoreRecord};
+pub use serve_config::{LiveAccess, MirrorMode, OpenSearchConfig, SemanticConfig, ServeConfig};
 use std::collections::BTreeMap;
 use std::io::BufRead;
 

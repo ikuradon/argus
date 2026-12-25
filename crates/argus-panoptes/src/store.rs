@@ -13,11 +13,21 @@
 //! | `by_expiry` | expiration + id → () |
 //! | `by_source` | source number + created_at + id → kind |
 //! | `kind_count` | kind → number of documents |
+//! | `emb_version` | number → embedding version string (schema 2) |
+//! | `vector` | id → the document's int8 vector ([`encoding::Vector`], schema 2) |
+//! | `react_*`, `reply_by` | the private reaction counts ([`reactions`], schema 3) |
+//!
+//! Schema 2 (design §5.5) adds `IndexOp::Annotate`, the score spool position, the
+//! trailing `emb_v` of a `doc` row and the last two tables. A store stays at schema 1 until the
+//! first record of the score spool is applied, so until then the release before it can still open
+//! it; from then on only a release that reads schema 2 can. Schema 3 (reaction counts) begins in the
+//! same way with the first `ReactionOp`.
 //!
 //! One write transaction per journal record ([`Store::apply`]), durable at commit: a record is
 //! applied entirely or not at all, and the journal of meta.redb replays what is missing.
 
 pub mod encoding;
+pub(crate) mod reactions;
 
 use std::{
   collections::{BTreeMap, BTreeSet, HashMap},
@@ -41,8 +51,14 @@ use encoding::{
   encode_gone, event_head, expiry_key, id_of, source_key,
 };
 
-/// The format of events.redb (`CommitPayload::schema_version`).
-pub const EVENTS_SCHEMA: u64 = 1;
+/// The newest format of events.redb this release reads (`CommitPayload::schema_version`).
+pub const EVENTS_SCHEMA: u64 = 3;
+/// The format since the score spool.
+pub(crate) const SCHEMA_SCORES: u64 = 2;
+/// The format since the reaction counts.
+pub(crate) const SCHEMA_REACTIONS: u64 = 3;
+/// The format a new store starts with, and the oldest this release reads.
+pub const EVENTS_SCHEMA_FIRST: u64 = 1;
 pub const FILE: &str = "events.redb";
 
 pub(crate) const HEADER: TableDefinition<&str, &[u8]> = TableDefinition::new("header");
@@ -56,6 +72,8 @@ pub(crate) const BY_AUTHOR: TableDefinition<&[u8], ()> = TableDefinition::new("b
 pub(crate) const BY_EXPIRY: TableDefinition<&[u8], ()> = TableDefinition::new("by_expiry");
 pub(crate) const BY_SOURCE: TableDefinition<&[u8], u16> = TableDefinition::new("by_source");
 pub(crate) const KIND_COUNT: TableDefinition<u16, u64> = TableDefinition::new("kind_count");
+pub(crate) const EMB_VERSION: TableDefinition<u16, &str> = TableDefinition::new("emb_version");
+pub(crate) const VECTOR: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector");
 
 const PAYLOAD: &str = "payload";
 
@@ -73,18 +91,22 @@ pub struct CommitPayload {
   /// The lowest seq the `gone` log is complete from: every removal with a higher seq has its row.
   #[serde(default)]
   pub gone_floor: u64,
+  /// How far the score spool is consumed (schema 2).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub score_spool: Option<SpoolPosition>,
 }
 
 impl Default for CommitPayload {
   fn default() -> Self {
     Self {
-      schema_version: EVENTS_SCHEMA,
+      schema_version: EVENTS_SCHEMA_FIRST,
       batch: 0,
       max_seq: 0,
       positions: BTreeMap::new(),
       spool: BTreeMap::new(),
       store_id: None,
       gone_floor: 0,
+      score_spool: None,
     }
   }
 }
@@ -128,8 +150,8 @@ fn read_payload(table: &impl ReadableTable<&'static str, &'static [u8]>) -> Resu
   let payload: CommitPayload =
     serde_json::from_slice(&bytes).context("events.redb header does not decode")?;
   ensure!(
-    payload.schema_version == EVENTS_SCHEMA,
-    "events.redb has format {} (this release reads {EVENTS_SCHEMA})",
+    (EVENTS_SCHEMA_FIRST..=EVENTS_SCHEMA).contains(&payload.schema_version),
+    "events.redb has format {} (this release reads {EVENTS_SCHEMA_FIRST} to {EVENTS_SCHEMA})",
     payload.schema_version
   );
   Ok(payload)
@@ -148,7 +170,21 @@ pub(crate) fn create_tables(tx: &WriteTransaction) -> Result<()> {
   tx.open_table(BY_EXPIRY)?;
   tx.open_table(BY_SOURCE)?;
   tx.open_table(KIND_COUNT)?;
-  Ok(())
+  tx.open_table(EMB_VERSION)?;
+  tx.open_table(VECTOR)?;
+  reactions::create_tables(tx)
+}
+
+/// A table that a store written before schema 2 does not have: none instead of an error.
+pub(crate) fn optional_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+  tx: &ReadTransaction,
+  table: TableDefinition<K, V>,
+) -> Result<Option<redb::ReadOnlyTable<K, V>>> {
+  match tx.open_table(table) {
+    Ok(table) => Ok(Some(table)),
+    Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+    Err(error) => Err(error.into()),
+  }
 }
 
 pub(crate) fn builder() -> redb::Builder {
@@ -187,6 +223,18 @@ impl Store {
     let db = builder.open(path).context("open events.redb")?;
     let store = Self { db: Arc::new(db) };
     store.payload()?;
+    // An older store lacks the tables of the later schemas; adding empty ones changes nothing the
+    // release before reads.
+    let tx = store.db.begin_read()?;
+    let missing =
+      optional_table(&tx, VECTOR)?.is_none() || optional_table(&tx, reactions::STATE)?.is_none();
+    drop(tx);
+    if missing {
+      let mut tx = store.db.begin_write()?;
+      tx.set_durability(Durability::Immediate)?;
+      create_tables(&tx)?;
+      tx.commit()?;
+    }
     Ok(store)
   }
 
@@ -325,6 +373,9 @@ pub(crate) fn apply_in(
   let mut by_expiry = tx.open_table(BY_EXPIRY)?;
   let mut by_source = tx.open_table(BY_SOURCE)?;
   let mut kinds = tx.open_table(KIND_COUNT)?;
+  let mut vectors = tx.open_table(VECTOR)?;
+  let mut emb_versions = tx.open_table(EMB_VERSION)?;
+  let mut reacted = reactions::Tables::open(tx)?;
   for operation in &record.operations {
     let Operation::Index(op) = operation else {
       match operation {
@@ -334,20 +385,56 @@ pub(crate) fn apply_in(
         Operation::Meta(argus_rules::MetaOp::Spool { source, position }) => {
           next.spool.insert(source.clone(), position.clone());
         }
+        Operation::Meta(argus_rules::MetaOp::ScoreSpool { position }) => {
+          next.score_spool = Some(position.clone());
+          next.schema_version = next.schema_version.max(SCHEMA_SCORES);
+        }
+        Operation::Reaction(op) => {
+          next.schema_version = SCHEMA_REACTIONS;
+          reacted.apply(op, &event, &doc)?;
+        }
         _ => (),
       }
       continue;
     };
+    // Every index operation takes a seq, also one that changes nothing (a Remove of an absent id,
+    // an Annotate of a document that is gone or has those versions): the journal's seqs are a
+    // count of its index operations.
     next.max_seq = next.max_seq.checked_add(1).context("sequence exhausted")?;
     let seq = next.max_seq;
     let id = match op {
       IndexOp::Remove(id) => *id,
       IndexOp::Put(doc) => doc.event.id,
+      IndexOp::Annotate(record) => record.id,
+      IndexOp::Steps { id, .. } => *id,
     };
     let old = doc
       .get(id.as_bytes().as_slice())?
       .map(|row| decode_doc(row.value()))
       .transpose()?;
+    if let IndexOp::Annotate(_) | IndexOp::Steps { .. } = op {
+      next.schema_version = next.schema_version.max(match op {
+        IndexOp::Steps { .. } => SCHEMA_REACTIONS,
+        _ => SCHEMA_SCORES,
+      });
+      let Some(mut row) = old else {
+        continue;
+      };
+      let changed = match op {
+        IndexOp::Annotate(record) => annotated(&mut row, record, &mut emb_versions, &mut vectors)?,
+        IndexOp::Steps { steps, .. } => std::mem::replace(&mut row.steps, *steps) != *steps,
+        _ => unreachable!("matched above"),
+      };
+      if !changed {
+        continue;
+      }
+      // A new seq for the mirror; the origin (and so live) stays.
+      by_seq.remove(row.seq)?;
+      row.seq = seq;
+      doc.insert(id.as_bytes().as_slice(), encode_doc(&row).as_slice())?;
+      by_seq.insert(seq, id.as_bytes().as_slice())?;
+      continue;
+    }
     let committed = *origins
       .entry(id)
       .or_insert_with(|| old.as_ref().map(|row| row.origin_seq));
@@ -363,10 +450,18 @@ pub(crate) fn apply_in(
       }
     }
     match op {
+      IndexOp::Annotate(_) | IndexOp::Steps { .. } => unreachable!("applied above"),
       IndexOp::Remove(_) => {
         if let Some(old) = old {
+          if reacted.active() {
+            let stored = event
+              .get(id.as_bytes().as_slice())?
+              .context("document without its event")?;
+            reacted.removed(&id, old.kind, stored.value(), &doc)?;
+          }
           doc.remove(id.as_bytes().as_slice())?;
           event.remove(id.as_bytes().as_slice())?;
+          vectors.remove(id.as_bytes().as_slice())?;
           count(&mut kinds, old.kind, -1)?;
           gone.insert(seq, encode_gone(&id, now).as_slice())?;
         }
@@ -400,7 +495,12 @@ pub(crate) fn apply_in(
           author: input.event.pubkey,
           sources,
           annotations: input.annotations.clone(),
-          ml: None,
+          // Only an Annotate changes the scores and the vector: a Put of a stored id (a new
+          // source, judge version or annotations) keeps them (design §5.4).
+          ml: old.as_ref().and_then(|old| old.ml.clone()),
+          emb_v: old.as_ref().and_then(|old| old.emb_v),
+          // Only `IndexOp::Steps` changes them.
+          steps: old.as_ref().map_or([0; 4], |old| old.steps),
         };
         if event.get(id.as_bytes().as_slice())?.is_none() {
           event.insert(
@@ -419,16 +519,79 @@ pub(crate) fn apply_in(
         }
         if old.is_none() {
           count(&mut kinds, row.kind, 1)?;
+          if reacted.active() {
+            reacted.stored(&input.event, &doc)?;
+          }
         }
       }
     }
   }
   drop((
-    event, doc, by_seq, gone, by_author, by_expiry, by_source, kinds,
+    event,
+    doc,
+    by_seq,
+    gone,
+    by_author,
+    by_expiry,
+    by_source,
+    kinds,
+    vectors,
+    emb_versions,
+    reacted,
   ));
   tx.open_table(BATCH_END)?.insert(next.max_seq, next.batch)?;
   write_payload(tx, &next)?;
   Ok(next)
+}
+
+/// Apply the parts of `record` whose version differs from `row`'s. False if none does.
+fn annotated(
+  row: &mut DocRow,
+  record: &argus_proto::ScoreRecord,
+  emb_versions: &mut redb::Table<u16, &str>,
+  vectors: &mut redb::Table<&[u8], &[u8]>,
+) -> Result<bool> {
+  let mut changed = false;
+  if let Some(ml) = &record.ml
+    && row.ml.as_ref().is_none_or(|stored| stored.version != ml.v)
+  {
+    row.ml = Some(encoding::Ml {
+      version: ml.v.clone(),
+      spam: ml.spam,
+      nsfw: ml.nsfw,
+    });
+    changed = true;
+  }
+  if let Some(emb) = &record.emb {
+    let no = emb_version_no(emb_versions, &emb.v)?;
+    if row.emb_v != Some(no) {
+      row.emb_v = Some(no);
+      let key = record.id.as_bytes().as_slice();
+      match (&emb.q, emb.s) {
+        (Some(values), Some(scale)) => {
+          vectors.insert(key, encoding::encode_vector(no, scale, values).as_slice())?;
+        }
+        _ => {
+          vectors.remove(key)?;
+        }
+      }
+      changed = true;
+    }
+  }
+  Ok(changed)
+}
+
+/// The number of embedding version `version`, assigned on first use.
+fn emb_version_no(table: &mut redb::Table<u16, &str>, version: &str) -> Result<u16> {
+  for row in table.iter()? {
+    let (no, name) = row?;
+    if name.value() == version {
+      return Ok(no.value());
+    }
+  }
+  let no = u16::try_from(table.len()?).context("too many embedding versions")?;
+  table.insert(no, version)?;
+  Ok(no)
 }
 
 fn count(table: &mut redb::Table<u16, u64>, kind: u16, by: i64) -> Result<()> {
@@ -449,8 +612,14 @@ pub struct Stored {
   pub indexed: IndexedEvent,
   pub seq: u64,
   pub origin_seq: u64,
-  /// Bytes of the event JSON (what the tantivy store held), for batch sizing.
+  /// Bytes of the event JSON, for batch sizing.
   pub bytes: usize,
+  /// The scores of the scorer, if any (design §5.4).
+  pub ml: Option<encoding::Ml>,
+  /// The embedding version of the document, if any.
+  pub emb_v: Option<String>,
+  /// The steps of its reaction counts.
+  pub steps: argus_rules::Steps,
 }
 
 /// One page of the change feed: what changed in `(after, end]`.
@@ -468,6 +637,7 @@ pub struct Page {
 pub struct Reader {
   tx: ReadTransaction,
   names: BTreeMap<u16, SourceId>,
+  emb_versions: BTreeMap<u16, String>,
 }
 
 impl Reader {
@@ -477,7 +647,18 @@ impl Reader {
       let (name, no) = row?;
       names.insert(no.value(), Sensitive::new(name.value().to_owned()));
     }
-    Ok(Self { tx, names })
+    let mut emb_versions = BTreeMap::new();
+    if let Some(table) = optional_table(&tx, EMB_VERSION)? {
+      for row in table.iter()? {
+        let (no, name) = row?;
+        emb_versions.insert(no.value(), name.value().to_owned());
+      }
+    }
+    Ok(Self {
+      tx,
+      names,
+      emb_versions,
+    })
   }
 
   /// A reader of another thread's handle on the file, or of a file opened read only (a copy).
@@ -574,7 +755,37 @@ impl Reader {
       seq: row.seq,
       origin_seq: row.origin_seq,
       bytes,
+      ml: row.ml,
+      emb_v: row
+        .emb_v
+        .map(|no| {
+          self
+            .emb_versions
+            .get(&no)
+            .cloned()
+            .context("unknown embedding version number")
+        })
+        .transpose()?,
+      steps: row.steps,
     })
+  }
+
+  /// The vector of the document `id`, if it has one.
+  pub fn vector(&self, id: EventId) -> Result<Option<encoding::Vector>> {
+    let Some(table) = optional_table(&self.tx, VECTOR)? else {
+      return Ok(None);
+    };
+    Ok(
+      table
+        .get(id.as_bytes().as_slice())?
+        .map(|row| encoding::decode_vector(row.value()))
+        .transpose()?,
+    )
+  }
+
+  /// The name of embedding version number `no`.
+  pub fn emb_version(&self, no: u16) -> Option<&str> {
+    self.emb_versions.get(&no).map(String::as_str)
   }
 
   pub fn indexed(&self, id: EventId) -> Result<Option<IndexedEvent>> {
@@ -817,6 +1028,10 @@ impl Reader {
     counts.insert("by_author", self.tx.open_table(BY_AUTHOR)?.len()?);
     counts.insert("by_expiry", self.tx.open_table(BY_EXPIRY)?.len()?);
     counts.insert("by_source", self.tx.open_table(BY_SOURCE)?.len()?);
+    counts.insert(
+      "vector",
+      optional_table(&self.tx, VECTOR)?.map_or(Ok(0), |table| table.len())?,
+    );
     Ok(counts)
   }
 }

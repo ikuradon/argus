@@ -1,5 +1,7 @@
 //! What the mirror asks of OpenSearch: [`argus_os::Client`], or the in-memory fake of the tests.
 
+use std::collections::BTreeSet;
+
 use argus_os::{BulkItem, BulkOp, Client, Error, IdPage, IdScan, MirrorState, SourceState};
 
 pub(crate) trait Target {
@@ -11,6 +13,14 @@ pub(crate) trait Target {
   async fn fill(&self) -> Result<Option<MirrorState>, Error>;
   async fn put_fill(&self, fill: &MirrorState) -> Result<(), Error>;
   async fn delete_fill(&self) -> Result<(), Error>;
+  /// What the index kept after the last swap held then, if one is kept.
+  async fn previous(&self) -> Result<Option<MirrorState>, Error>;
+  async fn put_previous(&self, previous: &MirrorState) -> Result<(), Error>;
+  async fn delete_previous(&self) -> Result<(), Error>;
+  /// The name of the event index with this uuid.
+  async fn index_of(&self, uuid: &str) -> Result<Option<String>, Error>;
+  /// The top-level fields `index` maps: it refuses a document with any other.
+  async fn mapped_fields(&self, index: &str) -> Result<BTreeSet<String>, Error>;
   async fn alias_target(&self) -> Result<Option<String>, Error>;
   async fn index_uuid(&self, index: &str) -> Result<Option<String>, Error>;
   /// The mapping version `index` was created with; None if it records none.
@@ -52,6 +62,26 @@ impl Target for Client {
 
   async fn delete_fill(&self) -> Result<(), Error> {
     Client::delete_fill(self).await
+  }
+
+  async fn previous(&self) -> Result<Option<MirrorState>, Error> {
+    self.get_previous().await
+  }
+
+  async fn put_previous(&self, previous: &MirrorState) -> Result<(), Error> {
+    Client::put_previous(self, previous).await
+  }
+
+  async fn delete_previous(&self) -> Result<(), Error> {
+    Client::delete_previous(self).await
+  }
+
+  async fn index_of(&self, uuid: &str) -> Result<Option<String>, Error> {
+    self.events_index_of(uuid).await
+  }
+
+  async fn mapped_fields(&self, index: &str) -> Result<BTreeSet<String>, Error> {
+    Client::mapped_fields(self, index).await
   }
 
   async fn alias_target(&self) -> Result<Option<String>, Error> {

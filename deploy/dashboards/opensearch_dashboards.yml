@@ -1,0 +1,77 @@
+# OpenSearch Dashboards for Argus: the operator's private view (docs/operations.md §10). What differs from host to host comes
+# from the environment (${…}), and the secrets from a second file that opensearch-accounts makes (dashboards.yml).
+server.host: '0.0.0.0'
+server.port: 5601
+server.name: argus-dashboards
+# Behind the reverse proxy, at the root of its own host name: no base path. The check of the `osd-xsrf` header stays on.
+# Not in a frame of another site, a neighbour under the same domain included.
+server.customResponseHeaders:
+  x-frame-options: SAMEORIGIN
+
+# No request in the log: their addresses hold searches, and so do the errors OpenSearch answers with (`opensearch.data`).
+# What Dashboards itself says stays.
+logging.loggers:
+  - context: opensearch.data
+    appenders: [default]
+    level: 'off'
+logging.events:
+  log: [info, warning, error, fatal]
+  request: '!'
+  response: '!'
+  error: '!'
+
+# The gate (gate.mjs), never OpenSearch itself: Dashboards is not on OpenSearch's network.
+opensearch.hosts: ['http://gate:9200']
+# The account of the server itself, for the saved objects at a start. A request of the browser goes with the ID token of
+# whoever is logged in, and with nothing else of the browser's.
+opensearch.username: argus-dashboards
+opensearch.requestHeadersAllowlist: [authorization]
+# Above the limits of the gate, so that its answer (and its reason) is what the operator sees.
+opensearch.requestTimeout: 60000
+opensearch.shardTimeout: 10000
+# Saved objects: the only index the gate lets Dashboards write.
+opensearchDashboards.index: '.argus-dashboards'
+
+# The login: OpenID Connect of the plugin (docs/operations.md §10). It has no PKCE and no nonce, so the client of the
+# provider is a confidential one. OpenSearch checks the ID token again at each request, against a key it holds itself.
+opensearch_security.auth.type: openid
+opensearch_security.openid.connect_url: '${DASHBOARDS_ISSUER}/.well-known/openid-configuration'
+opensearch_security.openid.client_id: '${DASHBOARDS_CLIENT}'
+opensearch_security.openid.scope: openid profile email groups
+# Never from a header of the request.
+opensearch_security.openid.base_redirect_url: 'https://${DASHBOARDS_HOST}'
+opensearch_security.openid.trust_dynamic_headers: false
+# The session ends with the ID token (an hour at most providers): then the provider is asked again, and with it whether
+# the group still holds.
+opensearch_security.openid.refresh_tokens: false
+opensearch_security.session.ttl: 3600000
+opensearch_security.cookie.ttl: 3600000
+opensearch_security.cookie.name: __Host-argus-dashboards
+opensearch_security.openid.extra_storage.cookie_prefix: __Host-argus-dashboards-token
+opensearch_security.cookie.secure: true
+opensearch_security.cookie.isSameSite: Lax
+opensearch_security.multitenancy.enabled: false
+
+# Nothing calls out, from the server or from the browser.
+map.includeOpenSearchMapsService: false
+vis_type_vega.enableExternalUrls: false
+vis_type_timeline.enabled: false
+data_source.enabled: false
+usageCollection.uiMetric.enabled: false
+data.search.usageTelemetry.enabled: false
+
+home.disableWelcomeScreen: true
+home.disableExperienceModal: true
+
+# Fixed here, not in the browser: a small default range, no automatic refresh and Japanese time.
+uiSettings:
+  overrides:
+    defaultRoute: '/app/dashboards'
+    'dateFormat:tz': 'Asia/Tokyo'
+    'dateFormat': 'YYYY-MM-DD HH:mm:ss'
+    'timepicker:timeDefaults': '{"from":"now-24h","to":"now"}'
+    'timepicker:refreshIntervalDefaults': '{"pause":true,"value":0}'
+    'courier:batchSearches': false
+    'courier:maxConcurrentShardRequests': 1
+    'histogram:maxBars': 100
+    'query:allowLeadingWildcards': false

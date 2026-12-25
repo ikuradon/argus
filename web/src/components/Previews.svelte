@@ -4,6 +4,7 @@
   // page does not move while they load. An image that fails to load is dropped: its link stays in
   // the text. With a NIP-36 content warning the thumbnails are blurred until the reader asks.
   import { tick } from 'svelte';
+  import { t } from '../lib/i18n/index.svelte';
   import { ratioOf, type Preview } from '../lib/media';
 
   let { items, warning, max = 4 }: { items: Preview[]; warning: string | null; max?: number } = $props();
@@ -41,7 +42,7 @@
       >
         <img
           src={p.src}
-          alt={p.alt || '投稿の画像'}
+          alt={p.alt || t().note.imageAlt}
           width={p.w ?? 640}
           height={p.h ?? 360}
           loading="lazy"
@@ -53,9 +54,9 @@
     {/each}
     {#if hidden}
       <button type="button" class="cw" data-testid="cw-reveal" onclick={reveal}>
-        <strong>注意が必要な内容</strong>
+        <strong>{t().note.imageWarning}</strong>
         {#if warning}<span>{warning}</span>{/if}
-        <span class="state">タップして画像を表示</span>
+        <span class="state">{t().note.imageReveal}</span>
       </button>
     {/if}
   </div>

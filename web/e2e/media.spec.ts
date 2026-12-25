@@ -63,17 +63,20 @@ test.describe('remote images', () => {
     await expect(broken.locator('a.media')).toHaveAttribute('href', 'https://img.example/broken.png');
   });
 
-  test('a content warning blurs the thumbnails until the reader asks', async ({ page, app }) => {
+  test('a content warning hides the text and the thumbnails until the reader asks', async ({ page, app }) => {
     await app.goto(page, '', { names: true, images: true });
     await search(page, 'プレビュー');
-    const previews = card(page, '注意つき').getByTestId('previews');
-    await expect(previews).toHaveClass(/blurred/);
-    await expect(previews.getByTestId('cw-reveal')).toContainText('ネタバレ');
+    const id = await card(page, 'ネタバレ').getAttribute('data-id');
+    const post = page.locator(`[data-testid=result-item][data-id="${id}"]`);
+    await expect(post.getByTestId('previews')).toHaveCount(0);
+    await expect(post.getByTestId('cw-text')).toContainText('ネタバレ');
+    await expect(post.getByTestId('cw-text')).toContainText('本文と画像を表示する');
     // by keyboard: focus moves to the first image when the button goes away
-    await previews.getByTestId('cw-reveal').focus();
+    await post.getByTestId('cw-text').focus();
     await page.keyboard.press('Enter');
-    await expect(previews).not.toHaveClass(/blurred/);
-    await expect(previews.locator('a.thumb').first()).toBeFocused();
+    await expect(post.getByTestId('previews')).not.toHaveClass(/blurred/);
+    await expect(post.locator('a.thumb').first()).toBeFocused();
+    await expect(post.getByTestId('note-body')).toContainText('注意つき');
     await expect(page.getByTestId('detail')).toHaveCount(0);
   });
 

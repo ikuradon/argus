@@ -19,13 +19,15 @@ argus-backfill.workspace = true
 argus-ingest.workspace = true
 argus-mirror.workspace = true
 argus-panoptes.workspace = true
+argus-scorer.workspace = true
+argus-os.workspace = true
+serde_json.workspace = true
 
 argus-proto.workspace = true
 libc = "=0.2.191"
 
 [dev-dependencies]
 argus-artemis.workspace = true
-argus-index.workspace = true
 argus-meta.workspace = true
 argus-minos.workspace = true
 argus-nostr.workspace = true
@@ -35,7 +37,6 @@ secp256k1.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
-tantivy.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tungstenite.workspace = true
@@ -45,10 +46,6 @@ zstd.workspace = true
 [[test]]
 name = "s2a"
 path = "../../tests/s2a.rs"
-
-[[test]]
-name = "meta_migrate"
-path = "../../tests/meta_migrate.rs"
 
 [[test]]
 name = "export"

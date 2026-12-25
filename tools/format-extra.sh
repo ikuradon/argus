@@ -17,7 +17,7 @@ native)
       exit 127
     fi
   done
-  mapfile -d '' shell_files < <(source_files '*.sh' tools/prepare-s3-measurements tools/run-s3-local-load)
+  mapfile -d '' shell_files < <(source_files '*.sh')
   mapfile -d '' python_files < <(source_files '*.py' tools/loadtest)
   mapfile -d '' toml_files < <(source_files '*.toml' ':(exclude)rustfmt.toml')
 

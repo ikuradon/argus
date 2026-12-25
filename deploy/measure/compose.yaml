@@ -101,7 +101,7 @@ services:
 
   # The stack's own OpenSearch, like the `--profile search` service of deploy/compose.yaml.
   opensearch:
-    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.5.0-sudachi}
+    image: ${ARGUS_OPENSEARCH_IMAGE:-argus-opensearch:3.10.1-sudachi-security}
     pull_policy: never
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -110,6 +110,8 @@ services:
     stop_grace_period: 60s
     environment:
       OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g -XX:-HeapDumpOnOutOfMemoryError
+      # No accounts here: disposable, on a network of its own.
+      DISABLE_SECURITY_PLUGIN: 'true'
     cpus: 4
     mem_limit: 2560m
     memswap_limit: 2560m

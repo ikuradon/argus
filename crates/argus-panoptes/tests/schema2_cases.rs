@@ -143,6 +143,51 @@ fn an_address_tombstone_blocks_an_older_version_delivered_in_a_later_batch() {
   writer.close().unwrap();
 }
 
+#[test]
+fn feeds_and_lists_are_replaced_and_deleted_by_their_address() {
+  for kind in [31890, 30000, 39089] {
+    replaced_and_deleted(kind);
+  }
+}
+
+fn replaced_and_deleted(kind: u16) {
+  let root = tempfile::tempdir().unwrap();
+  let source: SourceId = Sensitive::new("relay-a".into());
+  let metrics = Metrics::new([source.expose().clone()], []).unwrap();
+  let mut writer = open(root.path(), Recovery::Normal, &metrics);
+  let feed = |n, d: &str, at| event(n, kind, at, vec![vec!["d".into(), d.into()]]);
+  for (event, left) in [
+    (feed(1, "a", NOW - 90), vec![(NOW - 90, id(1))]),
+    (
+      feed(2, "b", NOW - 80),
+      vec![(NOW - 90, id(1)), (NOW - 80, id(2))],
+    ),
+    (
+      feed(3, "a", NOW - 70),
+      vec![(NOW - 80, id(2)), (NOW - 70, id(3))],
+    ),
+    (
+      event(
+        4,
+        5,
+        NOW - 60,
+        vec![vec!["a".into(), format!("{kind}:{}:a", author().to_hex())]],
+      ),
+      vec![(NOW - 80, id(2))],
+    ),
+  ] {
+    commit(
+      &mut writer,
+      vec![accepted(event, &source, Via::Live)],
+      &metrics,
+    );
+    let mut held = held(&writer, &source, kind);
+    held.sort_unstable();
+    assert_eq!(held, left);
+  }
+  writer.close().unwrap();
+}
+
 /// A removal of `absent` against a snapshot taken at `basis` (batch, max_seq).
 fn removal(source: &SourceId, basis: (u64, u64), absent: &[EventId]) -> SourceControl {
   serde_json::from_value(serde_json::json!({

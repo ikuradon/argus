@@ -48,12 +48,39 @@ impl Index {
     dispatch!(self, target => target.search(index, body).await)
   }
 
+  pub async fn aggregate(
+    &self,
+    index: &str,
+    body: &Value,
+  ) -> Result<argus_os::aggregate::Aggregation, Error> {
+    dispatch!(self, target => target.aggregate(index, body).await)
+  }
+
+  pub async fn topics(
+    &self,
+    index: &str,
+    body: &Value,
+  ) -> Result<(Vec<argus_os::topics::Topic>, u64), Error> {
+    dispatch!(self, target => target.topics(index, body).await)
+  }
+
   pub async fn count(&self, index: &str, query: &Value) -> Result<u64, Error> {
     dispatch!(self, target => target.count(index, query).await)
   }
 
   pub async fn feed(&self, after: u64, upto: u64, size: usize) -> Result<Vec<FeedDoc>, Error> {
     dispatch!(self, index => index.feed(after, upto, size).await)
+  }
+
+  pub async fn profiles(
+    &self,
+    after: u64,
+    upto: u64,
+    now: u64,
+    size: usize,
+    bot_word: bool,
+  ) -> Result<Vec<argus_os::Profile>, Error> {
+    dispatch!(self, index => index.profiles(after, upto, now, size, bot_word).await)
   }
 
   pub async fn open_pit(&self, index: &str, keep_alive: Duration) -> Result<Pit, Error> {
@@ -75,7 +102,7 @@ impl Index {
     dispatch!(self, index => index.reset_live().await)
   }
 
-  pub async fn put_leaves(&self, leaves: &[(LeafId, String)]) -> Result<(), Error> {
+  pub async fn put_leaves(&self, leaves: &[(LeafId, serde_json::Value)]) -> Result<(), Error> {
     dispatch!(self, index => index.put_leaves(leaves).await)
   }
 

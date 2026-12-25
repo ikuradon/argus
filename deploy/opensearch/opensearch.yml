@@ -1,10 +1,9 @@
-# One node, reachable only over the internal compose network: no published port, and no security
-# plugin (the image removes it), so anything on that network has full access.
+# One node, reachable only over the internal compose network: no published port. Every request needs an account (below).
 cluster.name: argus-search
 node.name: argus-search-1
 discovery.type: single-node
 # The container joins only the internal network; _local_ is for the healthcheck.
-network.host: ["_local_", "_site_"]
+network.host: ['_local_', '_site_']
 http.port: 9200
 
 # The container's memory limit is the bound. memlock would need host privileges.
@@ -23,3 +22,20 @@ cluster.routing.allocation.disk.watermark.flood_stage: 10gb
 # Open point-in-time contexts (default 300). serve keeps at most 512 of its own (relevance
 # cursors); the rest is headroom.
 search.max_open_pit_context: 1000
+
+# The security plugin (docs/operations.md §11): accounts and roles from security/, read into its index at the first
+# start only; later changes with accounts.sh. HTTP is plain, on a network of its clients alone.
+plugins.security.ssl.http.enabled: false
+plugins.security.allow_default_init_securityindex: true
+plugins.security.restapi.roles_enabled: [argus_admin]
+plugins.security.restapi.admin.enabled: true
+plugins.security.system_indices.enabled: true
+# Between nodes, which there are not: the plugin insists on TLS there. The entrypoint makes a new certificate at every
+# start, so none expires, and nobody else ever has one it trusts. Loopback only.
+transport.host: _local_
+plugins.security.ssl.transport.keystore_type: PKCS12
+plugins.security.ssl.transport.keystore_filepath: transport.p12
+plugins.security.ssl.transport.truststore_type: PKCS12
+plugins.security.ssl.transport.truststore_filepath: transport.p12
+transport.ssl.enforce_hostname_verification: false
+plugins.security.nodes_dn: ['CN=argus-search-1']

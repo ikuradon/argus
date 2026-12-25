@@ -7,6 +7,7 @@ import type { Expr } from '../src/lib/types';
 const w = (value: string): Expr => ({ type: 'predicate', predicate: { type: 'word', value } });
 const kind = (value: number): Expr => ({ type: 'predicate', predicate: { type: 'kind', value } });
 const lang = (value: string): Expr => ({ type: 'predicate', predicate: { type: 'language', value } });
+const domain = (value: string): Expr => ({ type: 'predicate', predicate: { type: 'domain', value } });
 const not = (child: Expr): Expr => ({ type: 'not', child });
 const and = (...children: Expr[]): Expr => ({ type: 'and', children });
 const or = (...children: Expr[]): Expr => ({ type: 'or', children });
@@ -30,22 +31,36 @@ describe('form edits keep what the form cannot represent (T10)', () => {
   });
 
   it('an ignored extension stays in its place while an OR group of words is edited', () => {
-    const ast = and(or(w('猫'), w('犬')), lang('ja'), w('写真'));
+    const ast = and(or(w('猫'), w('犬')), domain('example.org'), w('写真'));
     const { form } = toForm(ast);
     expect(form.anyOf.map((i) => i.text)).toEqual(['猫', '犬']);
     form.anyOf.splice(0, 1); // remove 猫 -> the group collapses to a plain word, position kept
-    expect(serialize(applyForm(ast, form) as Expr)).toBe('犬 language:ja 写真');
+    expect(serialize(applyForm(ast, form) as Expr)).toBe('犬 domain:example.org 写真');
     const again = toForm(ast).form;
     again.anyOf.push({ text: '鳥' });
-    expect(serialize(applyForm(ast, again) as Expr)).toBe('(猫 OR 犬 OR 鳥) language:ja 写真');
+    expect(serialize(applyForm(ast, again) as Expr)).toBe('(猫 OR 犬 OR 鳥) domain:example.org 写真');
+  });
+
+  it('the language is one form field: kept in place, changed, removed or added (grammar 4)', () => {
+    const ast = and(w('猫'), lang('ja'), kind(1));
+    const { form } = toForm(ast);
+    expect(form.language.map((i) => i.text)).toEqual(['ja']);
+    expect(serialize(applyForm(ast, form) as Expr)).toBe('猫 language:ja kind:1');
+    (form.language[0] as { text: string }).text = 'en';
+    expect(serialize(applyForm(ast, form) as Expr)).toBe('猫 language:en kind:1');
+    form.language.splice(0, 1);
+    expect(serialize(applyForm(ast, form) as Expr)).toBe('猫 kind:1');
+    const plain = toForm(and(w('猫'), kind(1))).form;
+    plain.language.push({ text: 'ko' });
+    expect(serialize(applyForm(and(w('猫'), kind(1)), plain) as Expr)).toBe('猫 kind:1 language:ko');
   });
 
   it('removing a negated word and adding new conditions puts additions after the last owned slot', () => {
-    const ast = and(w('猫'), not(w('犬')), lang('ja'));
+    const ast = and(w('猫'), not(w('犬')), domain('example.org'));
     const { form } = toForm(ast);
     form.exclude.splice(0, 1);
     form.tags.push({ text: 'nostr' });
-    expect(serialize(applyForm(ast, form) as Expr)).toBe('猫 t:nostr language:ja');
+    expect(serialize(applyForm(ast, form) as Expr)).toBe('猫 t:nostr domain:example.org');
   });
 
   it('an empty form field is dropped, and a lone remaining term needs no wrapper', () => {
@@ -87,8 +102,42 @@ describe('chips edit only their own node (T11)', () => {
     expect(serialize(replaceAt(neg, [1], { type: 'raw', text: '-c' }) as Expr)).toBe('a -c');
   });
 
+  it('accepted modifiers are not shown as ignored; other values of their keys are', () => {
+    const p = (predicate: object): Expr => ({ type: 'predicate', predicate }) as Expr;
+    const chips = chipsOf(
+      and(
+        w('a'),
+        p({ type: 'include', value: 'spam' }),
+        p({ type: 'include', value: 'bots' }),
+        p({ type: 'nsfw', value: true }),
+        p({ type: 'nsfw', value: false })
+      )
+    );
+    expect(chips.map((c) => c.ignored)).toEqual([false, false, true, false, true]);
+  });
+
   it('a raw fragment containing OR is parenthesised when it joins an AND', () => {
     const ast = and(w('a'), w('b'));
     expect(serialize(replaceAt(ast, [1], { type: 'raw', text: 'b OR c' }) as Expr)).toBe('a (b OR c)');
+  });
+});
+
+describe('following', () => {
+  it('a following: term is its own field and round-trips', () => {
+    const p = (predicate: object): Expr => ({ type: 'predicate', predicate }) as Expr;
+    const hex = 'ab'.repeat(32);
+    const ast = {
+      type: 'and',
+      children: [
+        { type: 'predicate', predicate: { type: 'word', value: '猫' } },
+        p({ type: 'following', value: { type: 'nip05', value: { name: 'alice', domain: 'example.org' } } }),
+        p({ type: 'following', value: { type: 'pubkey', value: hex } })
+      ]
+    } as Expr;
+    const { form } = toForm(ast);
+    expect(form.following.map((i) => i.text)).toEqual(['alice@example.org', expect.stringMatching(/^npub1/)]);
+    form.following.splice(0, 1);
+    expect(serialize(applyForm(ast, form) as Expr)).toBe(`猫 following:${hex}`);
+    expect(chipsOf(ast)[1]?.ignored).toBe(false);
   });
 });

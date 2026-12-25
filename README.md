@@ -14,11 +14,12 @@ NIP-45 の COUNT、HTTP の API、WebUI で提供する。
 
 | 文書 | 内容 |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | 構成とデータの流れ、crate の一覧、tantivy の現状 |
-| [docs/query-grammar.md](docs/query-grammar.md) | 検索文法 v3 |
+| [docs/architecture.md](docs/architecture.md) | 構成とデータの流れ、crate の一覧 |
+| [docs/query-grammar.md](docs/query-grammar.md) | 検索文法 v10 |
 | [docs/api.md](docs/api.md) | API: HTTP、WebSocket（NIP-50・NIP-45・live）、入口、WebUI の配信、NIP-11 |
 | [docs/operations.md](docs/operations.md) | 運用ガイド: 配備、更新、戻し、バックアップと復元、監視、障害の対応 |
 | [docs/configuration.md](docs/configuration.md) | 設定の一覧: `argus.toml` のすべてのキー、環境変数、`.env` |
+| [docs/webui-text.md](docs/webui-text.md) | WebUI の文言と表示言語: 文言・言語の足し方 |
 | [docs/formatting.md](docs/formatting.md) | Rust・WebUI 以外の整形とチェックの入口 |
 | [docs/history/](docs/history/README.md) | 計画・設計・報告の履歴（索引つき） |
 | [deploy/alloy/README.md](deploy/alloy/README.md) | 監視（Alloy、アラート）の設定例 |
@@ -31,7 +32,6 @@ NIP-45 の COUNT、HTTP の API、WebUI で提供する。
 - `just check` の整形の検査に shfmt・Ruff・Taplo（版は `.mise.toml`。`mise install shfmt ruff taplo`）。
 - `cargo deny`（`just check` の最後）。
 - WebUI（`web/`）とその検査だけに Node.js 24。`just check` は Node を使わない。
-- `argus-text` のビルドは UniDic の辞書の zip を取得する（`ARGUS_UNIDIC_ARCHIVE` で手元の zip を指定できる）。
 
 ### よく使うコマンド
 
@@ -56,7 +56,7 @@ cargo build --locked -p argus
 
 設定は [`deploy/argus.toml`](deploy/argus.toml) を元に、`data_dir`、`[[sources]]`（手元のリレー）、
 `[serve]` の待ち受けをループバックに変える（[設定の一覧](docs/configuration.md)）。serve は OpenSearch
-だけで検索するので、`deploy/opensearch/` のイメージを起動し、ingest と serve に `ARGUS_OPENSEARCH_URL` を
+だけで検索するので、`deploy/opensearch/` のイメージを起動し（手元だけなら `DISABLE_SECURITY_PLUGIN=true` でアカウントなし）、ingest と serve に `ARGUS_OPENSEARCH_URL` を
 渡す（ingest の mirror は URL を明示したときに動く）。OpenSearch を使う試験は `ARGUS_OS_URL` に
 使い捨ての OpenSearch を渡す（`cargo test --release -p argus-serve os_container -- --ignored`）。
 
@@ -69,3 +69,16 @@ cargo build --locked -p argus
 
 特に明記しない限り、このプロジェクトへの貢献は、Apache-2.0 の定義に従って、
 追加の条件なしに上記のデュアルライセンスで提供されたものとする。
+
+### 第三者のもの
+
+次のものはこのリポジトリに含まれず、イメージのビルドのときに利用者が用意するか、ビルドが取得する。
+それぞれの配布元のライセンスに従う。ビルドしたイメージをほかの人に配るときは、それぞれの表示も添える。
+
+- 採点係と意味検索のモデル: [Laya](https://huggingface.co/convaiinnovations/laya)（Apache-2.0）、
+  [ruri-v3-130m](https://huggingface.co/cl-nagoya/ruri-v3-130m)（Apache-2.0）
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT。`argus` に静的にリンクする）
+- OpenSearch と OpenSearch Dashboards、Sudachi のプラグインと辞書（`deploy/opensearch/Dockerfile`、
+  `deploy/dashboards/Dockerfile`）
+- Rust の crate（ライセンスの許可の一覧は `deny.toml`）。WebUI に入る npm のパッケージの表示は、
+  ビルドが `THIRD_PARTY.txt` に書き、serve が配る

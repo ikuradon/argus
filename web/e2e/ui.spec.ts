@@ -2,7 +2,6 @@ import AxeBuilder from '@axe-core/playwright';
 import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, searchBox, test } from './fixtures';
-// @ts-expect-error plain JS helper
 
 const axe = async (page: Page) =>
   (
@@ -214,7 +213,7 @@ test.describe('shared rate budget (T39)', () => {
 
 test.describe('saved searches, export, hash (T12 T13)', () => {
   test('save, reuse, rename, delete; only the saved data is stored locally', async ({ page, app }) => {
-    await app.goto(page, '', { names: true, images: true }); // no preference seeded by the fixture
+    await app.goto(page, '', { names: true, images: true, context: true }); // no preference seeded by the fixture
     await run(page, '猫 OR 犬');
     await page.getByTestId('saved-button').click();
     await page.getByLabel('保存する名前').fill('動物');
@@ -388,8 +387,9 @@ test.describe('saved searches, export, hash (T12 T13)', () => {
     await expect.poll(() => new URL(page.url()).hash).toBe(`#q=${encodeURIComponent('猫')}`);
     await page.getByRole('button', { name: '共有リンク' }).click();
     await expect(page.getByTestId('message')).toContainText('コピーしました');
+    // the card form (link previews show the expression); opening it turns it into the hash form
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-      `${app.origin}/#q=${encodeURIComponent('猫')}`
+      `${app.origin}/?q=${encodeURIComponent('猫')}`
     );
     await page.getByRole('link', { name: '本文へ移動' }).focus();
     await page.keyboard.press('Enter');

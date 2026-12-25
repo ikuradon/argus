@@ -211,6 +211,16 @@ fn tuning() -> Tuning {
 }
 
 fn run(events: &[Event], stall: Stall, tuning: Tuning, window: Window) -> Run {
+  run_kinds(events, stall, tuning, window, None)
+}
+
+fn run_kinds(
+  events: &[Event],
+  stall: Stall,
+  tuning: Tuning,
+  window: Window,
+  kinds: Option<&[u16]>,
+) -> Run {
   let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
   let address = listener.local_addr().unwrap();
   let stub = Arc::new(Stub {
@@ -244,9 +254,9 @@ transport = {{ type = "relay", url = "ws://{address}" }}
     |_| Ok(None),
   )
   .unwrap();
-  let result = spool_relay_with(&config, "stub", window, &tuning);
+  let result = spool_relay_with(&config, "stub", window, kinds, &tuning);
   let mut spooled = Vec::new();
-  for entry in fs::read_dir(config.spool_dir()).unwrap() {
+  for entry in fs::read_dir(config.spool_dir()).into_iter().flatten() {
     let path = entry.unwrap().path();
     if path.extension().is_some_and(|e| e == "jsonl") {
       for line in fs::read_to_string(path).unwrap().lines() {
@@ -401,4 +411,22 @@ fn timeouts_stop_at_the_split_budget() {
   assert_eq!(run.error(), "relay backfill split budget exhausted");
   assert!(run.spooled.is_empty());
   assert_eq!(run.sizes("NEG-OPEN").len(), 3);
+}
+
+/// `--kinds` fetches only the kinds listed, not the source's kinds and not the deletions.
+#[test]
+fn listed_kinds_replace_the_source_kinds_and_the_deletions() {
+  let mut events = one_per_second(WINDOW);
+  let lists: Vec<_> = (0..3)
+    .map(|n| event(3, WINDOW.since + n, 2000 + n as usize))
+    .collect();
+  events.extend(lists.iter().cloned());
+  let run = run_kinds(&events, ANSWER_ALL, tuning(), WINDOW, Some(&[3]));
+  assert_eq!(run.result.as_ref().unwrap().written, 3);
+  assert_eq!(run.spooled, sorted_ids(&lists));
+  // Only indexed kinds.
+  for kinds in [&[5][..], &[4], &[]] {
+    let run = run_kinds(&events, ANSWER_ALL, tuning(), WINDOW, Some(kinds));
+    assert!(run.result.is_err(), "{kinds:?}");
+  }
 }

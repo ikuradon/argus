@@ -32,15 +32,15 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use argus_os::{Client, Config, SourceState};
+use argus_os::{Client, Config, Credentials, SourceState};
 use argus_panoptes::Committed;
 use redb::Database;
 use tokio::sync::watch;
 
 pub use metrics::{Metrics, Progress};
-pub use mirror::{REBUILD_REQUEST, RECONCILE_REQUEST};
+pub use mirror::{DROP_PREVIOUS_REQUEST, REBUILD_REQUEST, RECONCILE_REQUEST};
 
-use crate::mirror::{Mirror, unix_now};
+use crate::mirror::{Mirror, RolledBack, Tuning, unix_now};
 
 /// The least a request may take: a bulk request of a few megabytes is analysed in one, which takes
 /// longer than the search timeout.
@@ -55,6 +55,8 @@ const SOURCE_FINAL: Duration = Duration::from_secs(5);
 pub struct Options {
   /// The OpenSearch base URL.
   pub url: String,
+  /// The file with its account, read again whenever a client is made.
+  pub credentials_file: Option<PathBuf>,
   /// The configured request timeout; raised to what a bulk request needs.
   pub timeout: Duration,
   /// The writer's events.redb (read only).
@@ -131,11 +133,15 @@ impl Drop for Handle {
   }
 }
 
-fn client(url: &str, timeout: Duration) -> Result<Client> {
+fn client(url: &str, credentials_file: Option<&Path>, timeout: Duration) -> Result<Client> {
   Client::new(Config {
     url: url.to_owned(),
     timeout: timeout.max(WRITE_TIMEOUT),
     connect_timeout: Duration::from_secs(2),
+    credentials: credentials_file
+      .map(Credentials::read)
+      .transpose()
+      .context("cannot read the OpenSearch account")?,
   })
   .context("invalid OpenSearch settings")
 }
@@ -156,7 +162,11 @@ async fn stopped(stop: &AtomicBool) {
 pub fn start(options: Options) -> Result<Handle> {
   let tuning = limits::tuning(|name| std::env::var_os(name))?;
   // Fail now on a bad URL rather than in every incarnation.
-  client(&options.url, options.timeout)?;
+  client(
+    &options.url,
+    options.credentials_file.as_deref(),
+    options.timeout,
+  )?;
   let stop = Arc::new(AtomicBool::new(false));
   let initial = options.committed.borrow().clone();
   options
@@ -164,12 +174,13 @@ pub fn start(options: Options) -> Result<Handle> {
     .progress
     .committed(initial.batch, initial.max_seq);
   let mirror = {
-    let (stop, metrics, db, root, url, timeout) = (
+    let (stop, metrics, db, root, url, credentials, timeout) = (
       Arc::clone(&stop),
       Arc::clone(&options.metrics),
       Arc::clone(&options.db),
       options.root.clone(),
       options.url.clone(),
+      options.credentials_file.clone(),
       options.timeout,
     );
     thread::Builder::new()
@@ -179,7 +190,7 @@ pub fn start(options: Options) -> Result<Handle> {
           let incarnation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let runtime = runtime()?;
             runtime.block_on(async {
-              let client = client(&url, timeout)?;
+              let client = client(&url, credentials.as_deref(), timeout)?;
               let mut mirror = Mirror::new(
                 client,
                 Arc::clone(&db),
@@ -215,10 +226,11 @@ pub fn start(options: Options) -> Result<Handle> {
       })?
   };
   let source = {
-    let (stop, metrics, url, timeout, committed) = (
+    let (stop, metrics, url, credentials, timeout, committed) = (
       Arc::clone(&stop),
       Arc::clone(&options.metrics),
       options.url.clone(),
+      options.credentials_file.clone(),
       options.timeout,
       options.committed,
     );
@@ -228,7 +240,7 @@ pub fn start(options: Options) -> Result<Handle> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
           let runtime = runtime()?;
           runtime.block_on(write_sources(
-            &client(&url, timeout)?,
+            &client(&url, credentials.as_deref(), timeout)?,
             committed,
             &metrics,
             &stop,
@@ -308,7 +320,64 @@ pub(crate) async fn write_sources<T: target::Target>(
   }
 }
 
-/// Ask the mirror of the running (or the next) ingest for a rebuild or a reconcile.
+/// Point the event alias back at the index kept after the last rebuild, or give up a rebuild that
+/// did not get there, with ingest stopped (its data directory lock is taken). Whatever release starts next goes on from that index's position;
+/// it deletes the index left.
+pub fn roll_back(
+  url: &str,
+  credentials_file: Option<&Path>,
+  timeout: Duration,
+  root: &Path,
+) -> Result<()> {
+  let lock = std::fs::OpenOptions::new()
+    .read(true)
+    .write(true)
+    .truncate(false)
+    .create(true)
+    .open(root.join(".ingest.lock"))
+    .context("open the data directory lock")?;
+  lock
+    .try_lock()
+    .context("ingest is running: stop it before the rollback")?;
+  // Removals since the swap are in the store; a repair after an unclean stop is waited for.
+  let store = argus_panoptes::store::Store::open(&root.join("events.redb"), |_| true)?;
+  let done = runtime()?.block_on(async {
+    let mirror = Mirror::new(
+      client(url, credentials_file, timeout)?,
+      store.database(),
+      root.to_owned(),
+      Arc::new(Metrics::new()?),
+      Tuning {
+        // Somebody waits for it.
+        outage_limit: Duration::from_secs(60),
+        ..Tuning::default()
+      },
+      false,
+    );
+    mirror.roll_back().await
+  })?;
+  // A rebuild asked for before would leave the index again at the next start.
+  for name in [REBUILD_REQUEST, DROP_PREVIOUS_REQUEST] {
+    match std::fs::remove_file(root.join(name)) {
+      Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+      _ => {}
+    }
+  }
+  match done {
+    RolledBack::To {
+      index,
+      max_seq,
+      removed,
+    } => tracing::info!(index, max_seq, removed, "mirror: alias moved back"),
+    RolledBack::RebuildGivenUp { index } => {
+      tracing::info!(index, "mirror: the rebuild is given up, the alias stays");
+    }
+  }
+  Ok(())
+}
+
+/// Ask the mirror of the running (or the next) ingest for a rebuild, a reconcile, or to delete the
+/// index kept after a rebuild.
 pub fn request(root: &Path, name: &str) -> Result<()> {
   let path = root.join(name);
   let tmp = root.join(format!(".{name}.tmp"));

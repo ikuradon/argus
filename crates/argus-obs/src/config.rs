@@ -24,8 +24,6 @@ pub struct Config {
   pub batch_events: NonZeroUsize,
   pub batch_millis: NonZeroU64,
   pub spool_batch_events: NonZeroUsize,
-  /// Ignored since R3 (no published generations); accepted until the release that removes it.
-  pub snapshot_retention_seconds: u64,
   pub serve: ServeConfig,
   /// The OpenSearch cluster (`[opensearch]`) serve searches and ingest's mirror writes. Env: `ARGUS_OPENSEARCH_URL`.
   pub opensearch: OpenSearchConfig,
@@ -44,12 +42,52 @@ pub struct Config {
   /// The weekly stopped-store integrity check, run by ingest itself (D46): absent means never.
   pub weekly_meta_check: Option<WeeklyMetaCheck>,
   pub backup_dir: Option<PathBuf>,
-  /// Ignored since R3 (no published generations); accepted until the release that removes it.
-  pub signal_socket: Option<PathBuf>,
   pub spool_dir: Option<PathBuf>,
   pub backfill_threads: NonZeroUsize,
   pub backfill_source: Sensitive<String>,
   pub sources: Vec<SourceConfig>,
+  /// Requests to vanish (NIP-62). Absent: they are not read.
+  pub vanish: VanishConfig,
+  /// Counting of reactions. Absent: they are not read.
+  pub reactions: ReactionsConfig,
+  /// `[scorer]`: ingest reads only `spool_dir` (the score spool it consumes, design §5.3); every
+  /// other key belongs to `argus scorer`, which checks them itself. Ingest accepts them unread, so
+  /// a configuration of a later release still starts this one (a rollback, design §5.5).
+  pub scorer: Option<ScorerSection>,
+  /// The [`REMOVED_SETTINGS`] the file or the environment still has.
+  #[serde(skip)]
+  pub removed_settings: Vec<&'static str>,
+}
+
+/// Settings of earlier releases that do nothing any more: (table, key), the top level as "". A file
+/// that still has them starts with one warning, so one file serves this release and the one before.
+const REMOVED_SETTINGS: [(&str, &str); 3] = [
+  ("", "snapshot_retention_seconds"),
+  ("", "signal_socket"),
+  ("serve", "search_backend"),
+];
+
+/// Take the [`REMOVED_SETTINGS`] out of `table`: the names of those it had.
+fn take_removed(table: &mut toml::Table) -> Vec<&'static str> {
+  REMOVED_SETTINGS
+    .into_iter()
+    .filter(|(section, key)| {
+      let section = match *section {
+        "" => Some(&mut *table),
+        name => table.get_mut(name).and_then(toml::Value::as_table_mut),
+      };
+      section.is_some_and(|section| section.remove(*key).is_some())
+    })
+    .map(|(_, key)| key)
+    .collect()
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ScorerSection {
+  /// The score spool, inside `data_dir`. Absent: ingest reads no score spool.
+  pub spool_dir: Option<PathBuf>,
+  #[serde(flatten)]
+  pub rest: toml::Table,
 }
 
 impl Default for Config {
@@ -65,7 +103,6 @@ impl Default for Config {
       batch_events: NonZeroUsize::new(1000).unwrap(),
       batch_millis: NonZeroU64::new(1000).unwrap(),
       spool_batch_events: NonZeroUsize::new(250).unwrap(),
-      snapshot_retention_seconds: 600,
       serve: ServeConfig::default(),
       opensearch: OpenSearchConfig::default(),
       gone_retention_days: NonZeroU64::new(7).unwrap(),
@@ -77,17 +114,140 @@ impl Default for Config {
       monthly_night_utc: [17, 20],
       weekly_meta_check: None,
       backup_dir: None,
-      signal_socket: None,
       spool_dir: None,
       backfill_threads: NonZeroUsize::new(1).unwrap(),
       backfill_source: Sensitive::new("backfill".into()),
       sources: Vec::new(),
+      vanish: VanishConfig::default(),
+      reactions: ReactionsConfig::default(),
+      scorer: None,
+      removed_settings: Vec::new(),
     }
+  }
+}
+
+/// `[reactions]`: counting likes, reposts, zaps and replies (design §5.2).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReactionsConfig {
+  pub enabled: bool,
+  /// The file with the secret (64 hexadecimal digits) the private table is keyed with. It must be
+  /// outside the data directory and the backups.
+  pub secret_file: Option<PathBuf>,
+  /// How many documents whose counts changed are looked at each second. Each that crossed a step
+  /// is written to OpenSearch again.
+  pub documents_per_second: NonZeroUsize,
+}
+
+impl Default for ReactionsConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      secret_file: None,
+      documents_per_second: NonZeroUsize::new(50).unwrap(),
+    }
+  }
+}
+
+/// `[vanish]`: what Argus does with requests to vanish (NIP-62, kind 62).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VanishConfig {
+  pub mode: VanishMode,
+  /// The public URLs of this Argus: a request that names one is honoured.
+  pub own_urls: Vec<String>,
+  /// The public URLs of the source relays: a request that names one is honoured too, because what
+  /// Argus shows comes from there. The `transport.url` of every relay source always counts; this
+  /// adds the public names of one that is reached by an internal address.
+  pub source_urls: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VanishMode {
+  /// Requests are not read. What was honoured before stays in force.
+  #[default]
+  Off,
+  /// Requests are read, and what they would remove is counted. Nothing is recorded or removed.
+  DryRun,
+  /// Requests are honoured. This cannot be undone.
+  Apply,
+}
+
+/// What of Argus a request to vanish names.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum VanishReach {
+  AllRelays,
+  Own,
+  Source,
+  Other,
+}
+
+impl VanishReach {
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::AllRelays => "all_relays",
+      Self::Own => "own",
+      Self::Source => "source",
+      Self::Other => "other",
+    }
+  }
+}
+
+/// A relay URL as two spellings of one relay compare: `ws` and `wss` alike, host in lower case (and
+/// as IDNA), no default port, no trailing dot or slash, no query or fragment. `None` for anything
+/// that is no relay URL.
+pub fn relay_url_key(value: &str) -> Option<String> {
+  let url = url::Url::parse(value.trim()).ok()?;
+  if !matches!(url.scheme(), "ws" | "wss") {
+    return None;
+  }
+  let host = url.host_str()?.trim_end_matches('.');
+  if host.is_empty() {
+    return None;
+  }
+  // 80 and 443 are the default ports of the two schemes, which count as one.
+  let port = url
+    .port()
+    .filter(|port| !matches!(port, 80 | 443))
+    .map(|port| format!(":{port}"))
+    .unwrap_or_default();
+  Some(format!("{host}{port}{}", url.path().trim_end_matches('/')))
+}
+
+/// The relays a request to vanish can name to reach Argus (`[vanish]` and `[[sources]]`).
+#[derive(Clone, Debug, Default)]
+pub struct VanishScope {
+  own: BTreeSet<String>,
+  sources: BTreeSet<String>,
+}
+
+impl VanishScope {
+  /// What `event` (a kind 62 event) names of Argus, the widest first.
+  pub fn reach(&self, event: &argus_nostr::Event) -> VanishReach {
+    event
+      .tag_values("relay")
+      .map(|value| {
+        if value == "ALL_RELAYS" {
+          return VanishReach::AllRelays;
+        }
+        match relay_url_key(value) {
+          Some(key) if self.own.contains(&key) => VanishReach::Own,
+          Some(key) if self.sources.contains(&key) => VanishReach::Source,
+          _ => VanishReach::Other,
+        }
+      })
+      .min()
+      .unwrap_or(VanishReach::Other)
   }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+  #[error("reactions.enabled needs reactions.secret_file, outside data_dir and backup_dir")]
+  Reactions,
+  #[error("vanish.own_urls and vanish.source_urls must be ws:// or wss:// URLs")]
+  Vanish,
   #[error("cannot read Argus configuration")]
   Read,
   #[error("invalid Argus configuration TOML")]
@@ -226,8 +386,8 @@ impl SourceConfig {
   }
 }
 
-/// `http://host[:port]` with an optional path, no credentials, query or fragment (the client has
-/// no TLS or authentication).
+/// `http://host[:port]` with an optional path, no query or fragment, and no credentials (they are in
+/// `[opensearch] credentials_file`). The client has no TLS.
 fn opensearch_url_valid(value: &str) -> bool {
   url::Url::parse(value).is_ok_and(|url| {
     url.scheme() == "http"
@@ -245,11 +405,39 @@ impl Config {
       .map(fs::read_to_string)
       .transpose()
       .map_err(|_| ConfigError::Read)?;
-    Self::parse(contents.as_deref(), |name| match env::var(name) {
+    let config = Self::parse(contents.as_deref(), |name| match env::var(name) {
       Ok(value) => Ok(Some(value)),
       Err(env::VarError::NotPresent) => Ok(None),
       Err(env::VarError::NotUnicode(_)) => Err(ConfigError::Environment(name)),
-    })
+    })?;
+    if !config.removed_settings.is_empty() {
+      tracing::warn!(
+        phase = "config_removed_settings",
+        settings = %config.removed_settings.join(", "),
+        "settings of an earlier release have no effect: delete them"
+      );
+    }
+    if config.kind3_input_short() {
+      tracing::warn!(
+        phase = "config_kind3_input_short",
+        absolute_input_bytes = config.absolute_input_bytes,
+        kind3_event_bytes = config.size_limits.kind3_event_bytes,
+        "a source takes follow lists (kind 3) but absolute_input_bytes is below kind3_event_bytes: a larger list stops the window that holds it"
+      );
+    }
+    Ok(config)
+  }
+
+  /// A source takes kind 3 (listed, or an empty `kinds`, which is every indexed kind) while
+  /// `absolute_input_bytes` is below `kind3_event_bytes`: a list between the two cannot be
+  /// received, and like every message over the input limit it stops its window. Only warned, so
+  /// configs with the default input limit stay valid.
+  pub fn kind3_input_short(&self) -> bool {
+    self.absolute_input_bytes < self.size_limits.kind3_event_bytes
+      && self
+        .sources
+        .iter()
+        .any(|source| source.kinds.is_empty() || source.kinds.contains(&3))
   }
 
   pub fn parse(
@@ -258,16 +446,15 @@ impl Config {
   ) -> Result<Self, ConfigError> {
     let mut config = match toml {
       Some(contents) => {
-        let mut config = toml::from_str::<Self>(contents).map_err(|_| ConfigError::Toml)?;
-        config.opensearch.url_set = toml::from_str::<toml::Table>(contents)
-          .ok()
-          .and_then(|table| {
-            table
-              .get("opensearch")
-              .and_then(|value| value.as_table())
-              .map(|opensearch| opensearch.contains_key("url"))
-          })
-          .unwrap_or(false);
+        let mut table = toml::from_str::<toml::Table>(contents).map_err(|_| ConfigError::Toml)?;
+        let removed = take_removed(&mut table);
+        let url_set = table
+          .get("opensearch")
+          .and_then(toml::Value::as_table)
+          .is_some_and(|opensearch| opensearch.contains_key("url"));
+        let mut config = table.try_into::<Self>().map_err(|_| ConfigError::Toml)?;
+        config.opensearch.url_set = url_set;
+        config.removed_settings = removed;
         config
       }
       None => Self::default(),
@@ -330,6 +517,10 @@ impl Config {
       config.opensearch.url = value.clone();
       config.opensearch.url_set = true;
     }
+    if let Some(value) = env("ARGUS_OPENSEARCH_CREDENTIALS_FILE")? {
+      // Read by whoever connects; empty clears it.
+      config.opensearch.credentials_file = (!value.is_empty()).then(|| value.into());
+    }
     const MIRROR: &str = "ARGUS_MIRROR";
     if let Some(value) = env(MIRROR)? {
       config.opensearch.mirror = value
@@ -359,13 +550,10 @@ impl Config {
       // Checked by serve at start (a ws:// URL without credentials); empty: no upstream relay.
       config.serve.upstream_url = (!value.is_empty()).then_some(value);
     }
+    // A variable of an earlier release, as the REMOVED_SETTINGS.
     const SEARCH_BACKEND: &str = "ARGUS_SEARCH_BACKEND";
-    if let Some(value) = env(SEARCH_BACKEND)? {
-      // Deprecated; empty clears it.
-      config.serve.search_backend = (!value.is_empty())
-        .then(|| value.parse())
-        .transpose()
-        .map_err(|()| ConfigError::Environment(SEARCH_BACKEND))?;
+    if env(SEARCH_BACKEND)?.is_some_and(|value| !value.is_empty()) {
+      config.removed_settings.push(SEARCH_BACKEND);
     }
     for (name, capacity) in [
       ("ARGUS_ARTEMIS_CAPACITY", &mut config.artemis_capacity),
@@ -375,6 +563,27 @@ impl Config {
         *capacity = value.parse().map_err(|_| ConfigError::Environment(name))?;
       }
     }
+    if config
+      .vanish
+      .own_urls
+      .iter()
+      .chain(&config.vanish.source_urls)
+      .any(|url| relay_url_key(url).is_none())
+    {
+      return Err(ConfigError::Vanish);
+    }
+    if config.reactions.enabled
+      && config.reactions.secret_file.as_ref().is_none_or(|file| {
+        file.starts_with(&config.data_dir)
+          || config
+            .backup_dir
+            .as_ref()
+            .is_some_and(|backup| file.starts_with(backup))
+      })
+    {
+      return Err(ConfigError::Reactions);
+    }
+    config.serve.reaction_counts = config.reactions.enabled;
     let mut ids = BTreeSet::new();
     for source in &config.sources {
       let id = source.id.expose();
@@ -417,6 +626,30 @@ impl Config {
           })
       })
       .unwrap_or_else(|| self.data_dir.join("spool"))
+  }
+
+  /// The relays a request to vanish can name to be honoured.
+  pub fn vanish_scope(&self) -> VanishScope {
+    let keys = |urls: &[String]| urls.iter().filter_map(|url| relay_url_key(url)).collect();
+    let mut scope = VanishScope {
+      own: keys(&self.vanish.own_urls),
+      sources: keys(&self.vanish.source_urls),
+    };
+    scope.sources.extend(
+      self
+        .sources
+        .iter()
+        .filter_map(|source| match &source.transport {
+          SourceTransport::Relay { url } => relay_url_key(url.expose()),
+          SourceTransport::Spool { .. } => None,
+        }),
+    );
+    scope
+  }
+
+  /// The score spool ingest consumes, if one is configured.
+  pub fn score_spool_dir(&self) -> Option<&Path> {
+    self.scorer.as_ref()?.spool_dir.as_deref()
   }
 
   pub fn denylist(&self) -> Result<Denylist, ConfigError> {

@@ -56,7 +56,7 @@ export class Profiles {
     if (e.kind !== 0) return false;
     const prev = this.known.get(e.pubkey);
     if (prev && prev.at >= e.created_at) return false;
-    this.known.set(e.pubkey, { at: e.created_at, profile: profileText(e.content) });
+    this.known.set(e.pubkey, { at: e.created_at, profile: profileText(e.content, e.tags) });
     return true;
   }
 

@@ -75,7 +75,11 @@ fn reduced(record: &BatchRecord) -> BatchRecord {
       .filter(|op| {
         matches!(
           op,
-          Operation::Index(_) | Operation::Meta(MetaOp::Position { .. } | MetaOp::Spool { .. })
+          Operation::Index(_)
+            | Operation::Reaction(_)
+            | Operation::Meta(
+              MetaOp::Position { .. } | MetaOp::Spool { .. } | MetaOp::ScoreSpool { .. }
+            )
         )
       })
       .cloned()
@@ -455,7 +459,7 @@ mod tests {
 
   #[test]
   fn records_applied_but_not_archived_before_a_crash_are_archived_at_open() {
-    // No archive file yet (the first commits after events-migrate): meta.redb still keeps
+    // No archive file yet (the first commits of a store): meta.redb still keeps
     // records 4 and 5, which events.redb applied.
     let root = tempfile::tempdir().unwrap();
     let archive = Archive::open(root.path(), "store", 5, Some(4)).unwrap();

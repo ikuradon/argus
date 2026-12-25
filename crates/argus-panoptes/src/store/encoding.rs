@@ -4,7 +4,11 @@
 //!   and the content as varint counts and lengths; it is zstd-compressed (flag bit 0) when it is
 //!   above [`ZSTD_ABOVE`] bytes and the result is smaller. The id is the key. The records take about
 //!   half the bytes of the same events as JSON.
-//! - `doc`: varints and the author; small and rewritten on every change of the document.
+//! - `doc`: varints and the author; small and rewritten on every change of the document. Schema 2
+//!   adds a trailing `emb_v` (the number of the embedding version, [`super::EMB_VERSION`]) only to a
+//!   row that has one, so every schema 1 row is a schema 2 row without it. Schema 3 adds the four
+//!   reaction steps behind it in the same way (with `emb_v` as 0 if there is none).
+//! - `vector`: `version no LE(2) scale f32 LE(4) int8[d]`.
 //!
 //! A row that does not decode is corruption: an error, never a panic.
 
@@ -186,8 +190,13 @@ pub struct DocRow {
   /// Source numbers (`source_no`), ascending.
   pub sources: Vec<u16>,
   pub annotations: Annotations,
-  /// The scoring version and its scores (plan §2.4); none until the Minos write-back exists.
+  /// The scoring version and its scores (design §5.4), written only by `IndexOp::Annotate`.
   pub ml: Option<Ml>,
+  /// The number of the embedding version of the document ([`super::EMB_VERSION`]), written only by
+  /// `IndexOp::Annotate`. Set with no `vector` row when the cleaned text was empty.
+  pub emb_v: Option<u16>,
+  /// The steps of the reaction counts, written only by `IndexOp::Steps` (schema 3).
+  pub steps: argus_rules::Steps,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -228,6 +237,15 @@ pub(crate) fn encode_doc(doc: &DocRow) -> Vec<u8> {
       out.extend_from_slice(ml.version.as_bytes());
       out.push(ml.spam);
       out.push(ml.nsfw);
+    }
+  }
+  let reacted = doc.steps != [0; 4];
+  if doc.emb_v.is_some() || reacted {
+    varint(&mut out, doc.emb_v.map_or(0, |no| u64::from(no) + 1));
+  }
+  if reacted {
+    for step in doc.steps {
+      varint(&mut out, u64::from(step));
     }
   }
   out
@@ -271,6 +289,20 @@ pub(crate) fn decode_doc(mut bytes: &[u8]) -> Result<DocRow, Corrupt> {
       })
     }
   };
+  let emb_v = if input.is_empty() {
+    None
+  } else {
+    match read_varint(input)? {
+      0 => None,
+      no => Some(u16::try_from(no - 1).map_err(|_| Corrupt("emb version"))?),
+    }
+  };
+  let mut steps = [0; 4];
+  if !input.is_empty() {
+    for step in &mut steps {
+      *step = u32::try_from(read_varint(input)?).map_err(|_| Corrupt("reaction step"))?;
+    }
+  }
   if !input.is_empty() {
     return Err(Corrupt("trailing doc bytes"));
   }
@@ -285,6 +317,35 @@ pub(crate) fn decode_doc(mut bytes: &[u8]) -> Result<DocRow, Corrupt> {
     sources,
     annotations,
     ml,
+    emb_v,
+    steps,
+  })
+}
+
+/// A stored vector: int8 values and the scale that maps them back (`value * scale`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vector {
+  pub version: u16,
+  pub scale: f32,
+  pub values: Vec<i8>,
+}
+
+pub(crate) fn encode_vector(version: u16, scale: f32, values: &[i8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(6 + values.len());
+  out.extend_from_slice(&version.to_le_bytes());
+  out.extend_from_slice(&scale.to_le_bytes());
+  out.extend(values.iter().map(|&v| v as u8));
+  out
+}
+
+pub(crate) fn decode_vector(bytes: &[u8]) -> Result<Vector, Corrupt> {
+  if bytes.len() < 7 {
+    return Err(Corrupt("short vector"));
+  }
+  Ok(Vector {
+    version: u16::from_le_bytes(bytes[..2].try_into().expect("2 bytes")),
+    scale: f32::from_le_bytes(bytes[2..6].try_into().expect("4 bytes")),
+    values: bytes[6..].iter().map(|&b| b as i8).collect(),
   })
 }
 
@@ -301,9 +362,8 @@ pub(crate) fn author_key(author: &Pubkey, id: &EventId) -> [u8; 64] {
   key
 }
 
-/// The expiration a document is stored with: `u64::MAX` counts as none, as in the working index
-/// before R3 (its column used it for none), so a converted store matches it and a `by_expiry` key
-/// always decodes back to its row's value.
+/// The expiration a document is stored with: `u64::MAX` counts as none (part of the format: stores
+/// were written so from the start), so a `by_expiry` key always decodes back to its row's value.
 pub(crate) fn stored_expiration(event: &argus_nostr::Event) -> Option<u64> {
   argus_rules::expiration(event).filter(|&at| at != u64::MAX)
 }
@@ -427,6 +487,8 @@ mod tests {
         sources: vec![0],
         annotations: Annotations::new(),
         ml: None,
+        emb_v: None,
+        steps: [0; 4],
       },
       DocRow {
         seq: u64::MAX,
@@ -443,12 +505,77 @@ mod tests {
           spam: 3,
           nsfw: 100,
         }),
+        emb_v: Some(0),
+        steps: [0; 4],
+      },
+      DocRow {
+        seq: 5,
+        origin_seq: 2,
+        judge_version: 1,
+        created_at: 9,
+        kind: 1,
+        expiration: None,
+        author: Pubkey::from_bytes([2; 32]),
+        sources: vec![1],
+        annotations: Annotations::new(),
+        ml: None,
+        emb_v: Some(u16::MAX),
+        steps: [0; 4],
       },
     ] {
       let bytes = encode_doc(&doc);
       assert_eq!(decode_doc(&bytes).unwrap(), doc);
       assert_eq!(doc_seq(&bytes).unwrap(), doc.seq);
     }
+  }
+
+  #[test]
+  fn a_schema_one_row_is_a_schema_two_row_without_emb_v() {
+    let doc = DocRow {
+      seq: 3,
+      origin_seq: 3,
+      judge_version: 4,
+      created_at: 5,
+      kind: 1,
+      expiration: None,
+      author: Pubkey::from_bytes([1; 32]),
+      sources: vec![0],
+      annotations: Annotations::new(),
+      ml: Some(Ml {
+        version: "v".into(),
+        spam: 1,
+        nsfw: 2,
+      }),
+      emb_v: None,
+      steps: [0; 4],
+    };
+    let bytes = encode_doc(&doc);
+    // Exactly the bytes of schema 1 (no trailing field), which R3 decodes.
+    assert_eq!(*bytes.last().unwrap(), 2);
+    let mut zero = bytes.clone();
+    zero.push(0);
+    assert_eq!(decode_doc(&zero).unwrap(), doc);
+    let mut extra = bytes.clone();
+    extra.extend([1, 0]);
+    assert!(decode_doc(&extra).is_err());
+    let mut big = bytes;
+    big.extend([0x82, 0x80, 0x04]);
+    assert!(decode_doc(&big).is_err());
+  }
+
+  #[test]
+  fn vectors_round_trip() {
+    let bytes = encode_vector(3, -0.25, &[-128, 0, 127]);
+    assert_eq!(bytes.len(), 9);
+    assert_eq!(
+      decode_vector(&bytes).unwrap(),
+      Vector {
+        version: 3,
+        scale: -0.25,
+        values: vec![-128, 0, 127]
+      }
+    );
+    assert!(decode_vector(&bytes[..6]).is_err());
   }
 
   #[test]

@@ -16,7 +16,6 @@ argus-mirror = { path = "crates/argus-mirror" }
 argus-ingest = { path = "crates/argus-ingest" }
 argus-backfill = { path = "crates/argus-backfill" }
 argus-artemis = { path = "crates/argus-artemis" }
-argus-index = { path = "crates/argus-index" }
 argus-minos = { path = "crates/argus-minos" }
 argus-nostr = { path = "crates/argus-nostr" }
 argus-obs = { path = "crates/argus-obs" }
@@ -24,20 +23,23 @@ argus-os = { path = "crates/argus-os" }
 argus-proto = { path = "crates/argus-proto" }
 argus-query = { path = "crates/argus-query" }
 argus-rules = { path = "crates/argus-rules" }
+argus-scorer = { path = "crates/argus-scorer" }
 argus-serve = { path = "crates/argus-serve" }
 argus-text = { path = "crates/argus-text" }
 anyhow = "=1.0.105"
 async-trait = "=0.1.89"
 base64 = "=0.22.1"
 bech32 = "=0.12.0"
+# Post language (argus-os lang.rs): the detector is part of the mapping. A bump needs a new
+# LANG_VERSION and MAPPING_VERSION (the mirror rebuilds the index). x86_64 only: on aarch64 the
+# crate's FFI pointer type does not compile (c_char is u8) and would need a patched copy.
+cld2 = "=1.0.2"
 clap = { version = "=4.6.1", features = ["derive", "env"] }
 hex = "=0.4.3"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 ipnet = "=2.12.2"
-lindera = { version = "=7.3.0", default-features = false }
-lindera-dictionary = { version = "=7.3.0", default-features = false }
 negentropy = "=0.5.3"
 prometheus = "=0.14.0"
 ring = "=0.17.14"
@@ -48,8 +50,6 @@ secp256k1 = "=0.31.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 sha2 = "=0.10.9"
-tantivy = "=0.27.0"
-tantivy-tokenizer-api = "=0.7.0"
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 time = "=0.3.55"
@@ -58,12 +58,11 @@ toml = "=1.1.2"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["json"] }
 tungstenite = "=0.29.0"
-# These three tables (and the toolchain's char::to_lowercase) decide index
-# terms and quote folding. A bump needs a new SCHEMA_VERSION and a reindex;
-# argus-text's unicode_tables_are_pinned test fails until then.
+# These two tables (and the toolchain's char::to_lowercase) decide keyword values and which text is
+# CJK. A bump needs a new MAPPING_VERSION (the mirror rebuilds the index); argus-text's
+# unicode_tables_are_pinned test fails until then.
 unicode-normalization = "=0.1.26"
 unicode-script = "=0.5.8"
-unicode-segmentation = "=1.13.3"
 url = "=2.5.9"
 zstd = "=0.13.6"
 

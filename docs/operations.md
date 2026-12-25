@@ -8,11 +8,9 @@ Argus を Docker Compose で配備し、更新し、戻し、守り、見張る�
 - コマンドは配備ディレクトリ（`compose.yaml`・`argus.toml`・`.env`・`opensearch/` を置いた場所）で、
   root として実行する（`state/` は UID 23101 の所有でモード 0750）。
 - `opensearch` は Compose のプロファイル `search` にある。全体を扱うコマンドには `--profile search` を付ける。
-  OpenSearch への写し（mirror）は R3 から ingest の中で動く（別のサービス `argus-mirror` は無い）。
-- イベントの正本は ingest の `state/events.redb`（R3 から。それまでの作業索引 `state/index` と公開世代
-  `state/snapshots` は R3 の戻しのために残すだけで、R3 の ingest は読みも書きもしない）。
+  OpenSearch への写し（mirror）は ingest の中で動く（別のサービス `argus-mirror` は無い）。
+- イベントの正本は ingest の `state/events.redb`。
 - serve は OpenSearch だけで検索する（events の alias と mirror の state を読む）。
-  `ARGUS_SEARCH_BACKEND` は要らない（`tantivy` を渡すと serve は起動しない。[構成 §6](architecture.md#6-tantivy-の現状)）。
 
 ## 1. 原則
 
@@ -39,9 +37,10 @@ Argus を Docker Compose で配備し、更新し、戻し、守り、見張る�
 | `serve` | 常時 | 23102:23102 | backend、edge、search、metrics、upstream | 30 秒（自分の上限 20 秒） |
 | `opensearch` | `--profile search` | イメージの既定 | search | 60 秒 |
 | `backfill` | `--profile night` の一回限り | 23101:23101 | relay | 60 秒 |
-| `events-migrate` | `--profile migrate` の一回限り（R3 の変換） | 23101:23101 | なし | 60 秒 |
+| `opensearch-accounts` | 一回限り（[§11](#11-opensearch-のアカウント)） | 0:0（ファイルの持ち主を変えるため。`CHOWN`・`DAC_OVERRIDE`・`FOWNER` だけ） | search | 10 秒 |
+| `dashboards`・`dashboards-gate` | `--profile dashboards`（[§10](#10-opensearch-dashboards運用者だけ)） | 1000:1000 | dashboards-edge、dashboards-sso、dashboards-gate ／ dashboards-gate、search | 10 秒 |
 
-どのサービスも capability を持たず、`no-new-privileges`、`ipc: private`、`init: true`。ログは
+どのサービスも（`opensearch-accounts` のほかは）capability を持たず、`no-new-privileges`、`ipc: private`、`init: true`。ログは
 json-file（10 MB × 3）。Argus のサービスはルートファイルシステムも読み取り専用。spool のファイルは
 モード 0600 で作るので、ingest と backfill は同じ UID を使い、backfill は spool だけをマウントする。
 
@@ -61,8 +60,11 @@ json-file（10 MB × 3）。Argus のサービスはルートファイルシス�
 | relay | 外部（`ARGUS_RELAY_NETWORK`） | ingest、backfill、取り込み元のリレー | 取り込み |
 | edge | 外部（`ARGUS_EDGE_NETWORK`）、外へ出られる | serve | NIP-05 の外向き通信。serve の既定の経路 |
 | backend | 外部（`ARGUS_BACKEND_NETWORK`）、internal | 前段のリバースプロキシ、serve | 公開の HTTP（8080）と WebSocket（8081） |
-| search | Compose が作る、internal、ホストのアドレスなし（`isolated`） | serve、OpenSearch、ingest | 検索と写し |
+| search | Compose が作る、internal、ホストのアドレスなし（`isolated`） | serve、OpenSearch、ingest、scorer（と dashboards-gate） | 検索と写し。OpenSearch は要求ごとにアカウントを確かめる（[§11](#11-opensearch-のアカウント)） |
 | metrics | Compose が作る、internal | ingest、serve | 指標の scrape。ホストはゲートウェイのアドレスを持つ |
+| dashboards-gate | Compose が作る、internal、`isolated` | dashboards、dashboards-gate | Dashboards から関門へ（[§10](#10-opensearch-dashboards運用者だけ)） |
+| dashboards-sso | Compose が作る | dashboards | OpenID の提供者へ |
+| dashboards-edge | 外部（`ARGUS_DASHBOARDS_EDGE_NETWORK`、既定 `argus_dashboards`）、internal | リバースプロキシ、dashboards | Dashboards の入口。どちらも固定アドレス |
 | upstream | Compose が作る（固定の名前 `ARGUS_UPSTREAM_NETWORK`）、internal、`isolated` | serve、入口の背後のリレー | 入口の中継 |
 
 - backend に参加するのは前段のリバースプロキシと serve だけにする。edge・upstream を serve と共有する
@@ -107,6 +109,8 @@ json-file（10 MB × 3）。Argus のサービスはルートファイルシス�
 | `policy/denylist.json` | ingest（読み取り専用） | 拒否リスト |
 | `state/` | ingest（読み書き） | `events.redb`（イベントの正本）、`meta.redb`、`journal-archive/`（確定の記録の保管）、spool、指標と検査の記録 |
 | `opensearch/` | `docker compose build` | `deploy/opensearch/`（OpenSearch のイメージ、`watch.sh`） |
+| `opensearch-secrets/` | OpenSearch と、それを使う各サービス（自分のファイルだけ、読み取り専用） | OpenSearch のパスワードなど。root だけが入れる（[§11](#11-opensearch-のアカウント)） |
+| `dashboards/` | `docker compose build` | `deploy/dashboards/`（使うときだけ。[§10](#10-opensearch-dashboards運用者だけ)） |
 | `ARGUS_BACKUP_DIR` | ingest | 別ボリュームの上の日次の書き出しと events.redb の日次の写し（`events/`、2 つ）。marker `.argus-backup-volume` |
 
 名前付きボリュームは `opensearch-data`（OpenSearch の索引）だけ。`docker compose down` は
@@ -126,13 +130,13 @@ ip route                                        # .env のアドレスの範囲�
 ```
 
 - **メモリ**: 上限は ingest 6 GiB（mirror と events.redb の日次の写しを含む）、serve 8 GiB、OpenSearch
-  2.5 GiB（ヒープ 1 GiB）、一回限りの events-migrate 8 GiB。OpenSearch のコンテナはヒープに加えて索引の大きさに応じたメモリを使い、温まった状態では
+  2.5 GiB（ヒープ 1 GiB）。OpenSearch のコンテナはヒープに加えて索引の大きさに応じたメモリを使い、温まった状態では
   索引の大部分がページキャッシュに載る。上限に近づいていないかを §8.3 の見張りで確かめる。
-- **ディスク**: OpenSearch の索引（mapping の版 4、原本を `_source` に持つ）は 100 万件あたり約 0.75 GB。
-  流し込みの間とその直後は背景のマージが終わるまで一時的に約 1.7 倍になる（100 万件あたり最大約 1.3 GB）。作り直し（[§6.7](#67-opensearch-の索引を作り直す)）の間は古い索引と新しい索引の 2 つが載り、古い索引は
-  別名を切り替えた後に消える。空きが 10 GB を切ると OpenSearch の索引が読み取り専用になる
-  （`opensearch/opensearch.yml`）ので、作り直しの前に「新しい索引の最大（100 万件あたり約 1.3 GB）+ 10 GB」
-  以上の空きを確かめる。
+- **ディスク**: OpenSearch の索引（mapping の版 7、ベクトルと原本を持つ）は 100 万件あたり約 2.8 GB。
+  作り直し（[§6.7](#67-opensearch-の索引を作り直す)）の間は古い索引と新しい索引の 2 つが載り、付け替えの後も古い
+  索引は消すまで残る。流し込みの間は背景のマージの分も一時的に増える。空きが 10 GB を切ると OpenSearch の索引が
+  読み取り専用になる（`opensearch/opensearch.yml`）ので、作り直しの前に「新しい索引の 1.7 倍 + 10 GB」以上の空きを
+  確かめる。
 - **Argus の状態ディスク**: `state/` には events.redb（100 万件あたり約 1 GiB）、meta.redb、ジャーナルの保管
   （`journal-archive/`、`journal_archive_max_bytes` を超えると写しを早めて縮める）が載る。バックアップ用
   ボリュームには events.redb の写しが 2 つ（events.redb の約 2 倍）と日次の書き出しが載る。
@@ -148,6 +152,10 @@ ip route                                        # .env のアドレスの範囲�
 ```sh
 install -d -o 23101 -g 23101 -m 0750 state state/spool
 install -d -o root -g 23101 -m 0750 policy
+# OpenSearch's healthcheck (uid 1000 of its image) writes its memory here; ingest reads it.
+install -d -o 1000 -g 1000 -m 0755 opensearch-metrics
+# The passwords of OpenSearch, made after the image is built (§3.4).
+install -d -o root -g root -m 0700 opensearch-secrets
 mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
   install -d -o 23101 -g 23101 -m 0750 "$ARGUS_BACKUP_DIR" &&
   printf '%s\n' argus-backup-v1 > "$ARGUS_BACKUP_DIR/.argus-backup-volume"
@@ -174,7 +182,7 @@ mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
   ARGUS_SERVE_EDGE_IP=<edge での serve のアドレス>
   ARGUS_RESOLVER_IP=<管理済みの resolver の IPv4>
   ARGUS_NIP05_DENY_CIDRS=<ホストのすべての公開アドレスと自組織の公開の範囲>
-  ARGUS_OPENSEARCH_IMAGE=argus-opensearch:3.5.0-sudachi
+  ARGUS_OPENSEARCH_IMAGE=argus-opensearch:3.10.1-sudachi-security
   ```
 
   アドレスを変えるときは `.env`、`argus.toml`、前段のプロキシの設定の 3 か所を合わせる。
@@ -201,13 +209,29 @@ docker compose --profile search config -q
 ### 3.4 イメージ
 
 - Argus のイメージは承認した digest で固定する。
-- OpenSearch のイメージはベースを digest で、Sudachi のプラグインと辞書を sha256 で固定してビルドする
-  （GitHub、Sudachi の辞書の配布元、OpenSearch の配布元への接続が要る）。別の計算機でビルドするなら
+- OpenSearch のイメージはベースを digest で、Sudachi のプラグインと辞書を sha256 で固定してビルドする。
+  Sudachi のプラグインは OpenSearch 3.10.1 向けの配布が無いので、固定したコミットのソースからビルドの中で
+  組み立て、出来た zip を sha256 で確かめる（数分かかる。GitHub、Maven Central、Sudachi の辞書の配布元、
+  OpenSearch の配布元への接続が要る）。別の計算機でビルドするなら
   `docker save` と `docker load` で運ぶ。
+- ビルドしたイメージには `image:` の値、つまり `.env` の `ARGUS_OPENSEARCH_IMAGE` の名前が付く。版を上げる
+  ときに `.env` が前の版のタグを指していれば、新しいタグをシェルの変数で渡してビルドする
+  （渡さないと、新しいイメージが前のタグを上書きし、戻し先のイメージが無くなる）。前後で前のタグの
+  イメージ ID が変わらないことを確かめる。
 
   ```sh
-  docker compose --profile search build opensearch
+  old=argus-opensearch:3.5.0-sudachi   # 今の ARGUS_OPENSEARCH_IMAGE（例は commit 55d305a の既定）
+  docker image inspect --format '{{.Id}}' "$old"   # 版を上げるときだけ。控える
+  ARGUS_OPENSEARCH_IMAGE=argus-opensearch:3.10.1-sudachi-security \
+    docker compose --profile search build opensearch
+  docker image inspect --format '{{.Id}}' "$old"   # 控えと同じ
   ```
+
+  依存（Gradle とその取得物）が変わると zip の sha256 が合わずにビルドが止まる。そのときは zip を確かめ直してから
+  固定値を更新する。
+- OpenSearch のイメージができたら、アカウントを作る（ingest・serve・scorer もこのファイルが無いと起動しない。
+  [§11.1](#111-作る)）。`.env` が前の版のタグなら、ここでも新しいタグを渡す:
+  `ARGUS_OPENSEARCH_IMAGE=<新しいタグ> docker compose run --rm --no-deps opensearch-accounts prepare`
 
 ### 3.5 ingest を夜間枠で起動する
 
@@ -230,7 +254,7 @@ mountpoint -q -- "$ARGUS_BACKUP_MOUNT" &&
 
 ### 3.6 OpenSearch を起動して索引を作る（ingest の中の mirror）
 
-R3 から OpenSearch への写し（mirror）は ingest のスレッドで、events.redb の確定を順に索引へ書く。
+OpenSearch への写し（mirror）は ingest のスレッドで、events.redb の確定を順に索引へ書く。
 別のサービスは無い。ingest は `ARGUS_OPENSEARCH_URL` を Compose から受け取るので、`[opensearch] mirror`
 が既定の `auto` なら写す（[設定 §1.4](configuration.md#14-opensearch)）。OpenSearch が無い間も ingest は
 動き続け、mirror は最大 30 秒間隔で再試行する。
@@ -238,7 +262,9 @@ R3 から OpenSearch への写し（mirror）は ingest のスレッドで、eve
 流し込みはディスクと CPU を使う。利用の少ない時間帯に、最初は控えめな速さで始める（`.env` の
 `ARGUS_MIRROR_*`、[設定 §3.3](configuration.md#33-mirror-の書き込みの速さ)。たとえば
 `ARGUS_MIRROR_BULK_CONCURRENCY=2`、`ARGUS_MIRROR_BUILDERS=2`、`ARGUS_MIRROR_MAX_DOCS_PER_SEC=2000`）。
-既定値は OpenSearch 4 CPU・ヒープ 1 GiB で拒否・breaker の作動・old GC が出ない程度の速さ。リソースの見張り（[§8.3](#83-opensearch-とホストの資源)）を先に動かしておく。
+ヒープ 1 GiB では、毎秒 700〜2,000 件に絞っても OpenSearch の親の breaker が短く作動しうる。断られた要求は
+mirror がすべて送り直すので、文書は失われない。作動が続くか、`argus_mirror_rejected_total` が増えるときだけ速さを下げる。
+リソースの見張り（[§8.3](#83-opensearch-とホストの資源)）を先に動かしておく。
 
 ```sh
 docker compose --profile search up -d opensearch
@@ -262,12 +288,12 @@ docker compose logs -f ingest | grep -E 'mirror|indexing'
 awk '/^argus_index_docs/ { s += $2 } END { print s }' state/ingest.prom
 grep '^argus_ingest_batch ' state/ingest.prom
 # OpenSearch 側
-docker compose --profile search exec opensearch curl -s 'http://127.0.0.1:9200/argus-events/_count'
+docker compose --profile search exec opensearch curl -s -K /run/secrets/admin.curlrc 'http://127.0.0.1:9200/argus-events/_count'
 # mirror が写し終えた位置（state）と、ingest が確定した位置（source）
 docker compose --profile search exec opensearch \
-  curl -s 'http://127.0.0.1:9200/argus-mirror-state/_doc/state'
+  curl -s -K /run/secrets/admin.curlrc 'http://127.0.0.1:9200/argus-mirror-state/_doc/state'
 docker compose --profile search exec opensearch \
-  curl -s 'http://127.0.0.1:9200/argus-mirror-state/_doc/source'
+  curl -s -K /run/secrets/admin.curlrc 'http://127.0.0.1:9200/argus-mirror-state/_doc/source'
 ```
 
 ingest の `/metrics`（metrics ネットワーク、ポート 9091）の `argus_mirror_lag_seconds` が 5 以下で安定し、
@@ -305,8 +331,7 @@ serve_curl -sS -i --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
 serve_curl -sS -i -H 'Accept: application/nostr+json' "http://$backend:8081/"
 ```
 
-指標 `argus_serve_search_backend_info{backend="opensearch"}` が 1 で、`argus_serve_os_errors_total` が
-増えないこと。NIP-11 の `limitation` は設定の変更のたびに保存して期待値と比べる。
+指標 `argus_serve_search_available` が 1 で、`argus_serve_os_errors_total` が増えないこと。NIP-11 の `limitation` は設定の変更のたびに保存して期待値と比べる。
 
 ### 3.8 過去の投稿を取り込む（backfill）
 
@@ -330,6 +355,19 @@ cat state/spool/backfill.prom
   spool の backfill は同時に 1 本にする。spool が増え続ける、空きが足りない、上流が遅いときは次の
   窓を流さない。
 - 窓は手で流す。自動化するときもホストの timer にはしない。
+- `--kinds 3,...` は列べた kind だけを取り寄せる（ソースの `kinds` と kind 5 の代わり。索引する kind だけ）。
+  ソースの `kinds` に kind を足す前に、その kind の過去分をこれで先に取り込む（フォローの一覧なら
+  `--kinds 3`）。`kinds` を変えると月次の照合の周回が最初からやり直しになる（夜間枠の REQ・NEG が増えるだけ）。
+- フォローの一覧（kind 3）の過去分の例。一覧は公開鍵ごとに最新の 1 件だけが残り、件数は投稿より少ないが
+  1 件が大きい（最大 1 MiB 近く）。先に `absolute_input_bytes` と取り込み元のリレーの
+  `maxWebsocketPayloadSize` が `kind3_event_bytes` 以上なのを確かめ（[§7.7](#77-受信の上限とリレーのイベントの大きさ)）、
+  最初は短い窓（直近 1 日）で `written` と spool の大きさを見てから窓を広げる。
+
+  ```sh
+  UNTIL=$(date +%s); SINCE=$((UNTIL - 86400))
+  docker compose --profile night run --rm -T backfill \
+    backfill --source <ソースの id> --since "$SINCE" --until "$UNTIL" --kinds 3
+  ```
 
 ### 3.9 公開する（前段のリバースプロキシ）
 
@@ -461,7 +499,7 @@ just meta-check     # ingest を 60 秒の猶予で止め、meta.redb の写し�
 `state/ingest.prom` は開いた後にしか書かれないので、開く間はログを見る。指標は
 `argus_meta_open_seconds`、`argus_meta_validate_seconds`、`argus_meta_repairs_total`。
 
-**metadata の schema の移行（古いストアだけ）。** schema 1 の `meta.redb` を持つストアに schema 2 の版を
+**metadata の schema の移行（schema 1 の古いストアだけ。公開版で作ったストアには要らない。[§5.7](#57-eventsredb-の無い古いストア) の変換より前に、その変換を持つ版で行う）。** schema 1 の `meta.redb` を持つストアに schema 2 の版を
 入れると、ingest は `meta_open_failed`（`schema_one`）で止まり、`meta-check` は `skipped`
 （`schema_one`）を返す。破損ではない（安全モードにはならない）。移行は一度だけ、停止したストアで行う。
 
@@ -521,13 +559,25 @@ docker compose up -d --no-deps serve
 
 - **mirror の更新**: mirror は ingest の一部なので、ingest の更新（[§5.2](#52-ingest-を更新する)）と同じ。
   mapping の版が変わるリリースでは、起動すると索引の作り直しが始まる（[§6.7](#67-opensearch-の索引を作り直す)）。
-  作り直しの間は検索が古い索引で答え、live の REQ が断られることがあるので、利用の少ない時間帯に行う。
-- **OpenSearch のヒープ**: `.env` の `ARGUS_OPENSEARCH_HEAP` と `ARGUS_OPENSEARCH_MEM_LIMIT` を組で
-  替え（`1g`/`2560m`、`2g`/`3584m`、`4g`/`5632m`。上限はヒープ + 1.5 GiB）、
-  `docker compose --profile search up -d --no-deps opensearch`。作り直す間、検索は 503
-  `search_unavailable` になり、mirror は待つ（ingest は止まらない）。
+  作り直しの間も検索と live は古い索引で続き、新しい投稿も出る。
+  mapping 7（文法 7）の演算子は、付け替えが終わるまで 422 `unsupported_operator` になる（`--rollback` で
+  mapping 6 の索引へ戻したときも同じ）。ほかの検索は変わらない。
+- **OpenSearch のヒープとメモリ**: `.env` の `ARGUS_OPENSEARCH_HEAP` と `ARGUS_OPENSEARCH_MEM_LIMIT` を組で
+  替え（mapping 6 の knn の欄（ruri-v3-130m、Lucene 8x）があるときは `1g`/`9g`。上限の大半はベクトルの
+  ページキャッシュで、ベクトルの数とともに増える（design §6.4）。ヒープを上げるならその分だけ上限も上げる。mapping 5 の
+  索引だけなら `1g`/`2560m`）、`docker compose --profile search up -d --no-deps opensearch`。作り直す間
+  （1〜2 分）、検索は 503 `search_unavailable` になり、mirror は待つ（ingest は止まらない）。上限だけなら
+  作り直さずに `docker update --memory 9g --memory-swap 9g <コンテナ>` でも替えられる（次の作り直しで
+  `.env` の値に戻るので `.env` も替える）。
+- **OpenSearch のメモリの指標**: healthcheck が 15 秒ごとに自分のコンテナの cgroup v2 の `anon`（ヒープと
+  ヒープの外。ページキャッシュを含まない）と上限を `opensearch-metrics/memory.prom` に書き、ingest が
+  `/metrics` に足す（`argus_opensearch_memory_anon_bytes`・`_limit_bytes`・`_metrics_file_mtime_seconds`）。
+  `ArgusOpenSearchMemory` は anon が 2.5 GiB を 10 分超えたとき（上限の割合では見ない: 9 GiB のほとんどは
+  ページキャッシュ）、`ArgusOpenSearchMemoryUnknown` はファイルが 5 分を超えて更新されないか無い状態が 10 分続いたとき（止まってから最短で約 15 分）。
 - **OpenSearch のイメージ**: `deploy/opensearch/` を更新してビルドし、`ARGUS_OPENSEARCH_IMAGE` を替えて
-  同じく作り直す。
+  同じく作り直す。イメージ（OpenSearch・k-NN プラグイン）を替える前に、そのイメージの使い捨てのコンテナに
+  `just check-os` を必ず通す（knn の recall の回帰の試験を含む。索引の並べ替えと k-NN の不具合（design §6.3）は
+  統合していないセグメントにだけ出るので、これでしか見えない）。`just check-dashboards-live` も通す（アカウントの権限）。
 - アラート `deploy/alloy/opensearch-alerts.yaml` は、計画した停止の間は抑える。
 
 ### 5.6 戻す
@@ -535,60 +585,75 @@ docker compose up -d --no-deps serve
 - **イメージを戻す**: 戻す版が知らない設定のキー（新しく足したもの）を先に `argus.toml` から外し、
   `.env` の `ARGUS_IMAGE` を前の digest にして、ingest は [§5.1](#51-ingest-を止める) の手順で止めてから、
   serve はそのまま作り直す。前の版が今の mapping の版を知らなければ、前の版の mirror は起動すると索引を
-  自分の版で作り直す（[§6.7](#67-opensearch-の索引を作り直す)。その間のディスクと検索への影響も同じ）。
-- **R3 より前（作業索引の ingest と別の argus-mirror）へ戻す**: イメージだけでは戻らない。`compose.yaml`
-  と `.env`（`ARGUS_MIRROR_IMAGE` などを含む）を R3 の更新の前の写しに戻す。
-  - R3 の ingest が最初のバッチを確定する前なら、`state/index` と `meta.redb` は変換の前のままなので、
-    前の版の ingest と argus-mirror を起動するだけ（`state/events.redb` は退避して残す）。
-  - 確定した後は、`meta.redb` が作業索引より先にいる。R3 の更新の直前（変換の前）の日次の書き出し
-    （[§5.7](#57-r3-へ移るevents-migrate) の手順 2 で `pre-r3/` に複製したもの）で前の版の `--restore-meta` をし
-    （[§6.5](#65-メタデータを復元する)。パスは `/var/backups/argus/pre-r3/<file>`）、作業索引に戻す。
-    `state/events.redb` は退避しておく（前の版は読まない）。R3 で取り込んだ分は
-    上流の取り直し（再接続の窓と月次の照合）で戻り、前の版の argus-mirror は索引の位置の後退を見て
-    OpenSearch の索引を作り直す。`state/index` と `state/snapshots` は R4 まで消さない。
+  自分の版で作り直す（[§6.7](#67-opensearch-の索引を作り直す)。前の版に作り直しの間の追従が無ければ、その間の
+  新しい投稿は検索に出ない）。古い索引を残してあれば、作り直さずに `argus mirror --rollback` で戻せる（同じ節）。
+- **OpenSearch のアカウントの前の版へ**: 先に OpenSearch を、それから Argus を戻す（[§11.2](#112-アカウントの無い版から移る)）。
 - **書式**: 前の版が今の `meta.redb` の schema と `state/reconcile-schedule` の書式を読めることを確かめる。
   schema 2 から schema 1 へは `meta-migrate` で残した古いファイルか、schema 1 の書き出しからの
   `--restore-meta` でしか戻れない。
+- **反応の数の前の版へ**: `[reactions]` を一度も有効にしていなければ戻せる（節は外す）。有効にした後は `events.redb` が schema 3 で、
+  前の版は開けない（[§7.6](#76-反応の数)）。
+- **score spool の前の版へ（score spool を読まない版）**: `events.redb` が schema 1 のときだけ戻せる。score spool の
+  最初の塊を確定すると（点数が一つも当たらない空のファイルや壊れた行だけでも）schema 2 になり、それより前の版は開けない（`IndexOp::Annotate` も読めない）。
+  ingest を止めてから（[§5.1](#51-ingest-を止める)）`grep '^argus_ingest_events_schema ' state/ingest.prom`
+  が `1` であることを確かめる（止まった ingest が最後に書いた値）。`2` なら score spool を読む版のままにする。
+  前の版はこのストアを開けず（`events.redb has format 2`）、`SAFE_MODE` を残す。その後は score spool を読む版でも
+  安全モードで起動するので、その版で新しい写しから `--restore-events` する（[§6.6](#66-eventsredb-を失ったとき)。
+  データは変わっていない）。
 - 別の系列（`store_id`）に切り替えると、serve は mirror の state の `store_id` の変化を見て live の購読を閉じる。カーソルは再起動で失効する。
 
-### 5.7 R3 へ移る（events-migrate）
+### 5.7 events.redb の無い古いストア
 
-作業索引（tantivy）を events.redb に一度だけ変換する。`store_id` と `seq` を引き継ぐので、OpenSearch の
-索引は作り直さない。夜間枠に、ingest を止めて行う（止めている間も検索と live は答える。新しい投稿は
-再接続の窓の取り戻しで拾う）。
+2026-12-18 より前の版のストア（`state/index/` があり `state/events.redb` が無い）を、この版は読めない。
+`argus events-migrate` を持つ最後の版（公開リポジトリの commit `55d305a`）で `events.redb` に変換してから、この版に上げる。
+変換の後の `state/index/` と `state/snapshots/` はどの版も読まない。後から削除された投稿の本文も残っているので、
+この版で検索と取り込みを確かめたら消す。
 
-1. 前の版のイメージで `just meta-check`（ingest を止めて `meta.redb` を検査する）。0 で終わること。
-   `meta.redb` が schema 1 なら先に `meta-migrate`（[§5.2](#52-ingest-を更新する)）。
-2. 日次の書き出しを一つ取ってあること（[§6.3](#63-日次の書き出し)）を確かめ、その世代（データと manifest）を
-   `ARGUS_BACKUP_DIR/pre-r3/` に複製する（`cp -p`、所有者 23101:23101。戻しに使う。同じ UTC 日に R3 の ingest が
-   書き出すと、保持の規則がその日の世代を置き換えるので、元の場所のものは残らないことがある）。`state/` に
-   events.redb と作業の一時ファイルぶん（作業索引の約 2 倍）、バックアップ用ボリュームに events.redb の
-   写し 1 つぶんの空きがあることを確かめる。
-3. argus-mirror が ingest の最後の確定まで写したこと（`argus_mirror_lag_generations` が 0）を確かめ、
-   前の `compose.yaml` のまま argus-mirror を止めて消す（`docker compose --profile search rm -sf argus-mirror`。
-   OpenSearch は動かしたまま。追いつく前に消しても R3 の mirror が ID の突き合わせで埋めるが、そのぶん遅い）。それから `compose.yaml` を R3 のものにし（`argus-mirror` のサービスが無くなり、
-   ingest が search ネットワークに入る）、`.env` の `ARGUS_IMAGE` を R3 の digest にし、`ARGUS_MIRROR_IMAGE` を消す。
-4. 変換する（ネットワークなし、メモリ 8 GiB、CPU 6 の一回限りのコンテナ）:
+### 5.8 採点係（scorer）
 
-   ```sh
-   docker compose --profile migrate run --rm events-migrate
-   ```
+`argus scorer`（Compose の `scorer`）は OpenSearch から未採点の投稿（kind 1、20、42、1111、30023）を選び、
+Laya で spam と NSFW を 0〜100 で付け、`state/score-spool/` に書く。ingest がそれを読み（[設定 §1.5](configuration.md#15-scorer)）、
+`events.redb` に書き、mirror が `spam`・`nsfw`・`ml` を OpenSearch に写す。採点係は `events.redb` を開かず、
+OpenSearch にも書かない。止めても採点が止まるだけで、検索と取り込みは変わらない（profile なしで常に動く）。
 
-   読み、書き、照合（件数、`max_seq`・`batch`・`store_id`、1 万件の標本の内容、ソースごとの件数、redb の
-   整合性）を終えてから `events.redb` を置き、最初の写しをバックアップ用ボリュームの `events/` に取る。
-   照合に失敗すると終了コード 1 で何も残さない（作りかけの events.redb と一時ファイルも消す）。写しだけに失敗すると終了コード 2（events.redb は残る）で、
-   写しが取れるまで先へ進まない（`--copy-only` で写しだけを取り直す）。
-5. ingest を起動する（`docker compose up -d --no-deps ingest`）。ログで `writer_ready` と mirror の
-   `mirror started` を確かめ、ID の突き合わせを一度頼む:
-
-   ```sh
-   docker compose exec ingest argus mirror --reconcile
-   docker compose logs -f ingest | grep -E 'ids reconciled|mirror request done'
-   ```
-
-   `ids reconciled missing=0 extra=0` なら変換と索引は一致している。
-6. 検索、live の購読、`argus_mirror_lag_seconds`、`argus_ingest_events_copy_last_success_timestamp_seconds`
-   を確かめる。`state/index` と `state/snapshots` は R4 まで残す（戻しに使う）。
+- **2 つのレーン**: 新着（`origin_seq` 順に毎秒。位置は `state.json`。10 分より遅れたら最新へ飛ばす）と
+  backlog（未採点・別の版の投稿を新しい順に。過去分の採点と版の変更の付け直し）。空白だけの本文は
+  Laya を通さず 0・0。同じ本文は結果を使い回す。
+- **止まる条件**: 取られていない spool が 64 MiB を超えると両レーン、mirror の遅れが 60 秒を超えるか、
+  ホストの CPU の圧力（`some avg60`）が 40% を超えると backlog だけ（`argus_scorer_paused{reason}`）。
+- **モデル**: イメージの `/usr/share/argus/models/`（Laya の fp32 と int8、ruri-v3-130m）。ビルドは名前付きの
+  build context（`laya`、`ruri`、ONNX Runtime の `ort`）から取り、`deploy/models.sha256` と照合する
+  （`Dockerfile` の先頭）。版の文字列（`ml`）は checkpoint・ONNX の sha256・質問の版・`max_len`・精度から
+  作る。版を変えると backlog が新しい順に付け直す。
+- **起動の順**: ingest が `[scorer] spool_dir` を読んで `state/score-spool/` を作ってから
+  `docker compose up -d scorer`（bind の元が無いと Compose が起動しない）。
+- **指標**: 監視網の `ARGUS_SCORER_METRICS_IP:9092`（`argus_scorer_up`、`_heartbeat_timestamp_seconds`（ループの
+  一巡の始まり。OpenSearch の失敗中や止まっている間も進む）、`_lag_seconds{lane}`、`_posts_total{lane,result}`、
+  `_paused{reason}`、`_coverage_ratio{model}`（10 分ごと）、`_flood_cap_total{lane}`、`_spool_pending_bytes`）。
+  healthcheck は `up 1` と 15 分以内の heartbeat を見る。推論が 5 分返らないワーカーがあるとプロセスが
+  終わり、Compose が起動し直す。アラートは `deploy/alloy/scorer-alerts.yaml`。
+- **限り**: Laya が読むのは本文の先頭の約 190 トークンまで（256 から質問と JSON の包みを除いた分）。その後ろだけに
+  ある宣伝は点に表れない（しきい値は G1 で決める）。
+- **state.json が壊れたとき**: 採点係は起動せず再起動を繰り返す（`cannot read the scorer state.json`）。
+  `docker compose stop scorer` のあと volume `scorer-state` の `state.json` を消して起動する。新着のカーソルは
+  今の `max_seq` から、spool の番号は時計と残っているファイルから決め直す（取りこぼしは backlog が拾う）。
+  volume そのものは消さない。
+- **索引にだけ点が無い投稿**: ストアに同じ版の点があると採点係の付け直しは `skipped_same` で何も変えない。
+  mirror が諦めた文書（`rejected`）は `mirror --reconcile` か作り直しで点ごと戻る。
+- **合成ベンチ（ゲート G3）**: 採点係を止めて
+  `docker compose run --rm -T --no-deps scorer scorer --bench 2>/dev/null | jq -s last`（既定は 400 件、W2 と W4。
+  ログの行が先に出るので最後の値が結果）。投稿は読まず、
+  決まった語彙から kind 1 の長さの分布で作る。Laya fp32・int8（判定の反転の数）と ruri の速さを JSON で出す。
+  採点係の CPU とメモリの上限の中で走る。
+- **ruri（意味検索）**: `[scorer.ruri] enabled = true` で、投稿（上の kind）とプロフィール
+  （kind 0）にも 512 次元のベクトルを付ける（掃除した本文が空なら付けない）。新着レーンは Laya と ruri を
+  同じ一巡で、backlog は投稿を一巡してからプロフィールを一巡する。索引の mapping が 6 より前の間は
+  ruri を使わず（`argus_scorer_ruri_active 0`、60 秒ごとに見直す）、作り直しの alias の切り替えの後に始める。
+  過去分（backlog）を流すかは別に決める（速さは上の計測で確かめる。ruri は Laya より
+  何倍も速く、両方を一度に流すと Laya が律速）。
+- **戻す**: `docker compose stop scorer`、spool が空になる（`argus_ingest_score_spool_pending_bytes 0`）のを
+  待ってから、イメージを採点係の無い版に戻す。`[scorer]` の採点係のキーは、`spool_dir` を読む版なら読まずに受け付ける。
+  意味検索の無い版の採点係は `[scorer.ruri] enabled = true` で起動しないので、その版に戻すときは `false` にする。
 
 ## 6. 検査・書き出し・復元
 
@@ -761,8 +826,8 @@ events.redb に戻る。
 失われているので、backfill と kind 5 の取り直しで埋め、mirror の突き合わせ（[§6.7](#67-opensearch-の索引を作り直す)）で
 索引を合わせる。
 
-**Unicode の表の更新。** `unicode-normalization`・`unicode-segmentation`・`unicode-script` の固定版と
-`rust-toolchain.toml` の Rust が正規化・分割・引用の畳み込みを決める。どれかを上げて `argus-text` の
+**Unicode の表の更新。** `unicode-normalization`・`unicode-script` の固定版と
+`rust-toolchain.toml` の Rust が正規化と文字種の判定を決める。どれかを上げて `argus-text` の
 `unicode_tables_are_pinned` が落ちたら、OpenSearch の mapping の版を上げて索引を作り直す
 （[§6.7](#67-opensearch-の索引を作り直す)）。
 
@@ -771,13 +836,54 @@ events.redb に戻る。
 **自動。** 次の場合、ingest の mirror は操作なしで次の版の索引（`argus-events-v<N>`）を作る:
 ストアが入れ替わった（`store_id` の変化）、過去に戻った、mapping の版が変わった。開始は
 `mirror: rebuild <理由> into <索引名>`、完了は `mirror: alias swapped to <索引名>`。追いつくまで別名
-`argus-events` は古い索引を指し、付け替えた後に古い索引を消す。途中で止めても続きから。
+`argus-events` は古い索引を指す。途中で止めても続きから。作り直しの間は `argus_mirror_rebuilding` が 1。
 
-その間の影響: 検索は古い索引の内容で答える（新しい投稿が出ない。ストアが入れ替わった場合は結果が
-大きく欠けうる）。新しい順の REQ は古い索引の遅れが `mirror_lag_limit_seq` 以内の間は live で続き、超えると一度きりで答えて
-`live updates unavailable: search index behind` で閉じる（ストアが入れ替わった場合はすぐ）。`ArgusMirrorLag` が鳴る。
-ディスクには新旧 2 つの索引が載る。復元や mapping の版が変わるリリースは事前に分かるので、利用の少ない
-時間帯に行う。書き込みの速さは [§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) と同じ指定が効く。
+その間の影響: mapping の版が変わったときと手で頼んだときは、mirror が古い索引にも確定を写し続けるので、
+検索も live も止まらず、新しい投稿・削除・期限切れもふだんどおり反映される（古い mapping に無い欄は、
+古い索引へは送らない）。採点係も古い索引を見て動き続け、付いた点数とベクトルは両方の索引に入る。
+既にある点数とベクトルは events.redb から写すので、計算し直さない。
+ストアが入れ替わった・過去に戻ったときは古い索引の続きを書けないので、付け替えまで検索は古い内容で答え
+（結果が大きく欠けうる）、新しい順の REQ は `live updates unavailable: search index behind` で閉じ、
+`ArgusMirrorLag` が鳴る。
+ディスクには新旧 2 つの索引が載る（作り直しの間のマージの分も見込む）。検索と CPU・ディスクを分け合うので、
+分かっている作り直しは利用の少ない時間帯に行う。書き込みの速さは [§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) と同じ指定が効く。
+
+かかる時間の目安（mapping 7、ヒープ 1 GiB、700〜2,000 件/秒に制限）は 100 万件あたり 15〜20 分。途中で止めて
+続きから流したときは、付け替えの前に ID の突き合わせが入る（100 万件あたり 30 秒ほど）。この速さでも OpenSearch の親の
+breaker が短く作動することがある。mirror は送り直すので文書は失われないが、その瞬間に当たった serve の要求
+（bot の一覧の読み直しなど）が 1 回失敗することがあり、次の回で直る。
+
+**付け替えた後の古い索引。** 写し続けていた古い索引は、戻せるように付け替えの時点のまま残す（1 つだけ。
+検索にも新しい投稿の書き込みにも使わない。消えた投稿だけは、残した索引からも同じときに消す）。問題が無いと分かったら消す。次の作り直しの始まりにも消える。
+
+```sh
+docker compose exec ingest argus mirror --drop-previous   # 残した古い索引を消す（ディスクが空く）
+```
+
+作り直しの間に頼んだ `--drop-previous` は、付け替えのときに捨てる（ログに出る）。もう一度頼む。
+
+古い索引に書けない（壊れた、など）ときは、写すのを試し続けながら作り直しを進め、できたら付け替える
+（警告 `cannot follow the searched index during the rebuild`）。その間、検索は古い内容のまま。
+
+**前の索引へ戻す・作り直しをやめる。** ingest を止め、`--rollback` をしてから、戻す版（同じ版でもよい）の ingest を
+起動する。
+
+- 付け替えの後: 付け替えの後に消えた投稿を残した索引からも消し、それから別名を戻す（消した投稿は検索に戻らない）。
+  起動した mirror は付け替えの時点の位置から続きを写し（数秒〜数分）、使わなくなった新しい索引を消す。追いつくまで、
+  付け替えの後の投稿は検索に出ない。`gone_retention_days` より前の付け替えなら、どちらも ID の突き合わせになり長くかかる。
+- 付け替えの前: 作りかけの索引・その位置・作り直しの要求を消す（`the rebuild is given up`）。検索はそのまま。
+  作り直しがまだ始まっていなければ、前から残してある索引は消さない（もう一度実行すると、そこへ戻る）。
+  前の版の ingest を起動する前に必ず行う: mapping の版が同じだと、前の版は作りかけの続きを、
+  検索中の索引に新しい投稿を写さずに進め、付け替えると古い索引を消してしまう。
+
+```sh
+docker compose stop -t 60 ingest
+docker compose run --rm --no-deps ingest mirror --rollback   # 今の版で。残した索引も作り直しも無ければ何も変えずに失敗する
+# mapping の版が変わるリリースを戻すなら、ここで .env の ARGUS_IMAGE（と serve）を前の版にする
+docker compose up -d --no-deps ingest
+```
+
+mapping の版が変わるリリースを `--rollback` の後もそのまま起動すると、索引の版が違うのでまた作り直す。
 
 **手で。** 件数が合わない、バックアップから Argus の状態を復元した、などのとき。
 
@@ -791,7 +897,7 @@ ingest が止まっているときは `exec` の代わりに `docker compose run
 （`--reconcile`）。動いている ingest の横で `run` を使うと、監視用ネットワークの固定アドレスがぶつかって
 コンテナが起動しない。
 
-どちらも `state/` に要求のファイル（`mirror-rebuild`・`mirror-reconcile`）を置くだけで、ingest が動いていれば
+`--rebuild`・`--reconcile`・`--drop-previous` は `state/` に要求のファイル（`mirror-rebuild`・`mirror-reconcile`・`mirror-drop-previous`）を置くだけで、ingest が動いていれば
 mirror の次の一歩で、止まっていれば次の起動で行い、終わるとファイルを消す（`mirror request done`）。
 作り直しは途中で止めても続きから。突き合わせは両方向の差を消して `ids reconciled missing=<件数> extra=<件数>`
 を出す。終わったら [§3.6](#36-opensearch-を起動して索引を作るingest-の中の-mirror) の件数の確認をする。
@@ -803,7 +909,7 @@ mirror の次の一歩で、止まっていれば次の起動で行い、終わ�
 ```sh
 docker compose --profile search rm -sf opensearch
 docker volume ls --filter name=opensearch-data          # 実際の名前を確かめる
-docker volume rm <project>_opensearch-data
+docker volume rm <project>_opensearch-data              # アカウントは次の起動で opensearch-secrets/ から作られる
 docker compose --profile search up -d opensearch
 ```
 
@@ -902,14 +1008,166 @@ ingest と同じネットワーク・名前解決・認証の条件で、設定�
   起動ですべてのソースの月次の照合が期日になり、次の夜間枠から最初から始める（進行中の月次の進み具合と、
   承認待ちの月次の窓は捨てる）。`state/reconcile-approvals/` に承認が残っている間は使わない。
 
-### 7.5 受信の上限とリレーのイベントの大きさ
+### 7.5 消去要求（NIP-62）
+
+「消去要求」（kind 62）は、公開鍵の持ち主が、自分のそれまでのイベントをすべて消すように頼むもの。Argus は次のどれかを
+`relay` タグで名指しした要求に従う: `ALL_RELAYS`、Argus 自身（`[vanish] own_urls`）、取り込み元のリレー
+（`[[sources]]` の URL と `[vanish] source_urls`）。URL は大文字小文字・`ws`/`wss`・既定のポート・末尾の `/` の違いを
+無視して比べる。取り込み元を後から足せば、そのリレーを名指しした過去の要求にも、次の起動から従う。
+
+**何が消えるか。** その公開鍵の、要求の `created_at` までのイベント全部（投稿、プロフィール、フォローの一覧、削除依頼）。
+events.redb（原本・点数・ベクトル）、検索の索引、作り直しで残した古い索引から消える（古い索引は検索に使わない。付け替えの直後に ingest が落ちたときと、ログに
+`mirror_kept_index_not_cleaned` が出たとき（古い索引が壊れていて書けない）は、そこに残る。
+`argus mirror --drop-previous` で索引ごと消える）。公開鍵と時刻を `meta.redb` に
+覚えるので、ほかの取り込み元・照合・backfill・再起動・復元のどれからも戻らない。その公開鍵を含む墓標と置き換えの
+記録も消す（1 時間に 1 回まで、まとめて。要求の直前 15 分の削除依頼の墓標だけは、対象の時刻が要求より後かもしれないので残す）。要求より後の新しい投稿はふつうに入る。要求への削除依頼（kind 5）は効かない。
+要求そのものは保存しない。
+
+**どう読むか。** ingest が取り込み元ごとに、起動時と 1 日 1 回は全件、その間は 5 分ごとに新しい 1 ページを、別の短い接続で
+読む。だから過去の要求のための backfill は要らず、復元で失われた記録も次の読み取りで戻る。リレーが読めない形で返した要求は
+飛ばし、件数を `vanish_requests_unreadable` に出す。`argus_ingest_vanish_last_read_timestamp_seconds` は起動の時刻から始まり、
+全件を読み終えるたびに進む。進まなければ警報 `ArgusVanishRequestsUnread` が出る。
+
+**初めて有効にする。** 消したものは戻せないので、必ず 2 段階で行う。
+
+1. `argus.toml` に `[vanish]` を足し、`mode = "dry_run"` と URL を書いて ingest を作り直す。何も記録せず、何も消さない。
+
+   ```sh
+   docker compose logs --since 10m ingest | grep '"phase":"vanish_dry_run"' | tail -1
+   curl -fsS http://<ARGUS_INGEST_METRICS_IP>:9091/metrics | grep '^argus_ingest_vanish_'
+   ```
+
+   出るのは件数だけ: 要求の数（`requests_all_relays`・`requests_own`・`requests_source`、従わない
+   `requests_other`、署名などが不正な `requests_rejected`）、従う公開鍵の数（`authors_honoured`）、消えるイベントの数
+   （`events`）、1 つの公開鍵で最も多い数（`largest_author_events`）。
+2. 数が見込みどおりだと確かめ、events.redb の写し（[§6.6](#66-eventsredb-を失ったとき)）が新しいことを見てから、
+   `mode = "apply"` にして ingest を作り直す。`vanish_recorded` の後、保守が 1,000 件ずつ消す（`vanish_removed`、
+   `argus_ingest_vanish_removed_total`）。終わったら `argus_mirror_lag_seconds` が 0 に戻ることを見る。
+
+`mode` を `off` や `dry_run` に戻しても、それまでに従った要求は効いたままになる。`apply` で一度でも記録した後は、
+この機能より前の版へ戻せない（その版はジャーナルの記録を読めず、消した人のイベントをまた取り込む）。
+
+**どこに、いつまで残るか。**
+
+| 場所 | 残るもの | いつまで |
+| --- | --- | --- |
+| 検索（serve の答え） | なし | mirror が写した時点（ふつう数秒）。開いている `following:` の購読は、終わるまで元の一覧を使う |
+| OpenSearch のファイル | 消した文書の中身（検索では読めない） | 背景のマージで書き直されるまで。期限は無い |
+| events.redb の空いたページ | 同上 | 次に使われるまで |
+| events.redb の写しとジャーナルの保管 | 消す前のイベント | 消した後の写しが 2 つ取れるまで（ふつう 2 日）。その写しから戻すと、保管と `meta.redb` の記録が消し直す |
+| 日次の書き出し | 公開鍵と ID（本文は無い） | 7 日と 4 週。消した公開鍵と時刻の記録は、戻らないようにするため残り続ける |
+| 手で取った写し | 消す前のイベント | 自動では消えない。消すか、残す判断を記録する |
+| 取り込み元のリレーと、ほかのリレー | Argus の外 | それぞれの判断 |
+
+### 7.6 反応の数
+
+`likes:`・`reposts:`・`zaps:`・`replies:` と `sort:top`・`sort:hot` のために、ingest が反応を数える
+（`[reactions]`、既定は無効）。無効の間、serve はこれらを 422 `unsupported_operator` で断り（0 件とは答えない）、WebUI も出さない。
+serve は同じ `argus.toml` の節を起動の時に読む。だから**先に ingest だけを作り直し**、過去を数え終えてから
+（下の `argus_ingest_reactions_past_unread` が 0、`argus_ingest_reactions_due` がほぼ 0）serve を作り直す。
+
+**始める。** 鍵を 1 度だけ作り、`argus.toml` に節を足して ingest を作り直す。鍵は画面にもログにも出さない。
+
+```sh
+# root で。23101 は ingest のグループ
+(umask 077; openssl rand -hex 32 > policy/reactions.key)
+chown root:23101 policy/reactions.key && chmod 0640 policy/reactions.key
+```
+
+```toml
+[reactions]
+enabled = true
+secret_file = "/etc/argus-policy/reactions.key"
+```
+
+**鍵。** 表にあるのは、反応した人と反応の ID の鍵付きハッシュ、種類、対象の投稿、日付（時刻は捨てる）。鍵が無ければ、
+ハッシュから公開鍵は求められない。ただし反応そのものはリレーで公開されているので、完全には隠せない。**events.redb の写しと `journal-archive/` は、誰が反応したかが
+分かるものとして扱う**: 同じ投稿への公開の反応と突き合わせれば、ハッシュが誰のものか分かり、ジャーナルには取り消し
+（kind 5）や消去要求の公開鍵とハッシュが並んで入る。配る前に消すか、渡さない。鍵は `state/` と
+バックアップ用ボリュームに置かず（設定が拒否する）、写しも同じ場所に置かない。失くしたり漏れたりしたら新しい鍵を作って
+ingest を作り直す。起動のときに表を空にし、下の順で初めから数え直す（過去を読み終えるまで段は一つも
+変わらず、返信・取り消し・消去要求の分も古いまま残る）。
+
+**過去の反応をどう読むか。** 有効にすると次の順で進む。どこで止めても続きから始まる。
+
+| 段階 | 負荷 | 長さの目安 |
+| --- | --- | --- |
+| 過去の反応を新しい順に読む | 取り込み元に 1 秒 1 回、500 件（およそ 400 KB）の REQ 1 本。ほかの照合と同じ `requests_per_second` に従い、2 回/秒ならその半分を使う | 100 万件に 35 分。全部で何件かは読むまで分からない |
+| 保存済みの投稿から返信を数える（同時に進む） | events.redb を 1 秒 5,000 件読み、返信の行とジャーナルの記録を 1 秒 1 つ書く | 100 万件で 3〜4 分 |
+| 段を付けて書き直す（すべての取り込み元の過去を読み終えてから） | OpenSearch に最大で 1 秒 `documents_per_second` 件（既定 50） | 100 万件で 6 時間ほど |
+
+長さは設計の時の見積もりで、測ったものではない。その後は届いた反応だけを数え、書き直しはそのうち段を超えた分だけ。
+作り直しと違い、書き直しはふつうの更新として流れる。OpenSearch の親ブレーカーが作動したり（`argus_mirror_bulk_errors_total`
+が増える）`argus_mirror_lag_seconds` が残るなら、`documents_per_second` を下げて ingest を作り直す（読んだ反応は失われない）。
+索引の作り直しと同時には始めない。過去を待つのは最初の 1 回だけで、後から取り込み元を足しても、ほかの反応の更新は止まらない。
+
+```sh
+curl -fsS http://<ARGUS_INGEST_METRICS_IP>:9091/metrics | grep '^argus_ingest_reaction'
+```
+
+- `argus_ingest_reactions_past_unread`: 過去を読み終えていない取り込み元の数。0 になると段を付け始める。
+- `argus_ingest_reactions_due`: 見直しを待つ投稿の数。0 に近づけば追いついた。
+- `argus_ingest_reaction_steps_total`: 段が変わって書き直した投稿の数。
+- `argus_ingest_reactions_total{result}`: 読んだ反応。`counted`（数えた）、`repeated`（数えてある）、`no_post`（投稿が
+  Argus に無い）、`refused`（拒否リスト、消去要求をした人、取り消し済み、自分の投稿への反応）。署名が不正なものと対象の
+  無いものは数えずに捨てる。どれも件数だけで、人や投稿の印は付かない。
+- ログの `reactions_unreadable`: リレーが読めない形で返した反応の数。飛ばして先へ進む。
+
+**止める。** `enabled = false` にして ingest と serve を作り直すと、読むのをやめ、演算子を断る。付けた段は索引に残る。
+止めている間の取り消し・消去要求・拒否リストは、もう一度有効にした時に表へ反映する（それまで表には消した人のハッシュが残る）。
+
+**戻せないこと。** 最初に数えた時に events.redb の形式が 3 になり（`argus_ingest_events_schema 3`）、これより前の版は
+開けない。前の版へ戻すには、有効にする前の events.redb の写しから戻す（[§6.6](#66-eventsredb-を失ったとき)）。だから有効に
+するのは、この版で問題が無いと分かってからの別の手順にする。
+
+### 7.7 受信の上限とリレーのイベントの大きさ
 
 `absolute_input_bytes`（既定 512 KiB）は取り込み元のリレーの `maxWebsocketPayloadSize`（か
 `maxEventSize` + フレームの余白）以上にする。小さいと、大きなイベント 1 つが、それを含むすべての窓を
 止める（backfill は `relay control message reached its byte limit`、照合は `ids_limit` で未完了、ライブは
-切断）。上げても索引に入るものは広がらない（`[size_limits]` が `rejected_size` で落とす）。kind 5 には
+切断）。上げても索引に入るものは広がらない（`[size_limits]` が `rejected_size` で落とす）。ただし
+フォローの一覧（kind 3）は `kind3_event_bytes`（既定 1 MiB）まで索引に入るので、kind 3 を取り込むなら
+`absolute_input_bytes` をそれ以上にする（下回ると起動時に `config_kind3_input_short` を警告する。配備の
+`deploy/argus.toml` は 1,310,720）。kind 5 には
 `[size_limits]` を適用せず、`absolute_input_bytes` だけが上限なので、読めた削除はすべて反映する。リレーの
 上限を変えたら見直し、ingest と backfill を作り直す。
+
+### 7.8 フィード（kind 31890）
+
+`feed:` を使えるようにする手順。索引の作り直しは要らない。
+
+1. 新しい版を今の設定のまま配備する（この時点で動きは変わらない）。
+2. 必要なら過去の定義を先に取り込む（[§3.8](#38-過去の投稿を取り込むbackfill) の `--kinds 31890`）。
+3. 取り込み元の `kinds` に 31890 を足して ingest を作り直す。月次の照合の周回は最初からやり直しになる（`monthly_checkpoint_invalid`）。
+   承認を待っている大きな消去は、周回の中でもう一度見つかる。
+4. `[serve] feeds = true` にして serve を作り直す。`public_origin` が無いと起動しない。NIP-11 の `limitation.feeds` が `true` になり、画面に「フィード」が出る。
+
+止めるには `feeds = false` に戻して serve を作り直す。開いている購読は切れ、`feed:` は 422 になる。取り込みはそのままでよい。
+
+**この機能より前の版へ戻すとき。** 前の版は kind 31890 を知らないので、ingest を止め、設定から 31890 と `feeds` を外し、索引から
+kind 31890 の文書を消してから戻す（残すと COUNT と件数の推移に数えられ、検索が当たると 1 件短いページになる）。フィードを含む
+ジャーナルや保管の記録を前の版で読み直すことはできない。
+
+**望ましくないフィード。** 取り込み元のリレーで消すと、照合でここからも消える。作者ごと断るなら拒否リスト（[§7.1](#71-拒否リスト)）。
+フィードは名前や説明を探した人と、リンクを開いた人にしか見えず、新着の一覧は無い。
+
+### 7.9 人のリスト（kind 30000・39089）
+
+`in:` と、フィードの `list` を使えるようにする手順。索引の作り直しは要らない。順序は [§7.8](#78-フィードkind-31890) と同じ理由でこうなる。
+
+1. 新しい版を今の設定のまま serve と scorer に配備する（前の版は新しい kind と `lists` を含む `argus.toml` を読めない）。
+2. 取り込み元の `kinds` に 30000 と 39089 を足し、ingest を新しい版で作り直す。月次の照合の周回は最初からやり直しになる。
+3. 前からあるリストを取り込む（[§3.8](#38-過去の投稿を取り込むbackfill)）。古いリストも使われるので `--since 0 --kinds 30000,39089` とする。
+4. `[serve] lists = true` にして serve を作り直す。NIP-11 の `limitation.lists` が `true` になる。
+
+3 の前に 4 をすると、まだ取り込んでいないリストは 422 `list_not_found` になる。リストは検索の結果に出ず、文書は番地（`d`）だけを索引に持つ。
+`[size_limits]` を超える版（タグ 2,000 個、`content_bytes`、`event_bytes`）は取り込まない。前の版があればそれを使い続け、無ければ `list_not_found` になる。
+
+止めるには `lists = false` に戻して serve を作り直す。`in:` もリストを使うフィードも 422 `unsupported_operator` になる。
+
+**この機能より前の版へ戻すとき。** 設定から 30000・39089 と `lists` を外し、ingest を戻し、索引から 2 つの kind の文書を消してから、serve と
+scorer を戻す（残すと COUNT と `from:` に数えられる）。リストを含むジャーナルや保管の記録を前の版で読み直すことはできない。もう一度進めるときは
+backfill ではなく `argus mirror --reconcile` で索引を埋める（store はリストを持ったまま）。
 
 ## 8. 監視
 
@@ -932,7 +1190,7 @@ scrape が失敗し（`up == 0`）、動いていても書けなくなれば `ar
 
 | ファイル | 主なアラート |
 | --- | --- |
-| `alerts.yaml` | 取り込み（`ArgusIngestStopped`、`ArgusLastEventOld`、`ArgusHourlyReconcileOverdue`、`ArgusIngestSafeMode`、`ArgusRemovalDeferred`）、serve（`ArgusSearchUnavailable`、`ArgusLiveDeliveryParked`、`ArgusLiveDeliveryInterrupted`、`ArgusInitialWorkerUnhealthy`、`ArgusSubscriptionCapacityFull`・`Rejected`）、公開の経路の Traefik の指標（`ArgusPublic5xx`、`ArgusSearchP95`）、検査と書き出し、events.redb の写しとジャーナルの保管（`ArgusEventsCopyStale`、`ArgusJournalArchiveLarge`。§6） |
+| `alerts.yaml` | 取り込み（`ArgusVanishRequestsUnread`、`ArgusIngestStopped`、`ArgusLastEventOld`、`ArgusHourlyReconcileOverdue`、`ArgusIngestSafeMode`、`ArgusRemovalDeferred`）、serve（`ArgusSearchUnavailable`、`ArgusLiveDeliveryParked`、`ArgusLiveDeliveryInterrupted`、`ArgusInitialWorkerUnhealthy`、`ArgusSubscriptionCapacityFull`・`Rejected`）、公開の経路の Traefik の指標（`ArgusPublic5xx`、`ArgusSearchP95`）、検査と書き出し、events.redb の写しとジャーナルの保管（`ArgusEventsCopyStale`、`ArgusJournalArchiveLarge`。§6） |
 | `opensearch-alerts.yaml` | `ArgusOpenSearchDown`、`ArgusMirrorDown`、`ArgusMirrorLag`、`ArgusMirrorRejected`、`ArgusMirrorBulkErrors`、`ArgusSearchBackendErrors`、`ArgusSearchIndexBehind` |
 | `public-alerts.yaml` | 外からの合成監視（`public-probe.alloy`）: `ArgusPublicNip11Unavailable`、`ArgusPublicSearchUnavailable`、`ArgusPublicLive*` など |
 
@@ -949,7 +1207,7 @@ scrape が失敗し（`up == 0`）、動いていても書けなくなれば `ar
 RELAY_DEVICE=<デバイス名> BASELINE_AWAIT_MS=<平常時の待ち時間の中央値> \
   OPENSEARCH_CONTAINER=$(docker compose --profile search ps -q opensearch) \
   nohup ./opensearch/watch.sh >> watch.log &
-docker compose --profile search exec opensearch curl -s \
+docker compose --profile search exec opensearch curl -s -K /run/secrets/admin.curlrc \
   'http://127.0.0.1:9200/_nodes/stats/jvm,breaker?filter_path=nodes.*.jvm.mem.heap_used_percent,nodes.*.jvm.gc.collectors.old,nodes.*.breakers.parent.tripped'
 ```
 
@@ -959,7 +1217,8 @@ docker compose --profile search exec opensearch curl -s \
 | iowait | 40% 超が 10 分 |
 | 他のサービスの読み出しの待ち時間 | 平常時の中央値の 2 倍超が 10 分 |
 | OpenSearch のヒープ・GC | 85% 超が続く、old GC が増え続ける、breaker が作動 |
-| OpenSearch のメモリ | 上限に張り付く、OOM（`OutOfMemoryError`） |
+| OpenSearch のメモリ | anon（`argus_opensearch_memory_anon_bytes`）が 2.5 GiB 超、OOM（`OutOfMemoryError`）。上限に近いだけならページキャッシュで正常 |
+| 意味検索 | p95 が 300 ms 超（`argus_serve_semantic_embed_seconds` は問いの埋め込みだけ）、503 `semantic_busy` が続く |
 | mirror の遅れ | `argus_mirror_lag_seconds` が 60 秒超 |
 | 検索 | p95 が 300 ms 超、503 |
 
@@ -995,6 +1254,8 @@ OpenSearch の索引で答え続ける。原因（ログの `meta_open_failed` �
   `argus-mirror-state/_doc/state` と alias（§3.6）を見る。
 - 503 `search_unavailable`・`ArgusSearchBackendErrors`: OpenSearch に届かない・遅い。
   `docker compose --profile search ps opensearch`、ヒープと GC（§8.3）、`argus_serve_os_errors_total{kind}`。
+  OpenSearch が healthy なのに 401 や 403 で断られるなら、パスワードを替えた後に起動し直していないか、`apply` が要る
+  （[§11.3](#113-変える)）。
 - 新しい順の REQ が `live updates unavailable: search index behind` で閉じる（`ArgusSearchIndexBehind`・`ArgusMirrorLag`）: ingest の mirror が
   遅れている・止まっている（ingest が止まっていれば、起動して追いつくまで）。`argus_mirror_lag_seconds`、
   `argus_mirror_restarts_total`、ingest のログの `mirror_*`、作り直し中でないか（§6.7）。
@@ -1002,8 +1263,6 @@ OpenSearch の索引で答え続ける。原因（ログの `meta_open_failed` �
   あり、その文書は検索に出ない。`docker compose logs ingest` の `document skipped`
   （ID と理由）を確かめる。指標は ingest を起動し直すと 0 に戻るが、文書が受け付けられたわけでは
   ない。
-- serve は旧方式の `tantivy` では動かない。過去の切り替えの記録は
-  [history/runbook-opensearch.md](history/runbook-opensearch.md)。
 
 ### 9.4 起動時の kind 5 の履歴が進まない
 
@@ -1063,3 +1322,268 @@ OpenSearch の索引で答え続ける。原因（ログの `meta_open_failed` �
 - `error: relay message too large`: 背後のリレーの最大のメッセージが `upstream_max_message_length` より
   大きい。設定を合わせる。
 - 検索は入口の状態に影響されない。
+
+## 10. OpenSearch Dashboards（運用者だけ）
+
+索引の件数を眺めるための、運用者の私用の画面。Dashboards 自身の OpenID Connect ログインで、提供者の 1 つのグループだけを
+通す。何ができるかは OpenSearch の権限（[§11](#11-opensearch-のアカウント)）が決める。Compose のプロファイル `dashboards` に
+あり、ほかのサービスは再起動せずに足せて、消しても影響しない。
+
+```text
+ブラウザ ─ Traefik ─ dashboards（ログイン）─ dashboards-gate（関門）─ opensearch（トークンと権限を確かめる）
+                        └─ OpenID の提供者
+```
+
+### 10.1 守ること
+
+**権限。** 要求はどれも、ログインした人の ID トークンのまま OpenSearch まで届く。OpenSearch が毎回、署名、発行者、宛先、期限と
+グループを確かめ、グループにはロール `argus_dashboards_user` だけを与える。events の検索と、保存オブジェクト
+（`.argus-dashboards`）の読み書きができ、events の書き込み・削除、設定の変更、アカウントの管理はできない。
+
+**関門**（`deploy/dashboards/rules.mjs`）は重い検索を止めるためのもので、権限は持たない。OpenSearch には利用者ごとの検索の
+上限が無く、短い正規表現 1 つでもヒープを使い切って落ちうるので、**許したものだけ**を組み立て直して送る。Dev Tools も
+同じ関門を通る。
+
+| 対象 | できること |
+| --- | --- |
+| events の alias（`argus-events`） | `_search` と項目の一覧だけ。索引を作り直しても alias についていく |
+| `.argus-dashboards`（保存オブジェクトの索引） | 読み書き。索引の削除、設定の変更、events を指す alias は断る |
+| それ以外の索引と、クラスタの設定、アカウントの管理 | 断る（版、health、自分のアカウントの読み取りだけ） |
+
+events の検索には次を必ず付ける。クラスタ全体の設定は変えていないので、ingest・serve・scorer には影響しない。
+
+- `created_at` の範囲（無ければ 400、最長 400 日）。画面の既定は直近 24 時間、自動更新は止めてある。
+- 同時に 1 つ（ほかは待つ）、`timeout` 10 秒、12 秒で取り消し。ブラウザを閉じると実行中の検索も取り消す。
+- 文書は 500 件、集計は 12 個・3 段、見積もりのバケットは全部で 5,000 個まで（異なり数と百分位は 1 つを 20 個と数える）。
+  `bot` は 1 つの検索に 4 回まで。メモリを決める指定（百分位の精度など）は受け付けない。
+- 正規表現とワイルドカードは 200 文字（正規表現を含む Lucene の検索は全体で）、1 つの検索に 100 個（対象の項目の数を
+  掛ける）まで。正規表現では `{ } & ~ < > "` を使えず、`+` は 4 個まで。
+- 人のリスト（kind 3・30000・39089）と期限切れの投稿を除く（公開の検索と同じ）。`sources` や `judge` は返さない。
+- `pubkey` と `id` では集計も並べ替えもできず、集計の中のフィルタにも使えない（人の順位を作らない。ヒープも守る）。
+
+関門はほかに、OpenSearch 3.10 の設定では書けない 2 つを断る。メールアドレスが未確認の人と、ロールの無い人（空の画面を
+見せずに 401 で終える）。パスワードは Dashboards 自身と非常用（§10.4）のアカウントのものだけを通す。
+
+索引に無いものを 2 つ補う。`created_at` は秒の整数なので日時として見せ、`bot` はプロフィールで bot と名乗る投稿者
+（検索の `is:bot` と同じ。10 分ごとに読み直す）を `bot:true`・`bot:false` で絞れるようにする。
+使えない画面: スクリプトを使うもの（Visual Builder（TSVB）、scripted field、Vega の中のスクリプト）、Discover の前後の投稿の
+表示（surrounding documents）、Lucene 構文での `created_at` と `bot`（DQL かフィルタなら使える）と、項目名でない語の後の `:`。
+断った理由は画面に出る。新しい項目を索引に足したら `rules.mjs` の `FIELDS` にも足す（足すまで画面に出ないだけ）。
+
+**ログイン。**
+
+- セッションは ID トークンの期限（提供者の既定で 1 時間）で切れ、提供者に聞き直す。提供者にログインしたままなら操作は要らない。
+  **グループから外した人と、写し取られたクッキーは、最長でその期限まで使える**。すぐ全員を切る方法は §10.3。
+- ログインの要求には PKCE も nonce も無い（Dashboards 3.10 が対応していない）。コードの引き換えにはクライアントの秘密が要り、
+  `state` が始めたブラウザに結び付け、戻り先は固定。提供者の側では **PKCE を必須にしない**（必須にすると誰も入れない）。
+- ブラウザから来た `Authorization` は Traefik が消す。Dashboards はそれでもセッションを開くため。
+- ログインしていない人に答えるのは、ログインのページと、その部品（`/bootstrap.js`、翻訳、アイコン）、`/api/authtype` だけ。
+- OpenSearch は提供者に接続しない。署名の鍵は `jwks.json` として渡しておく（鍵が変わったら §10.3）。
+- Dashboards、関門、経路のログに URL、検索、名前、コードを出さない。OpenSearch の監査ログも切ってある（検索と名前が残るため）。
+
+### 10.2 足す
+
+先に [§11](#11-opensearch-のアカウント) のアカウントが要る。`.env` に `ARGUS_DASHBOARDS_HOST`・`ARGUS_DASHBOARDS_OIDC_ISSUER`・
+`ARGUS_DASHBOARDS_OIDC_CLIENT_ID`・`ARGUS_DASHBOARDS_ALLOWED_GROUP` を書く（[設定ガイド §4.6](configuration.md#46-opensearch-dashboards)）。
+
+提供者のクライアント:
+
+| 項目 | 値 |
+| --- | --- |
+| 種類 | confidential（クライアントの秘密を持つ。public ではない） |
+| PKCE | **必須にしない** |
+| 戻り先（redirect URI） | `https://<ホスト名>/auth/openid/login` だけ |
+| ログアウト後の戻り先 | `https://<ホスト名>` |
+| 使える人 | 上と同じグループ 1 つだけ |
+| スコープ | `openid`・`profile`・`email`・`groups` |
+| ID トークンの署名 | RS256 |
+
+```sh
+# クライアントの秘密と、提供者の公開鍵。貼り付けた文字は画面に出ない。
+sudo bash -euc '
+  umask 077
+  cd opensearch-secrets
+  read -rsp "client secret: " secret && echo
+  [ -n "$secret" ]
+  printf %s "$secret" >client-secret' &&
+  issuer=$(sed -n 's/^ARGUS_DASHBOARDS_OIDC_ISSUER=//p' .env) &&
+  keys=$(curl -fsS "$(curl -fsS "$issuer/.well-known/openid-configuration" | jq -er .jwks_uri)") &&
+  printf %s "$keys" | jq -e '.keys | length > 0' >/dev/null &&
+  printf %s "$keys" | sudo tee opensearch-secrets/jwks.json >/dev/null &&
+  docker compose run --rm --no-deps opensearch-accounts apply    # applied。動いている OpenSearch に伝える（再起動は要らない）
+
+# リバースプロキシとの間のネットワーク（internal）。Traefik を固定アドレス 10.88.7.2 でつなぐ。
+docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated \
+  --subnet 10.88.7.0/29 argus_dashboards
+
+docker compose --profile dashboards build dashboards
+docker compose --profile dashboards up -d --no-deps dashboards-gate dashboards      # ここで外から見えるようになる
+docker compose --profile dashboards ps          # 2 つとも healthy、公開ポートは無い
+```
+
+ログインしていない状態で `https://<ホスト名>/` が提供者のログインへ移り、`/api/status` が 401 になることを確かめてから入る。
+画面の Saved objects から `deploy/dashboards/saved-objects.ndjson` を取り込むと、最初の画面「投稿の概要」（推移、種類、言語、
+画像・動画、bot、クライアント、ハッシュタグ）ができる。取り込み直すと、同じ ID の保存オブジェクトを上書きする。自分で
+変えるときは複製してから。終わるときは画面の右上から出る（提供者のセッションも終わる。提供者がログアウトの確認を出すことがある）。
+
+- **経路**: Traefik の label は `compose.yaml` にある（アクセスログとトレースは切る）。`Authorization` を消す middleware を外さない。
+- **外への通信**: 外へ出られるのは Dashboards だけ（提供者に届くため）。同梱のプラグインはログイン以外をすべて外し、
+  地図と Vega の外部 URL を切ってある。OpenSearch には直接届かず、関門だけに届く。
+
+### 10.3 更新と確認
+
+- 関門が断った要求は、状態の番号と相手（events、saved objects、other）だけを `docker compose logs dashboards-gate` に出す。
+  理由は画面と応答にだけ出る。
+- **提供者が署名の鍵を替えたとき**: ログインが 401 で終わるようになる（公開の検索には影響しない）。§10.2 の `jwks.json` を
+  取り直して `opensearch-accounts apply`（§10.2 の `issuer=` から `apply` まで）。提供者の鍵を替える予定があれば、替える前に新旧の両方を含む `jwks.json` を入れておけば止まらない。
+  見張りは無い: healthcheck もアラートも気づかず、次にログインする運用者が気づく。
+- **グループ、発行者、クライアント ID を変えるとき**: `.env` を直し、発行者を変えたなら `jwks.json` も
+  取り直して `opensearch-accounts apply`、`docker compose --profile
+  dashboards up -d --no-deps dashboards`。3 つとも空にして `apply` すると、OpenSearch はどのトークンも受け取らない。
+- **クライアントの秘密を変えるとき**: `client-secret` を置き換えて `opensearch-accounts prepare`、`docker compose restart dashboards`。
+- **すぐ全員を切るとき**: `docker compose --profile dashboards stop dashboards`。クッキーの鍵を作り直すには
+  `opensearch-secrets/cookie-password` を消し、`opensearch-accounts prepare`、`docker compose start dashboards`。
+- OpenSearch を更新するときは `deploy/dashboards/Dockerfile` も同じ minor にそろえる（Dashboards は、自分より
+  古い minor と、別の major の OpenSearch に接続しない）。更新後の最初の起動で保存オブジェクトを
+  `.argus-dashboards_2` のような新しい索引へ移し、古い索引は残る。途中で止まって起動しないとき（ログに
+  another instance と出る）は、`dashboards` を止め、alias の付いていない**新しい方の**索引だけを §10.5 の要領で消して起動し直す。
+- `just check-dashboards` が規則の試験、`just check-dashboards-live` が使い捨ての OpenSearch に対する試験
+  （各アカウントが自分の仕事だけをできること、索引が変わらないこと、迂回できないこと、運用者のほかは入れないこと）。
+  `deploy/dashboards/`、`deploy/opensearch/` か compose の `dashboards*`・`opensearch*` を変えたら両方。
+
+### 10.4 入れないとき
+
+| 見えるもの | 意味 |
+| --- | --- |
+| Dashboards が再起動を繰り返す | 提供者の `/.well-known/openid-configuration` に届かない。戻れば自分で起動する |
+| 提供者のページで止まる | 戻り先の誤り、グループの外の人 |
+| ブラウザが「リダイレクトが多すぎる」と出す | 提供者がログインの要求を断っている。クライアントで PKCE が必須になっている、クライアント ID かスコープの誤り |
+| 提供者から戻って 401 | クライアントの秘密の誤り、メールアドレスが未確認、グループの名前の違い、`jwks.json` が古い、時計のずれ |
+| 502 | 関門は動いているが OpenSearch に届かない |
+
+提供者が落ちている間に見たいときは、`dashboards/emergency.yaml` を重ねて関門と Dashboards を起動し直すと、パスワードの画面に替わり（トークンは受け取らない）、
+ホストの 127.0.0.1:5601 だけに出る（リバースプロキシからは外れる）。
+
+```sh
+docker compose -f compose.yaml -f dashboards/emergency.yaml --profile dashboards up -d --no-deps dashboards-gate dashboards
+sudo cat opensearch-secrets/emergency           # argus-emergency:<パスワード>
+# 手元で ssh -N -L 5601:127.0.0.1:5601 <ホスト> を開き、http://localhost:5601 を見る。終わったら元に戻す:
+docker compose --profile dashboards up -d --no-deps dashboards-gate dashboards
+docker compose run --rm --no-deps opensearch-accounts rotate emergency
+```
+
+### 10.5 消す
+
+```sh
+docker compose --profile dashboards rm -sf dashboards dashboards-gate
+docker network rm <project>_dashboards-gate <project>_dashboards-sso      # emergency.yaml を使ったなら <project>_dashboards-front も
+docker compose --profile search exec opensearch \
+  curl -s -K /run/secrets/admin.curlrc '127.0.0.1:9200/_cat/indices/.argus-dashboards*?h=index'
+docker compose --profile search exec opensearch \
+  curl -s -K /run/secrets/admin.curlrc -XDELETE '127.0.0.1:9200/.argus-dashboards_1'   # 上に出た名前ごと
+docker image rm argus-dashboards:3.10.0-sso
+# .env の ARGUS_DASHBOARDS_OIDC_ISSUER・_OIDC_CLIENT_ID・_ALLOWED_GROUP を消して:
+docker compose run --rm --no-deps opensearch-accounts apply               # もうトークンを受け取らない
+# Traefik を外してから: docker network rm argus_dashboards。提供者のクライアントと、opensearch-secrets の client-secret と jwks.json も消す。
+```
+
+OpenSearch に作るのは `.argus-dashboards_1`（1 MB 未満）とその alias だけ。索引を消すと、自分で作った画面も消える
+（残すなら先に画面の Saved objects から書き出す）。
+
+## 11. OpenSearch のアカウント
+
+OpenSearch は、アカウントの無い要求に答えない（security プラグイン）。使う側はそれぞれ自分のアカウントを持ち、自分の仕事に
+要ることだけができる（`deploy/opensearch/security/roles.yml`）。
+
+| アカウント | 使うもの | できること | ファイル |
+| --- | --- | --- | --- |
+| `argus-ingest` | ingest（mirror、作り直し、突き合わせ、`argus mirror`） | events の索引と mirror の state の作成、読み書き、削除、alias | `ingest` |
+| `argus-serve` | serve | events の検索、state の読み取り、`argus-live` の読み書き | `serve` |
+| `argus-scorer` | scorer | events の検索、state の読み取り | `scorer` |
+| `argus-monitor` | OpenSearch の healthcheck | クラスタの health | `monitor.curlrc` |
+| `argus-dashboards` | Dashboards 自身 | `.argus-dashboards*` だけ | `dashboards`（`dashboards.yml` の中身になる） |
+| `argus-emergency` | 提供者が落ちている間の運用者（[§10.4](#104-入れないとき)） | グループの人と同じ | `emergency` |
+| `argus-admin` | コンテナの中での運用の操作と `opensearch-accounts` | 全部 | `admin.curlrc` |
+
+- HTTP は平文で、search ネットワークの中だけ。その通信を読める人はパスワードも読めるが、それにはホストの root が要り、
+  root はファイルも読める。証明書を置かないので、期限切れで検索が止まることは無い。ノード間の TLS はプラグインが
+  求めるので、コンテナが起動のたびに自分だけの証明書を作り、loopback だけで待つ。
+- アカウントなしで答えるのは、プラグイン自身の `/_plugins/_security/health` と `whoami`（古い名前の
+  `/_opendistro/_security/` でも同じ）、それに `OPTIONS` だけ（プラグインの作りで、
+  止められない。索引の中身は出ない。search ネットワークの中からだけ届き、関門は通さない）。
+- ID トークンの期限と署名の方式（RS256 だけ）は、関門も確かめる。プラグインは、期限の書かれていないトークンを断らないため。
+- 取り込み、写し、書き出し、検査（redb だけを読むもの）は OpenSearch のアカウントを使わない。
+- アカウントの要らない試験は、同じイメージを `DISABLE_SECURITY_PLUGIN=true` で起動する（`just check-os`、`just e2e`）。
+
+### 11.1 作る
+
+パスワードは `opensearch-accounts` が乱数（256 ビット）で作り、ファイルだけに書く。画面、環境変数、ログには出ない。各ファイルは
+読む 1 つの利用者だけのもの（0400）で、各サービスには自分のものだけをマウントする。
+
+```sh
+sudo install -d -o root -g root -m 0700 opensearch-secrets
+docker compose run --rm --no-deps opensearch-accounts prepare
+sudo sh -c "stat -c '%a %u %n' opensearch-secrets/*"  # どれも 400（client-secret と jwks.json は自分で置くもの）
+```
+
+`prepare` は足りないものだけを作る（何度実行しても、あるパスワードは変わらない）。OpenSearch は**最初の起動でだけ**ファイルを読み、
+自分の索引（`.opendistro_security`）に写す。その後の変更は `apply` で送る。`opensearch-secrets/` は秘密なので、写しを取るなら
+暗号化する。失っても作り直せる（§11.3）。
+
+### 11.2 アカウントの無い版から移る
+
+古い OpenSearch はパスワードを付けた要求にもそのまま答えるので、先に Argus を新しい版にし、最後に OpenSearch を替える。索引は
+作り直さない。順番を変えない（逆だと、古い Argus の検索が断られる）。古い OpenSearch の前では古い Argus も healthy に見えるので、
+手順 4 の前に `docker compose images ingest scorer serve` で **3 つとも新しい版**であることを確かめる（`.env` に
+`ARGUS_SERVE_IMAGE` があれば、それも新しくする）。
+
+| 手順 | 検索 | 新しい投稿 | live の購読 |
+| --- | --- | --- | --- |
+| 1. 新しい OpenSearch のイメージを新しい名前でビルドし（[§3.4](#34-イメージ)）、§11.1 の `prepare` も `ARGUS_OPENSEARCH_IMAGE=<新しい名前>` を付けて実行 | そのまま | そのまま | そのまま |
+| 2. 新しい Argus で ingest（[§5.2](#52-ingest-を更新する)）と scorer | そのまま | ingest の再起動の分だけ遅れる | そのまま |
+| 3. 新しい Argus で serve（[§5.3](#53-serve-を再起動更新する)） | serve の再起動の間（十数秒）なし | 同じ間は見えない | 1001 で閉じ、つなぎ直す |
+| 4. `.env` の `ARGUS_OPENSEARCH_IMAGE` を新しい名前にして `docker compose --profile search up -d --no-deps opensearch` | 約 40 秒〜1 分の間 503 | 最長で 1 分ほど遅れて届く | 開いたまま |
+
+`opensearch` は必ず猶予（60 秒）つきで止める。強制終了すると、次の起動で書き込みの記録を読み直すので数分かかる。
+手順 4 の後で確かめる:
+
+```sh
+docker compose --profile search ps opensearch                             # healthy
+docker compose --profile search exec opensearch curl -s -o /dev/null -w '%{http_code}\n' '127.0.0.1:9200/'        # 401
+docker compose --profile search exec opensearch curl -s -K /run/secrets/admin.curlrc '127.0.0.1:9200/argus-events/_count'
+docker compose logs --since 2m ingest serve scorer | grep -E 'status 40[13]|invalid OpenSearch response'    # 何も出ない
+```
+
+serve は断られた検索をログに出さない（`argus_serve_os_errors_total` だけが増える）ので、最後に外から検索して決める。
+
+**戻す。** 手順 4 の前なら、Argus のイメージと `compose.yaml` を戻すだけ。手順 4 の後は、Dashboards があれば外し
+（`docker compose --profile dashboards rm -sf dashboards dashboards-gate`。前の `compose.yaml` はこれを知らず、公開の経路ごと残る）、
+**先に OpenSearch を**古いイメージに戻し
+（索引はそのまま開く。`.opendistro_security` は使われない小さな索引として残る）、それから Argus を戻す。もう一度移るときは、古いイメージが動いている
+うちに `.opendistro_security` を消す（残っていると、直したファイルを読まずに前のアカウントとロールを使う）。`opensearch-secrets/` は、
+OpenSearch を前の `compose.yaml` で作り直すまで消さない（マウントしているファイルが無いと、次の起動で上がらない）。
+
+### 11.3 変える
+
+```sh
+docker compose run --rm --no-deps opensearch-accounts apply              # roles.yml、.env のログイン、jwks.json の変更を送る
+docker compose run --rm --no-deps opensearch-accounts rotate serve       # 1 つのパスワードを替える。すぐ後に:
+docker compose restart serve                                             # ファイルは起動のときに読む
+```
+
+- `rotate` の名前は `argus-` を除いたアカウントの名前（`ingest`・`monitor`・`admin` など）。
+  替えてから再起動するまで、そのサービスの要求は断られる。`monitor` と `admin` は再起動が要らない。`dashboards` は `docker compose
+  restart dashboards`。
+- `roles.yml` はイメージの中にある。変えたらビルドして、`apply` で送る（OpenSearch の再起動だけでは変わらない）。`argus_admin` の
+  ロールだけは REST では変えられない。
+- **`admin` のパスワードを失った、アカウントの索引が壊れた**: ファイルから作り直す。検索は 1 分ほど止まる（起動 2 回分）。events の索引には触れない。
+
+  ```sh
+  docker compose run --rm --no-deps opensearch-accounts prepare
+  docker compose --profile search stop -t 60 opensearch
+  docker compose --profile search run -d --name opensearch-open -e DISABLE_SECURITY_PLUGIN=true opensearch
+  until docker exec opensearch-open curl -fs '127.0.0.1:9200/_cluster/health?wait_for_status=yellow'; do sleep 2; done
+  docker exec opensearch-open curl -fsS -XDELETE '127.0.0.1:9200/.opendistro_security'
+  docker stop -t 60 opensearch-open && docker rm opensearch-open
+  docker compose --profile search up -d --no-deps opensearch              # 最初の起動としてファイルを読む
+  ```

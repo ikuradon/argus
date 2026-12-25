@@ -39,7 +39,7 @@ use crate::{
     INITIAL_WORKER_UNHEALTHY, InitialRequest, Limits, SubscriptionMemory, SubscriptionSlot,
     WS_CODEC_BASE_BYTES,
   },
-  search::{Admission, QueryPath, QueryWorkScope},
+  search::{Admission, PerAuthor, QueryPath, QueryWorkScope},
   view::WORK,
 };
 
@@ -59,6 +59,12 @@ const INITIAL_WAIT: Duration = Duration::from_secs(10);
 /// The completion of a search that does not stay open after EOSE: relevance order or an
 /// `offset:` page. Not an error: the search answered in full.
 const ONCE_ORDER: &str = "live updates only in newest order without offset:";
+/// The completion of a search by reaction counts.
+const ONCE_REACTIONS: &str = "live updates only without reaction counts";
+/// The completion of a `mode:semantic|hybrid` search: semantic results are not delivered live.
+const ONCE_SEMANTIC: &str = "live updates only in keyword mode";
+/// `similar:` (grammar 6) is a ranking, answered once.
+const ONCE_SIMILAR: &str = "live updates only without similar:";
 /// The completion of a REQ whose every filter has an `until` in the past (an older page).
 const ONCE_ENDED: &str = "live updates only without an until in the past";
 /// A newest-order search answered in full that could not stay open (no live slot, or the index
@@ -66,6 +72,8 @@ const ONCE_ENDED: &str = "live updates only without an until in the past";
 const LIVE_UNAVAILABLE_GLOBAL: &str = "live updates unavailable: subscription limit";
 const LIVE_UNAVAILABLE_IP: &str = "live updates unavailable: client subscription limit";
 const LIVE_UNAVAILABLE_CONNECTION: &str = "live updates unavailable: connection subscription limit";
+/// A newest-order search with a word prefix while the live prefixes are at their cap (grammar 6).
+const LIVE_UNAVAILABLE_PREFIX: &str = "live updates unavailable: prefix limit";
 const LIVE_UNAVAILABLE_BEHIND: &str = "live updates unavailable: search index behind";
 const LIVE_PARK_INTERRUPTED: &str = "live delivery interrupted; please reconnect";
 const LIFETIME_REACHED: &str = "connection lifetime reached";
@@ -733,6 +741,14 @@ impl Output {
     );
   }
 
+  /// NIP-50 has no warning of its own: words of a REQ or COUNT that look like operators of
+  /// unknown keys (add-ons C) are named in one NOTICE before its answer, at most four keys.
+  fn unknown_operators<'a>(&self, queries: impl IntoIterator<Item = &'a argus_query::ParsedQuery>) {
+    if let Some(text) = unknown_operator_notice(queries) {
+      self.queue(Payload::Wire(RelayMessage::Notice(sensitive(&text))), 1);
+    }
+  }
+
   fn malformed(&self) {
     self.queue(
       Payload::Wire(RelayMessage::Notice(sensitive(
@@ -806,6 +822,47 @@ impl CodecBacking {
       None => self.relayed = Some(growth),
     }
   }
+}
+
+/// `warning: unknown_operator colour:, form: (did you mean from:?) are searched as words`.
+fn unknown_operator_notice<'a>(
+  queries: impl IntoIterator<Item = &'a argus_query::ParsedQuery>,
+) -> Option<String> {
+  const MAX_KEYS: usize = 4;
+  let mut keys = Vec::new();
+  let mut more = false;
+  for unknown in queries
+    .into_iter()
+    .flat_map(|query| &query.unknown_operators)
+  {
+    let key = match (unknown.suggestion, unknown.planned) {
+      (Some(suggestion), _) => format!("{}: (did you mean {suggestion}:?)", unknown.key),
+      (None, true) => format!("{}: (not supported yet)", unknown.key),
+      (None, false) => format!("{}:", unknown.key),
+    };
+    if keys.contains(&key) {
+      continue;
+    }
+    if keys.len() == MAX_KEYS {
+      more = true;
+      break;
+    }
+    keys.push(key);
+  }
+  if keys.is_empty() {
+    return None;
+  }
+  let verb = if keys.len() == 1 && !more {
+    "is"
+  } else {
+    "are"
+  };
+  let more = if more { ", ..." } else { "" };
+  Some(format!(
+    "warning: {} {}{more} {verb} searched as words",
+    argus_query::UNKNOWN_OPERATOR,
+    keys.join(", ")
+  ))
 }
 
 fn sensitive(value: &str) -> Sensitive<String> {
@@ -1023,6 +1080,7 @@ impl Session {
     self.counts.retain(|_, task| !task.is_finished());
     let key = id.expose().clone();
     let initial = Arc::clone(&self.initial);
+    let shape = crate::heavy::ShapeSlot::default();
     let task = tokio::spawn(async move {
       // the initial-request charge is held until the answer is queued, as a REQ holds it to EOSE
       let _pending = pending;
@@ -1040,9 +1098,18 @@ impl Session {
         })
         .await
         .map_err(|_| INITIAL_WAIT_EXCEEDED)??;
-        count_search(&output, filters, admission_end, slots).await
+        count_search(&output, filters, admission_end, slots, Arc::clone(&shape)).await
       }
       .await;
+      output.server.metrics.finish_search(
+        "count",
+        &shape.lock().unwrap(),
+        received.elapsed(),
+        result
+          .as_ref()
+          .err()
+          .map(|failure| (failure.status, failure.code)),
+      );
       match result {
         Ok(count) => {
           output.queue(
@@ -1135,6 +1202,7 @@ impl Session {
     let request = Arc::clone(&version);
     let initial = Arc::clone(&self.initial);
     let live_slots = Arc::clone(&self.live_slots);
+    let shape = crate::heavy::ShapeSlot::default();
     let task = tokio::spawn(async move {
       let limits = &output.server.limits;
       let result = async {
@@ -1167,6 +1235,7 @@ impl Session {
           pending: &pending,
           live_slots,
           ip,
+          shape: Arc::clone(&shape),
         })
         .await?;
         #[cfg(test)]
@@ -1229,6 +1298,15 @@ impl Session {
         .server
         .metrics
         .query_result(result.as_ref().err().map_or("ok", |failure| failure.code));
+      output.server.metrics.finish_search(
+        "req",
+        &shape.lock().unwrap(),
+        received.elapsed(),
+        result
+          .as_ref()
+          .err()
+          .map(|failure| (failure.status, failure.code)),
+      );
       if let Err(error) = result {
         if [
           Failure::RATE.code,
@@ -1291,6 +1369,10 @@ pub(crate) fn wire_list_size(filters: &[Filter]) -> Option<usize> {
   Some(total)
 }
 
+/// Distinct NIP-05 identifiers over all filters of a REQ or COUNT.
+const MAX_REQUEST_NIP05: usize = 4;
+const TOO_MANY_NIP05: Failure = Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit");
+
 const COUNT_SEARCH_REQUIRED: Failure = Failure::new(
   422,
   "count_search_required",
@@ -1305,28 +1387,48 @@ async fn count_search(
   filters: Vec<Filter>,
   admission_end: Instant,
   slots: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+  shape: crate::heavy::ShapeSlot,
 ) -> Result<u64> {
   use crate::os::within;
 
   let server = &output.server;
-  let ((parsed, ids), end) = server
+  let (mut parsed, end) = server
     .limits
     .background_queries
     .run_initial(admission_end, None, move |budget| {
       let mut parsed = Vec::with_capacity(filters.len());
-      let mut ids = BTreeSet::new();
       for filter in filters {
         budget.check()?;
         let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
-        ids.extend(query.nip05.iter().cloned());
+        shape.lock().unwrap().add(&query);
+        if query.similar.is_some() {
+          return Err(crate::semantic::SIMILAR_UNSUPPORTED);
+        }
         parsed.push((query, filter));
       }
-      if ids.len() > 4 {
-        return Err(Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit"));
-      }
-      Ok((parsed, ids))
+      Ok(parsed)
     })
     .await?;
+  crate::feeds::expand(
+    server,
+    parsed.iter_mut().map(|(query, _)| query),
+    false,
+    end,
+  )
+  .await?;
+  let mut ids = BTreeSet::new();
+  for (query, _) in &mut parsed {
+    // Similarity has no count: a semantic search has at most K results by construction.
+    if crate::semantic::mode(query) != argus_query::Mode::Keyword {
+      return Err(crate::semantic::UNSUPPORTED_MODE);
+    }
+    query.expand_synonyms();
+    ids.extend(query.nip05.iter().cloned());
+  }
+  if ids.len() > MAX_REQUEST_NIP05 {
+    return Err(TOO_MANY_NIP05);
+  }
+  output.unknown_operators(parsed.iter().map(|(query, _)| query));
   let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
     .await
     .map_err(|_| Failure::EXPENSIVE)??;
@@ -1334,11 +1436,35 @@ async fn count_search(
   let os = &server.os;
   let view = server.views.selected()?;
   let now = server.views.now();
-  let context = argus_os::Context { now, keys: &keys };
+  let position = view.max_seq;
+  drop(view);
+  // `is:bot` (cheap checks first): over all filters, and the list loaded
+  server
+    .views
+    .require_operators(parsed.iter().map(|(query, _)| query))?;
+  server.bots.require(parsed.iter().map(|(query, _)| query))?;
+  let following = server
+    .follows
+    .resolve(
+      server,
+      parsed.iter().map(|(query, _)| query),
+      &keys,
+      now,
+      end,
+    )
+    .await?
+    .following;
+  let context = argus_os::Context {
+    now,
+    keys: &keys,
+    following: &following,
+    bots: &server.bots.bots,
+    similar: None,
+  };
   let mut translations = Vec::with_capacity(parsed.len());
   for (query, wire) in &parsed {
     let translation =
-      argus_os::translate(query, &pushed(wire), &context, Some(view.max_seq)).map_err(invalid)?;
+      argus_os::translate(query, &pushed(wire), &context, Some(position)).map_err(invalid)?;
     within(end, os.check_leaves(&translation.leaves)).await??;
     translations.push(translation);
   }
@@ -1393,6 +1519,8 @@ struct InitialSearch<'a> {
   pending: &'a Arc<InitialRequest>,
   live_slots: Arc<Semaphore>,
   ip: std::net::IpAddr,
+  /// The shape of the REQ's queries (heavy-query monitoring), left here as they are parsed.
+  shape: crate::heavy::ShapeSlot,
 }
 
 enum InitialPlan {
@@ -1426,6 +1554,7 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
     pending,
     live_slots,
     ip,
+    shape,
   } = request;
   let server = &output.server;
   let parsing_pending = Arc::clone(pending);
@@ -1433,7 +1562,7 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
   let now = server.views.now();
   #[cfg(test)]
   let test_server = Arc::clone(server);
-  let ((parsed, ids, _slots, mut memory, intent), end) = server
+  let ((mut parsed, _slots, mut memory), end) = server
     .limits
     .background_queries
     .run_initial(admission_end, None, move |budget| {
@@ -1450,33 +1579,66 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         }
       }
       let mut parsed = Vec::with_capacity(filters.len());
-      let mut ids = BTreeSet::new();
-      // A search in newest order stays open after EOSE; one filter in relevance order or with an
-      // `offset:` page makes the whole REQ a one-time search. So does a REQ whose every filter
-      // ends (`until`) in the past: an older page (a backdated post indexed later is not
-      // delivered). `live:` is accepted and ignored.
-      let mut intent = SearchIntent::Live;
-      let mut ended = true;
       for filter in filters {
         budget.check()?;
         let query = argus_query::parse(filter.search.as_ref().ok_or(Failure::INVALID)?.expose())?;
-        if query.sort == Some(argus_query::Sort::Relevance) || query.offset.unwrap_or_default() > 0
-        {
-          intent = SearchIntent::Once(ONCE_ORDER);
-        }
-        ended &= filter.until.is_some_and(|until| until < now);
-        ids.extend(query.nip05.iter().cloned());
+        shape.lock().unwrap().add(&query);
         parsed.push((query, filter));
       }
-      if ids.len() > 4 {
-        return Err(Failure::new(400, "too_many_nip05", "invalid: NIP-05 limit"));
-      }
-      if ended && intent == SearchIntent::Live {
-        intent = SearchIntent::Once(ONCE_ENDED);
-      }
-      Ok((parsed, ids, slots, memory, intent))
+      Ok((parsed, slots, memory))
     })
     .await?;
+  crate::feeds::expand(
+    server,
+    parsed.iter_mut().map(|(query, _)| query),
+    false,
+    end,
+  )
+  .await?;
+  let mut ids = BTreeSet::new();
+  // A search in newest order stays open after EOSE; one filter in relevance order or with an
+  // `offset:` page makes the whole REQ a one-time search. So does a REQ whose every filter
+  // ends (`until`) in the past: an older page (a backdated post indexed later is not
+  // delivered). `live:` is accepted and ignored.
+  let mut intent = SearchIntent::Live;
+  let mut ended = true;
+  for (query, filter) in &mut parsed {
+    query.expand_synonyms();
+    if crate::semantic::mode(query) != argus_query::Mode::Keyword {
+      intent = SearchIntent::Once(ONCE_SEMANTIC);
+    } else if query.similar.is_some() {
+      // grammar 6: a ranking of posts like one, never live
+      intent = SearchIntent::Once(ONCE_SIMILAR);
+    } else if intent == SearchIntent::Live
+      && (query
+        .sort
+        .is_some_and(|sort| sort != argus_query::Sort::Newest)
+        || query.offset.unwrap_or_default() > 0)
+    {
+      intent = SearchIntent::Once(ONCE_ORDER);
+    } else if intent == SearchIntent::Live && query.ast.counts_reactions() {
+      // A post reaches a count long after it is published.
+      intent = SearchIntent::Once(ONCE_REACTIONS);
+    }
+    ended &= filter.until.is_some_and(|until| until < now);
+    ids.extend(query.nip05.iter().cloned());
+  }
+  if ids.len() > MAX_REQUEST_NIP05 {
+    return Err(TOO_MANY_NIP05);
+  }
+  if ended && intent == SearchIntent::Live {
+    intent = SearchIntent::Once(ONCE_ENDED);
+  }
+  output.unknown_operators(parsed.iter().map(|(query, _)| query));
+  // Refused before the live slot is taken: semantic search off, or the index without vectors.
+  let semantic = if parsed
+    .iter()
+    .any(|(query, _)| crate::semantic::mode_for(server, query) != argus_query::Mode::Keyword)
+  {
+    Some(Arc::clone(crate::semantic::ready(server)?))
+  } else {
+    None
+  };
   let mut intent = version.classify(output, live_slots, ip, intent)?;
   let keys = tokio::time::timeout_at(end.into(), server.resolver.keys(ids))
     .await
@@ -1496,38 +1658,105 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
   let store = view.store_id.clone();
   drop(view);
   let options = server.limits.config.clone();
-  let context = argus_os::Context { now, keys: &keys };
+  // The newest lists of `following:` and `in:`; a live REQ keeps them until it ends (a new REQ, at the latest
+  // after `ws_max_lifetime`, takes a newer list).
+  // `is:bot` (cheap checks first): over all filters, and the list loaded
+  server
+    .views
+    .require_operators(parsed.iter().map(|(query, _)| query))?;
+  server.bots.require(parsed.iter().map(|(query, _)| query))?;
+  let following = server
+    .follows
+    .resolve(
+      server,
+      parsed.iter().map(|(query, _)| query),
+      &keys,
+      now,
+      end,
+    )
+    .await?
+    .following;
   let mut searches = Vec::with_capacity(parsed.len());
   let mut leaves = Vec::new();
   for (query, wire) in &parsed {
+    // `similar:` (grammar 6): the post's text
+    let post = crate::semantic::similar_post(server, query, end).await?;
+    let context = argus_os::Context {
+      now,
+      keys: &keys,
+      following: &following,
+      bots: &server.bots.bots,
+      similar: post.as_ref(),
+    };
     let (offset, limit) = page_of(query, wire, &options);
     let pushed = pushed(wire);
     let translation =
       argus_os::translate(query, &pushed, &context, Some(position)).map_err(invalid)?;
-    within(end, os.check_leaves(&translation.leaves)).await??;
-    leaves.extend(translation.leaves.iter().cloned());
-    let sort = if query.sort == Some(argus_query::Sort::Relevance) {
-      argus_os::Sort::Relevance
-    } else {
-      argus_os::Sort::Newest
+    let mode = crate::semantic::mode_for(server, query);
+    let similar = match (mode, &semantic) {
+      (argus_query::Mode::Keyword, _) | (_, None) => None,
+      (_, Some(semantic)) => Some(
+        argus_os::semantic::semantic_query(
+          query,
+          &pushed,
+          &context,
+          Some(position),
+          &semantic.version,
+        )
+        .map_err(crate::semantic::failure)?,
+      ),
     };
-    searches.push((translation, sort, Arc::new(pushed), offset, limit));
+    // Semantic words are not keyword leaves: a semantic search checks its negated words only.
+    let checked = match (&similar, mode) {
+      (Some(similar), argus_query::Mode::Semantic) => &similar.leaves,
+      _ => &translation.leaves,
+    };
+    within(end, os.check_leaves(checked)).await??;
+    leaves.extend(translation.leaves.iter().cloned());
+    // `similar:` is a ranking: by relevance unless `sort:newest`
+    let sort = crate::os::order(query, query.sort)?;
+    let newest = query.sort == Some(argus_query::Sort::Newest);
+    searches.push((
+      translation,
+      sort,
+      Arc::new(pushed),
+      offset,
+      limit,
+      mode,
+      similar,
+      newest,
+      query.per_author,
+    ));
   }
   let mut dedup = HashSet::new();
   let mut results = Vec::new();
-  for (translation, sort, wire, offset, limit) in &searches {
+  for (translation, sort, wire, offset, limit, mode, similar, newest, per_author) in &searches {
+    let mut authors = PerAuthor::new(*per_author);
     if *limit == 0 {
+      continue;
+    }
+    if let (argus_query::Mode::Semantic, Some(similar), Some(semantic)) = (mode, similar, &semantic)
+    {
+      // One `knn` search: at most K hits, `offset:` skips into them.
+      let mut hits = crate::semantic::hits(server, semantic, similar, None, *newest, end).await?;
+      hits.drain(..(*offset).min(hits.len()));
+      let accepted = admit_all(server, hits, Arc::clone(wire), *limit, authors, now, end).await?;
+      results.extend(
+        accepted
+          .into_iter()
+          .filter(|admission: &Admission| dedup.insert(admission.id)),
+      );
       continue;
     }
     let mut hits = Vec::new();
     let mut extra = 0;
-    let accepted = loop {
+    let (mut accepted, keywords_exhausted) = loop {
       let after = hits.last().map(|hit: &argus_os::SearchHit| hit.key);
       let page = within(end, async {
         os.page(
           translation,
           *sort,
-          page_size(*limit),
+          page_size(*limit, *per_author),
           after.as_ref(),
           None,
           *offset,
@@ -1539,7 +1768,7 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
       hits.extend(page.hits);
       let exhausted = page.exhausted;
       let wire = Arc::clone(wire);
-      let limit = *limit;
+      let (limit, per_author) = (*limit, *per_author);
       #[cfg(test)]
       {
         let gate = server.before_os_recheck.lock().unwrap().take();
@@ -1551,10 +1780,14 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         .limits
         .background_queries
         .run(end, move |budget| {
-          let selection = select(&hits, exhausted, limit, |_, hit| {
+          // every batch walks all hits again
+          let mut authors = PerAuthor::new(per_author);
+          let mut selection = select(&hits, exhausted, limit, |_, hit| {
             budget.check()?;
-            admit(hit, &wire, now)
+            Ok(admit(hit, &wire, now)?.filter(|found| authors.admit(found.author)))
           })?;
+          // the metric counts what the recheck refused
+          selection.dropped -= authors.thinned;
           Ok((hits, selection))
         })
         .await
@@ -1562,24 +1795,72 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
       hits = returned;
       if !selection.short || exhausted || extra == MAX_EXTRA_PAGES {
         os.dropped(selection.dropped);
-        break selection.accepted;
+        let short = exhausted && selection.accepted.len() < limit;
+        break (selection.accepted, short);
       }
       extra += 1;
       os.overfetched();
     };
+    if let (argus_query::Mode::Hybrid, Some(similar), Some(semantic), true) =
+      (mode, similar, &semantic, keywords_exhausted)
+    {
+      // Hybrid: the keyword hits ran out; semantic hits (not keyword hits) fill the rest. An
+      // `offset:` past the keyword hits skips into the semantic hits.
+      let skip = if *offset > 0 && hits.is_empty() {
+        let keywords = within(end, async {
+          os.count(std::slice::from_ref(translation))
+            .await
+            .map_err(|error| os.os_failure(&error))
+        })
+        .await??;
+        offset.saturating_sub(usize::try_from(keywords).unwrap_or(usize::MAX))
+      } else {
+        0
+      };
+      let mut more = crate::semantic::hits(
+        server,
+        semantic,
+        similar,
+        Some(&translation.query),
+        *newest,
+        end,
+      )
+      .await?;
+      more.drain(..skip.min(more.len()));
+      let rest = *limit - accepted.len();
+      for found in &accepted {
+        authors.admit(found.author);
+      }
+      accepted.extend(admit_all(server, more, Arc::clone(wire), rest, authors, now, end).await?);
+    }
     results.extend(
       accepted
         .into_iter()
         .filter(|admission: &Admission| dedup.insert(admission.id)),
     );
   }
+  let acquired = if intent == SearchIntent::Live {
+    match within(end, os.acquire(&leaves)).await? {
+      // grammar 6: the live word prefixes are capped; the search is answered in full but does
+      // not stay open, and the live slot is given back
+      Err(failure) if failure.code == crate::os::LIVE_PREFIX_LIMIT.code => {
+        server.metrics.rejected(failure.code);
+        version.release();
+        intent = SearchIntent::Once(LIVE_UNAVAILABLE_PREFIX);
+        None
+      }
+      guard => Some(guard?),
+    }
+  } else {
+    None
+  };
   let plan = if let SearchIntent::Once(reason) = intent {
     InitialPlan::Once(memory, reason)
   } else {
-    let guard = within(end, os.acquire(&leaves)).await??;
+    let guard = acquired.expect("a live plan acquired its leaves");
     let mut filters = Vec::with_capacity(parsed.len());
     for (query, wire) in parsed {
-      let filter = FilterQuery::new(query, wire, &keys, now)?;
+      let filter = FilterQuery::new(query, wire, &keys, &following, &server.bots.bots, now)?;
       memory.grow(filter.bytes)?;
       filters.push(filter);
     }
@@ -1596,6 +1877,33 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
     store,
     end,
   })
+}
+
+/// Up to `limit` of `hits` (all of them fetched) that pass the checks and `authors`.
+async fn admit_all(
+  server: &Server,
+  hits: Vec<argus_os::SearchHit>,
+  wire: Arc<Filter>,
+  limit: usize,
+  mut authors: PerAuthor,
+  now: u64,
+  end: Instant,
+) -> Result<Vec<Admission>> {
+  let selection = server
+    .limits
+    .background_queries
+    .run(end, move |budget| {
+      let mut selection = crate::os::select(&hits, true, limit, |_, hit| {
+        budget.check()?;
+        Ok(crate::os::admit(hit, &wire, now)?.filter(|found| authors.admit(found.author)))
+      })?;
+      selection.dropped -= authors.thinned;
+      Ok(selection)
+    })
+    .await
+    .map_err(crate::os::unavailable_when_spent)?;
+  server.os.dropped(selection.dropped);
+  Ok(selection.accepted)
 }
 
 enum ReadEnd {
@@ -2462,6 +2770,38 @@ mod limits_tests {
     assert_eq!(
       *written.lock().unwrap(),
       ["[\"EVENT\",\"a\",{}]", "[\"NOTICE\",\"c\"]"]
+    );
+  }
+}
+
+#[cfg(test)]
+mod unknown_operator_tests {
+  use super::unknown_operator_notice;
+
+  /// One NOTICE for all filters: each key once, at most four, the rest as `...`.
+  #[test]
+  fn the_notice_names_each_key_once_and_at_most_four() {
+    let parse = |q: &str| argus_query::parse(q).unwrap();
+    assert_eq!(unknown_operator_notice([&parse("猫")]), None);
+    let queries = [
+      parse("猫 colour:red -colour:blue form:x"),
+      parse("猫 rating:9 colour:green"),
+    ];
+    assert_eq!(
+      unknown_operator_notice(&queries).as_deref(),
+      Some(
+        "warning: unknown_operator colour:, form: (did you mean from:?), rating: are searched as words"
+      )
+    );
+    let many = parse("猫 aa:x bb:x cc:x dd:x ee:x");
+    assert_eq!(
+      unknown_operator_notice([&many]).as_deref(),
+      Some("warning: unknown_operator aa:, bb:, cc:, dd:, ... are searched as words")
+    );
+    let four = parse("猫 aa:x bb:x cc:x dd:x");
+    assert_eq!(
+      unknown_operator_notice([&four]).as_deref(),
+      Some("warning: unknown_operator aa:, bb:, cc:, dd: are searched as words")
     );
   }
 }

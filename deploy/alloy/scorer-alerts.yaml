@@ -1,0 +1,60 @@
+# The scorer (design §5, §8.3): job argus-scorer on its own metrics address; the score spool's
+# consumer side comes with ingest's /metrics (job argus-ingest).
+groups:
+  - name: argus-scorer
+    rules:
+      - alert: ArgusScorerDown
+        # Not scraped, or its loop is not running (it stopped, or waits for the spool directory).
+        expr: |
+          up{job="argus-scorer"} == 0
+          or argus_scorer_up{job="argus-scorer"} == 0
+          or absent(up{job="argus-scorer"})
+        for: 10m
+        annotations:
+          summary: The scorer has not been running for ten minutes; new posts stay unscored
+      - alert: ArgusScorerStalled
+        # Up, but no loop turn has started for 15 minutes (a turn is at most one new-lane page; a
+        # worker stuck for 5 minutes ends the process). The healthcheck uses the same bound.
+        expr: time() - argus_scorer_heartbeat_timestamp_seconds{job="argus-scorer"} > 900
+        for: 10m
+        annotations:
+          summary: The scorer loop has not moved for 25 minutes; new posts stay unscored
+      - alert: ArgusScorerNewLaneFlooded
+        # The flood cap jumped the new-lane cursor (posts older than 10 minutes left to the backlog)
+        # in every hour for six hours: the new lane does not keep up with the incoming posts.
+        expr: increase(argus_scorer_flood_cap_total{job="argus-scorer",lane="new"}[1h]) > 0
+        for: 6h
+        annotations:
+          summary: The scorer's new lane has fallen behind the incoming posts for six hours
+      - alert: ArgusScorerSpoolFull
+        # The scorer stopped both lanes: ingest has not taken 64 MiB of scores.
+        expr: argus_scorer_paused{job="argus-scorer",reason="spool"} == 1
+        for: 30m
+        annotations:
+          summary: The score spool has been full for 30 minutes; the scorer is paused
+      - alert: ArgusScorerRestarting
+        # The process started three times in an hour (a worker stuck for 5 minutes exits it; each
+        # start resets the counters, so the heartbeat alone never ages).
+        expr: resets(argus_scorer_posts_total{job="argus-scorer",lane="new",result="scored"}[1h]) >= 3
+        annotations:
+          summary: The scorer restarted at least three times within an hour; see its log
+      - alert: ArgusScorerErrors
+        # More than a fifth of the selected posts fail (a damaged model gives errors, not scores).
+        expr: |
+          sum(rate(argus_scorer_posts_total{job="argus-scorer",result="error"}[15m]))
+          / sum(rate(argus_scorer_posts_total{job="argus-scorer"}[15m])) > 0.2
+        for: 30m
+        annotations:
+          summary: More than 20% of the scorer's posts have failed for 30 minutes
+      - alert: ArgusScoreSpoolStuck
+        # Bytes wait in the score spool the whole time and ingest takes none of them (no record
+        # applied, skipped or rejected).
+        expr: |
+          min_over_time(argus_ingest_score_spool_pending_bytes{job="argus-ingest"}[30m]) > 0
+          and on()
+          (
+            sum(increase(argus_ingest_annotate_total{job="argus-ingest"}[30m]))
+            + sum(increase(argus_ingest_score_spool_rejected_total{job="argus-ingest"}[30m]))
+          ) == 0
+        annotations:
+          summary: Ingest has not consumed the score spool for 30 minutes; see the ingest log

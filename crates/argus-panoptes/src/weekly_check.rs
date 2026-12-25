@@ -265,10 +265,96 @@ pub fn ingest_metrics(root: &Path) -> Option<String> {
   Some(body)
 }
 
+/// The series OpenSearch's healthcheck writes about its own container (the cgroup's anonymous
+/// memory and limit, design §8.3) for ingest to answer with its own: only `argus_opensearch_*`
+/// samples and their comments are kept, and `argus_opensearch_metrics_file_mtime_seconds` (which
+/// stops moving when the healthcheck does) is added. Empty when the file is missing or unreadable:
+/// the stale alert then fires on the absent series.
+pub fn opensearch_metrics(path: &Path) -> String {
+  const PREFIX: &str = "argus_opensearch_";
+  let Ok(mut file) = fs::File::open(path) else {
+    return String::new();
+  };
+  let Some(mtime) = file
+    .metadata()
+    .and_then(|metadata| metadata.modified())
+    .ok()
+    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+    .map(|age| age.as_secs())
+  else {
+    return String::new();
+  };
+  let mut text = String::new();
+  // A healthcheck output is a few hundred bytes; more is not ours.
+  if io::Read::read_to_string(&mut io::Read::take(&mut file, 16 * 1024), &mut text).is_err() {
+    return String::new();
+  }
+  let mut body = String::new();
+  for line in text.lines() {
+    let sample = line.strip_prefix(PREFIX).is_some_and(|rest| {
+      rest.split_once(' ').is_some_and(|(name, value)| {
+        !name.is_empty()
+          && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+          && value.trim().parse::<f64>().is_ok_and(f64::is_finite)
+      })
+    });
+    let comment = ["# HELP ", "# TYPE "].iter().any(|head| {
+      line
+        .strip_prefix(head)
+        .is_some_and(|rest| rest.starts_with(PREFIX))
+    });
+    if sample || comment {
+      body.push_str(line);
+      body.push('\n');
+    }
+  }
+  let name = "argus_opensearch_metrics_file_mtime_seconds";
+  let _ = write!(
+    body,
+    "# HELP {name} UNIX time OpenSearch's healthcheck last wrote its memory metrics.\n\
+     # TYPE {name} gauge\n{name} {mtime}\n"
+  );
+  body
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use argus_obs::Weekday;
+
+  #[test]
+  fn opensearch_metrics_keep_only_their_own_finite_samples_and_add_the_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.prom");
+    assert_eq!(opensearch_metrics(&path), "");
+    fs::write(
+      &path,
+      "# HELP argus_opensearch_memory_anon_bytes Anonymous memory.\n\
+       # TYPE argus_opensearch_memory_anon_bytes gauge\n\
+       argus_opensearch_memory_anon_bytes 1717986918\n\
+       argus_opensearch_memory_limit_bytes 9663676416\n\
+       argus_ingest_safe_mode 1\n\
+       argus_opensearch_memory_bad NaN\n\
+       argus_opensearch_memory_empty \n\
+       argus_opensearch_Upper 1\n",
+    )
+    .unwrap();
+    let body = opensearch_metrics(&path);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+      lines[..4],
+      [
+        "# HELP argus_opensearch_memory_anon_bytes Anonymous memory.",
+        "# TYPE argus_opensearch_memory_anon_bytes gauge",
+        "argus_opensearch_memory_anon_bytes 1717986918",
+        "argus_opensearch_memory_limit_bytes 9663676416",
+      ]
+    );
+    assert!(lines[6].starts_with("argus_opensearch_metrics_file_mtime_seconds "));
+    assert_eq!(lines.len(), 7, "{body}");
+  }
 
   const SUNDAY: u64 = 20_807; // 2026-12-20
   const NIGHT: [u64; 2] = [17, 20];

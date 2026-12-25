@@ -52,8 +52,10 @@ pub(crate) const PERCOLATE_BYTES: usize = 256 * 1024;
 pub(crate) const PERCOLATE_IN_FLIGHT: usize = 8;
 
 /// The hits requested per OpenSearch page for a result of `limit`.
-pub(crate) fn page_size(limit: usize) -> usize {
-  (2 * limit).max(20)
+pub(crate) fn page_size(limit: usize, per_author: Option<u8>) -> usize {
+  // `per_author:` leaves out more of what it reads
+  let spare = if per_author.is_some() { 4 } else { 2 };
+  (spare * limit).max(20)
 }
 
 pub(crate) struct OsBackend {
@@ -63,7 +65,22 @@ pub(crate) struct OsBackend {
   /// [`MAX_OPEN_PITS`]; tests lower it.
   pit_cap: std::sync::atomic::AtomicUsize,
   metrics: Arc<Metrics>,
+  /// Recent topics by range (add-ons D), kept [`TOPICS_FRESH`]: every client sees the same words.
+  topics: Mutex<std::collections::HashMap<&'static str, (std::time::Instant, Arc<Topics>)>>,
 }
+
+/// One answer of recent topics.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Topics {
+  pub topics: Vec<argus_os::topics::Topic>,
+  /// Posts sampled.
+  pub sampled: u64,
+  /// When it was asked (unix seconds).
+  pub at: u64,
+}
+
+/// How long one answer of recent topics is reused.
+pub(crate) const TOPICS_FRESH: Duration = Duration::from_secs(60);
 
 /// The PITs serve opened and has not closed, by reference (cursors carry the reference: PIT ids
 /// are long and the token is bounded). References grow, so the first is the oldest.
@@ -147,6 +164,7 @@ impl OsBackend {
       pits: Mutex::default(),
       pit_cap: MAX_OPEN_PITS.into(),
       metrics,
+      topics: Mutex::default(),
     }
   }
 
@@ -157,6 +175,75 @@ impl OsBackend {
   pub fn os_failure(&self, error: &OsError) -> Failure {
     self.error(error_kind(error));
     SEARCH_UNAVAILABLE
+  }
+
+  /// The answer of `range` asked within [`TOPICS_FRESH`], if any.
+  pub fn cached_topics(&self, range: &'static str) -> Option<Arc<Topics>> {
+    self
+      .topics
+      .lock()
+      .unwrap()
+      .get(range)
+      .filter(|(at, _)| at.elapsed() < TOPICS_FRESH)
+      .map(|(_, topics)| Arc::clone(topics))
+  }
+
+  /// The recent topics of `range` ([`argus_os::topics::topics_body`]), from the cache when asked
+  /// within [`TOPICS_FRESH`]. A timed-out aggregation is too expensive.
+  pub async fn topics(
+    &self,
+    range: &'static str,
+    now: u64,
+    body: impl FnOnce() -> serde_json::Value,
+  ) -> Result<Arc<Topics>> {
+    if let Some(topics) = self.cached_topics(range) {
+      return Ok(topics);
+    }
+    let (topics, sampled) = self
+      .index
+      .topics(argus_os::mapping::EVENTS_ALIAS, &body())
+      .await
+      .map_err(|error| match error {
+        OsError::Incomplete => {
+          self.error(error_kind(&error));
+          Failure::EXPENSIVE
+        }
+        error => self.os_failure(&error),
+      })?;
+    if topics.is_empty() && sampled >= argus_os::topics::SAMPLE as u64 {
+      // a full sample with no word worth showing: the failure that once emptied every answer
+      tracing::warn!(phase = "topics_empty", range, sampled);
+    }
+    let topics = Arc::new(Topics {
+      topics,
+      sampled,
+      at: now,
+    });
+    self
+      .topics
+      .lock()
+      .unwrap()
+      .insert(range, (std::time::Instant::now(), Arc::clone(&topics)));
+    Ok(topics)
+  }
+
+  /// The counts of an [`argus_os::aggregate::aggregate_body`] on the event alias. A timed-out
+  /// aggregation is too expensive (never partial counts).
+  pub async fn aggregate(
+    &self,
+    body: &serde_json::Value,
+  ) -> Result<argus_os::aggregate::Aggregation> {
+    self
+      .index
+      .aggregate(argus_os::mapping::EVENTS_ALIAS, body)
+      .await
+      .map_err(|error| match error {
+        OsError::Incomplete => {
+          self.error(error_kind(&error));
+          Failure::EXPENSIVE
+        }
+        error => self.os_failure(&error),
+      })
   }
 
   /// The empty-leaf check of a translated query (`empty_analysis`).
@@ -190,6 +277,40 @@ impl OsBackend {
       hits: response.hits,
       pit_id: response.pit_id,
     })
+  }
+
+  /// The indexed post `id` (any kind but lists of people), for `similar:` (grammar 6).
+  pub async fn post(
+    &self,
+    id: &argus_nostr::EventId,
+  ) -> std::result::Result<Option<argus_nostr::Event>, OsError> {
+    let body = serde_json::json!({
+      "query": {"bool": {
+        "filter": [{"term": {"id": id.to_hex()}}],
+        "must_not": [{"terms": {"kind": argus_os::HIDDEN_KINDS}}]
+      }},
+      "size": 1,
+      "sort": [{"created_at": {"order": "desc"}}, {"id": {"order": "asc"}}],
+      "track_total_hits": false,
+      "_source": ["event", "origin_seq"],
+    });
+    let response = self
+      .index
+      .search(Some(argus_os::mapping::EVENTS_ALIAS), &body)
+      .await?;
+    Ok(response.hits.into_iter().find_map(|hit| hit.event))
+  }
+
+  /// The hits of a `knn` search body ([`argus_os::semantic::knn_body`]) on the event alias.
+  pub async fn knn(
+    &self,
+    body: &serde_json::Value,
+  ) -> std::result::Result<Vec<argus_os::SearchHit>, OsError> {
+    let response = self
+      .index
+      .search(Some(argus_os::mapping::EVENTS_ALIAS), body)
+      .await?;
+    Ok(response.hits)
   }
 
   /// NIP-45 COUNT: documents of the event alias any of `translations` matches. OpenSearch counts
@@ -543,7 +664,11 @@ impl Leaves {
 }
 
 struct Entry {
-  text: String,
+  /// The stored query ([`TextLeaf::stored_query`]).
+  query: serde_json::Value,
+  /// A word prefix (grammar 6): checked against every percolated document, so their number is
+  /// capped ([`MAX_LIVE_PREFIXES`]).
+  prefix: bool,
   references: usize,
   /// A store of it succeeded: the index holds it.
   stored: bool,
@@ -667,7 +792,7 @@ impl LeafRegistry {
         .entries
         .iter()
         .filter(|(_, entry)| !entry.stored && entry.references > 0)
-        .map(|(id, entry)| (id.clone(), entry.text.clone()))
+        .map(|(id, entry)| (id.clone(), entry.query.clone()))
         .collect()
     };
     if !pending.is_empty() {
@@ -914,13 +1039,35 @@ impl OsBackend {
     let registry = &self.leaves;
     let (ready, registered) = {
       let mut state = registry.state.lock().unwrap();
+      // grammar 6: a word prefix is checked against every percolated document, so few distinct
+      // ones may be live at once
+      let live_prefixes = state
+        .entries
+        .values()
+        .filter(|entry| entry.prefix && entry.references > 0)
+        .count();
+      let new_prefixes = leaves
+        .iter()
+        .filter(|leaf| matches!(leaf.kind, argus_os::LeafKind::Prefix))
+        .filter(|leaf| {
+          state
+            .entries
+            .get(&leaf.id())
+            .is_none_or(|entry| entry.references == 0)
+        })
+        .count();
+      if new_prefixes > 0 && live_prefixes + new_prefixes > MAX_LIVE_PREFIXES {
+        self.metrics.live_prefix_refused.inc();
+        return Err(LIVE_PREFIX_LIMIT);
+      }
       for leaf in leaves {
         let id = leaf.id();
         if !ids.contains(&id) {
           continue;
         }
         state.entries.entry(id).or_insert_with(|| Entry {
-          text: leaf.text.clone(),
+          query: leaf.stored_query(),
+          prefix: matches!(leaf.kind, argus_os::LeafKind::Prefix),
           references: 0,
           stored: false,
           written: false,
@@ -979,13 +1126,58 @@ impl OsBackend {
   }
 }
 
-/// The content bytes of a percolate document.
+/// The most distinct word prefixes (`nost*`) live subscriptions may hold at once: each is a
+/// stored query the percolator cannot pre-filter by its terms.
+pub(crate) const MAX_LIVE_PREFIXES: usize = 16;
+
+/// A live subscription with a word prefix while [`MAX_LIVE_PREFIXES`] others are held.
+pub(crate) const LIVE_PREFIX_LIMIT: Failure = Failure::new(
+  503,
+  "live_prefix_limit",
+  "error: too many live prefix searches; retry later or search without the prefix",
+);
+
+/// The bytes of the texts of a percolate document.
 fn document_bytes(document: &serde_json::Value) -> usize {
-  document["content"].as_str().map_or(0, str::len)
+  use serde_json::Value;
+  match document {
+    Value::String(text) => text.len(),
+    Value::Array(list) => list.iter().map(document_bytes).sum(),
+    Value::Object(fields) => fields.values().map(document_bytes).sum(),
+    _ => 0,
+  }
 }
 
 /// The document ranges of the percolate requests for documents of `sizes` bytes: at most
 /// [`PERCOLATE_CHUNK`] documents and [`PERCOLATE_BYTES`] bytes each; a larger document alone.
+/// The order of a search that asks for `sort`. `similar:` (grammar 6) is a ranking: by relevance
+/// unless asked otherwise. A search by meaning has an order of its own, which reactions cannot
+/// replace.
+pub(crate) fn order(
+  query: &argus_query::ParsedQuery,
+  sort: Option<argus_query::Sort>,
+) -> Result<argus_os::Sort> {
+  use argus_query::Sort;
+  Ok(match sort {
+    None if query.similar.is_some() => argus_os::Sort::Relevance,
+    None | Some(Sort::Newest) => argus_os::Sort::Newest,
+    Some(Sort::Relevance) => argus_os::Sort::Relevance,
+    Some(Sort::Top | Sort::Hot)
+      if crate::semantic::mode(query) != argus_query::Mode::Keyword || query.similar.is_some() =>
+    {
+      return Err(SORT_NEEDS_KEYWORDS);
+    }
+    Some(Sort::Top) => argus_os::Sort::Top,
+    Some(Sort::Hot) => argus_os::Sort::Hot,
+  })
+}
+
+const SORT_NEEDS_KEYWORDS: Failure = Failure::new(
+  422,
+  "sort_needs_keywords",
+  "unsupported: sort:top and sort:hot with mode:semantic, mode:hybrid or similar:",
+);
+
 pub(crate) fn chunks(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
   let mut ranges = Vec::new();
   let mut start = 0;
@@ -1047,10 +1239,12 @@ mod tests {
       },
       event: None,
       origin_seq: None,
+      matched: Vec::new(),
     }
   }
 
-  /// A hit is admitted when its event is visible now and matches the wire filter.
+  /// A hit is admitted when its event is visible now (not expired, not a follow list) and matches
+  /// the wire filter.
   #[test]
   fn admit_checks_expiry_and_the_wire_filter() {
     let found = |event: &argus_nostr::Event, origin| SearchHit {
@@ -1062,6 +1256,7 @@ mod tests {
       },
       event: Some(event.clone()),
       origin_seq: Some(origin),
+      matched: Vec::new(),
     };
     let live = event("live", 1, 50, &[&["t", "x"]]);
     let other_kind = event("kind", 42, 50, &[]);
@@ -1078,7 +1273,12 @@ mod tests {
       Some((4, other_kind.id))
     );
     assert_eq!(admitted(&found(&expired, 5), &all), None, "expired at 99");
+    // A follow list is indexed for `following:` only and never a result, even if asked for.
+    let follows = event("follows", 3, 50, &[]);
     let mut kinds = Filter::default();
+    kinds.kinds = Some(vec![3]);
+    assert_eq!(admitted(&found(&follows, 6), &all), None);
+    assert_eq!(admitted(&found(&follows, 6), &kinds), None);
     kinds.kinds = Some(vec![1]);
     assert_eq!(admitted(&found(&other_kind, 4), &kinds), None);
     let mut tags = Filter::default();
@@ -1111,8 +1311,9 @@ mod tests {
     // Dropping every hit is never an error.
     let none = select(&hits, true, 5, |_, _| Ok(None::<EventId>)).unwrap();
     assert_eq!((none.accepted.len(), none.dropped), (0, 6));
-    assert_eq!(page_size(1), 20);
-    assert_eq!(page_size(100), 200);
+    assert_eq!(page_size(1, None), 20);
+    assert_eq!(page_size(100, None), 200);
+    assert_eq!(page_size(100, Some(1)), 400);
   }
 
   #[test]
@@ -1200,6 +1401,7 @@ mod tests {
       url: "http://127.0.0.1:1".into(),
       timeout: Duration::from_millis(200),
       connect_timeout: Duration::from_millis(100),
+      credentials: None,
     })
     .unwrap();
     Arc::new(OsBackend::new(
@@ -1209,14 +1411,14 @@ mod tests {
   }
 
   fn text_leaf(text: &str) -> TextLeaf {
-    TextLeaf {
-      text: text.into(),
-      quote: false,
-      span: argus_query::Span {
+    TextLeaf::phrase(
+      text,
+      false,
+      argus_query::Span {
         start: 0,
         end: text.len(),
       },
-    }
+    )
   }
 
   /// A guard that fails to store still releases its references.
@@ -1226,6 +1428,64 @@ mod tests {
     let leaf = text_leaf("猫");
     let error = os.acquire(&[leaf.clone(), leaf]).await.err().unwrap();
     assert_eq!(error.code, SEARCH_UNAVAILABLE.code);
+    assert_eq!(os.leaves.referenced(), 0);
+  }
+
+  /// At most [`MAX_LIVE_PREFIXES`] distinct word prefixes are held: one more is refused (and
+  /// counted), a held one is shared, a released one frees its place, and a refusal takes nothing.
+  #[tokio::test]
+  async fn live_prefixes_are_capped() {
+    let os = unreachable();
+    let prefix = |n: usize| {
+      argus_os::text_leaf(
+        &argus_query::Predicate::Prefix(format!("nost{n}")),
+        argus_query::Span { start: 0, end: 6 },
+      )
+      .unwrap()
+    };
+    let leaves: Vec<TextLeaf> = (0..=MAX_LIVE_PREFIXES).map(prefix).collect();
+    {
+      let mut state = os.leaves.state.lock().unwrap();
+      state.sentinel = Some("sentinel-x".into());
+      for leaf in leaves.iter().chain([&text_leaf("猫")]) {
+        state.entries.insert(
+          leaf.id(),
+          Entry {
+            query: leaf.stored_query(),
+            prefix: matches!(leaf.kind, argus_os::LeafKind::Prefix),
+            references: 0,
+            stored: true,
+            written: true,
+          },
+        );
+      }
+    }
+    let mut guards = Vec::new();
+    for leaf in &leaves[..MAX_LIVE_PREFIXES] {
+      guards.push(os.acquire(std::slice::from_ref(leaf)).await.unwrap());
+    }
+    let last = &leaves[MAX_LIVE_PREFIXES];
+    let refused = os
+      .acquire(&[text_leaf("猫"), last.clone()])
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(refused.code, LIVE_PREFIX_LIMIT.code);
+    assert_eq!(os.metrics.live_prefix_refused.get(), 1);
+    assert_eq!(os.leaves.referenced(), MAX_LIVE_PREFIXES);
+    // a prefix already held is shared; a leaf without a prefix is never refused
+    let shared = os
+      .acquire(&[leaves[0].clone(), text_leaf("猫")])
+      .await
+      .unwrap();
+    assert_eq!(os.leaves.referenced(), MAX_LIVE_PREFIXES + 1);
+    drop(shared);
+    // a released prefix frees its place
+    guards.pop();
+    let again = os.acquire(std::slice::from_ref(last)).await.unwrap();
+    assert_eq!(os.leaves.referenced(), MAX_LIVE_PREFIXES);
+    drop(again);
+    drop(guards);
     assert_eq!(os.leaves.referenced(), 0);
   }
 
@@ -1241,7 +1501,8 @@ mod tests {
       state.entries.insert(
         leaf.id(),
         Entry {
-          text: leaf.text.clone(),
+          query: leaf.stored_query(),
+          prefix: matches!(leaf.kind, argus_os::LeafKind::Prefix),
           references: 0,
           stored: true,
           written: true,

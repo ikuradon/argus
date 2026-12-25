@@ -120,9 +120,12 @@ def static_routes(port, origin):
     "/apple-touch-icon.png",
     "/og.jpg",
     "/THIRD_PARTY.txt",
+    "/opensearch.xml",
   ):
     assert request(port, HOST, path=path) == (200, b"http"), path
   assert request(port, HOST, path="/", headers=html) == (200, b"http")
+  # a card link (`/?q=…`) is the page itself
+  assert request(port, HOST, path="/?q=%E7%8C%AB", headers=html) == (200, b"http")
   assert request(port, HOST, "OPTIONS", "/")[0] == 200
   # closed route: HEAD, other methods, unpublished paths, and other hosts
   assert request(port, HOST, "HEAD", "/")[0] == 418
@@ -201,7 +204,7 @@ def main():
     try:
       eventually(lambda: request(port, "control.localhost") == (200, b"control"))
       assert request(port, HOST, headers={"Accept": "application/nostr+json"}) == (200, b"http")
-      for path in ("/api/search", "/api/query/parse"):
+      for path in ("/api/search", "/api/query/parse", "/api/aggregate"):
         assert request(port, HOST, "POST", path) == (200, b"http")
       status, stream = websocket(port, stack)
       assert status == 101, f"WSS must reach the WS port, got {status}"
@@ -211,7 +214,7 @@ def main():
 
       (root / "traefik-http.public.yaml").unlink()
       eventually(lambda: request(port, HOST)[0] == 418)
-      for path in ("/assets/app.js", "/favicon.svg", "/og.jpg", "/THIRD_PARTY.txt"):
+      for path in ("/assets/app.js", "/favicon.svg", "/og.jpg", "/THIRD_PARTY.txt", "/opensearch.xml"):
         assert request(port, HOST, path=path)[0] == 418, "withdrawing the public file must close the static routes too"
       with ExitStack() as closed:
         assert websocket(port, closed)[0] == 418

@@ -1,4 +1,4 @@
-# The mirror runs inside ingest since R3: its argus_mirror_* come with ingest's /metrics (job
+# The mirror runs inside ingest: its argus_mirror_* come with ingest's /metrics (job
 # argus-ingest). Heap and GC have no exporter: the runbook reads them from `_nodes/stats`.
 groups:
   - name: argus-opensearch
@@ -42,3 +42,20 @@ groups:
         for: 5m
         annotations:
           summary: serve sees the OpenSearch index behind the store
+      - alert: ArgusOpenSearchMemory
+        # The container's anonymous memory (heap 1 GiB and off-heap), from its healthcheck through
+        # ingest's /metrics. Not a share of the limit: at 9 GiB most of it is the page cache of the
+        # vectors, and anon stays well below this (design §8.3).
+        expr: argus_opensearch_memory_anon_bytes{job="argus-ingest"} > 2.5 * 1024 * 1024 * 1024
+        for: 10m
+        annotations:
+          summary: OpenSearch's anonymous memory is above 2.5 GiB; check the heap and the k-NN cache in _nodes/stats
+      - alert: ArgusOpenSearchMemoryUnknown
+        # The healthcheck has not written the memory for 5 min (OpenSearch down or unhealthy, the
+        # metrics directory not writable, cgroup v1) while ingest is scraped.
+        expr: |
+          time() - argus_opensearch_metrics_file_mtime_seconds{job="argus-ingest"} > 300
+          or (absent(argus_opensearch_metrics_file_mtime_seconds{job="argus-ingest"}) and on () up{job="argus-ingest"} == 1)
+        for: 10m
+        annotations:
+          summary: OpenSearch's memory metrics are missing or stale; check its healthcheck and the opensearch-metrics directory

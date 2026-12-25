@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 use url::{Host, Url};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -26,7 +26,8 @@ pub struct Features {
 
 pub fn extract_features(content: &str, tags: &[Vec<String>]) -> Features {
   let mut result = Features::default();
-  for url in urls(content) {
+  for (_, url) in content_urls(content) {
+    let Some(url) = url else { continue };
     result.include_url(&url);
     if let Some(host) = url.host() {
       result.include_host(host);
@@ -57,10 +58,13 @@ pub fn extract_features(content: &str, tags: &[Vec<String>]) -> Features {
   result
 }
 
-fn urls(text: &str) -> impl Iterator<Item = Url> + '_ {
-  let mut rest = text;
+/// The http and https URLs written in `text`, in order: the bytes each takes up to the next
+/// boundary (closing punctuation included, and also when it is not a valid URL), and the URL.
+pub fn content_urls(text: &str) -> impl Iterator<Item = (Range<usize>, Option<Url>)> + '_ {
+  let mut at = 0;
   std::iter::from_fn(move || {
     loop {
+      let rest = &text[at..];
       let (prefix, tail) = rest.split_once("://")?;
       let start = ["https", "http"].into_iter().find_map(|scheme| {
         let start = prefix.len().checked_sub(scheme.len())?;
@@ -69,22 +73,20 @@ fn urls(text: &str) -> impl Iterator<Item = Url> + '_ {
           .eq_ignore_ascii_case(scheme)
           .then_some(start)
       });
+      let body = at + prefix.len() + 3;
       if let Some(start) = start
         && !prefix[..start]
           .chars()
           .next_back()
           .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
       {
-        let end = tail.find(url_boundary).unwrap_or(tail.len());
-        let part = &rest[start..prefix.len() + 3 + end];
-        rest = &tail[end..];
-        if let Some(url) = http_url(part.trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '}']))
-        {
-          return Some(url);
-        }
-      } else {
-        rest = tail;
+        let start = at + start;
+        let end = body + tail.find(url_boundary).unwrap_or(tail.len());
+        at = end;
+        let part = text[start..end].trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '}']);
+        return Some((start..end, http_url(part)));
       }
+      at = body;
     }
   })
 }
@@ -97,7 +99,8 @@ fn url_boundary(c: char) -> bool {
     )
 }
 
-fn http_url(text: &str) -> Option<Url> {
+/// An http or https URL with a host.
+pub fn http_url(text: &str) -> Option<Url> {
   let (scheme, rest) = text.split_once("://")?;
   if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
     return None;
@@ -108,17 +111,30 @@ fn http_url(text: &str) -> Option<Url> {
   Url::parse(text).ok().filter(|url| url.has_host())
 }
 
+/// The file extension of a URL's path, in lower case.
+pub fn extension(url: &Url) -> Option<String> {
+  url
+    .path()
+    .rsplit('/')
+    .next()
+    .and_then(|name| name.rsplit_once('.'))
+    .map(|(_, ext)| ext.to_ascii_lowercase())
+}
+
+/// Whether `ext` (lower case) is that of an image.
+pub fn image_extension(ext: &str) -> bool {
+  matches!(
+    ext,
+    "avif" | "bmp" | "gif" | "heic" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "webp"
+  )
+}
+
 impl Features {
   fn include_url(&mut self, url: &Url) {
     self.media.insert(Media::Url);
-    let ext = url
-      .path()
-      .rsplit('/')
-      .next()
-      .and_then(|name| name.rsplit_once('.'))
-      .map(|(_, ext)| ext.to_ascii_lowercase());
+    let ext = extension(url);
     match ext.as_deref() {
-      Some("avif" | "bmp" | "gif" | "heic" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "webp") => {
+      Some(ext) if image_extension(ext) => {
         self.media.insert(Media::Image);
       }
       Some("m3u8" | "m4v" | "mkv" | "mov" | "mp4" | "ogv" | "webm") => {
@@ -134,6 +150,10 @@ impl Features {
       return;
     };
     let mut domain = domain.trim_end_matches('.');
+    // a longer name does not exist, and OpenSearch would refuse the post for it
+    if domain.len() > crate::keys::MAX_HOST_BYTES {
+      return;
+    }
     self.sites.insert(domain.into());
     while let Some((_, parent)) = domain
       .split_once('.')

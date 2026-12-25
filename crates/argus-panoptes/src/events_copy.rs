@@ -105,7 +105,10 @@ where
   for<'a> K::SelfType<'a>: std::borrow::Borrow<K::SelfType<'a>>,
   for<'a> V::SelfType<'a>: std::borrow::Borrow<V::SelfType<'a>>,
 {
-  let source = from.open_table(table)?;
+  // An older store lacks the tables of a later schema: the copy keeps them empty.
+  let Some(source) = store::optional_table(from, table)? else {
+    return Ok(true);
+  };
   let mut rows = source.iter()?;
   loop {
     if stop() {
@@ -203,7 +206,14 @@ fn copy_into(
     && copy_table(tx, &target, store::BY_AUTHOR, stop)?
     && copy_table(tx, &target, store::BY_EXPIRY, stop)?
     && copy_table(tx, &target, store::BY_SOURCE, stop)?
-    && copy_table(tx, &target, store::KIND_COUNT, stop)?;
+    && copy_table(tx, &target, store::KIND_COUNT, stop)?
+    && copy_table(tx, &target, store::EMB_VERSION, stop)?
+    && copy_table(tx, &target, store::VECTOR, stop)?
+    && copy_table(tx, &target, store::reactions::STATE, stop)?
+    && copy_table(tx, &target, store::reactions::BY_TARGET, stop)?
+    && copy_table(tx, &target, store::reactions::BY_PERSON, stop)?
+    && copy_table(tx, &target, store::reactions::REPLY_BY, stop)?
+    && copy_table(tx, &target, store::reactions::DUE, stop)?;
   // The read transaction pins the store's old pages: not held through the check of the copy.
   drop(reader);
   drop(target);

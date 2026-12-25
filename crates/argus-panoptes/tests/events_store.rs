@@ -1,6 +1,5 @@
-//! events.redb end to end (plan §3.1 R3): `argus events-migrate` turns the tantivy working index of
-//! a store into an events.redb equal to the one the writer keeps itself, and a copy with the journal
-//! archive after it gives the store back.
+//! events.redb end to end: its copies, and a copy with the journal archive after it gives the store
+//! back.
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -9,16 +8,11 @@ use std::{
   time::Duration,
 };
 
-use argus_index::Fields;
 use argus_nostr::{Event, EventId, Pubkey, Sensitive, Signature};
 use argus_obs::Metrics;
-use argus_panoptes::{
-  Changes, CommitPayload, FirstCopyFailed, MigrateOptions, Options, Recovery, Startup, Store,
-  Writer, events_copy, migrate_events,
-};
+use argus_panoptes::{Changes, Options, Recovery, Startup, Store, Writer, events_copy};
 use argus_proto::{Judged, SourceId, SourcePosition, SourcedEvent, Verdict, Version, Via};
 use argus_rules::IndexedEvent;
-use tantivy::{Index, IndexWriter, directory::MmapDirectory};
 
 const NOW: u64 = 1_700_000_000;
 
@@ -116,7 +110,7 @@ fn stream(writer: &mut Writer, metrics: &Metrics) {
         vec![vec!["expiration".into(), (NOW + 10_000).to_string()]],
         "relay-b",
       ),
-      // The working index before R3 kept u64::MAX as "no expiration".
+      // Stored as no expiration.
       judged(
         104,
         1,
@@ -196,175 +190,62 @@ fn contents(path: &Path) -> Contents {
   }
 }
 
-/// The tantivy working index the writer before R3 kept for `contents`.
-/// `twice` documents are added a second time: an index the conversion cannot match.
-fn tantivy_index(dir: &Path, payload: &CommitPayload, contents: &Contents, twice: usize) {
-  fs::create_dir_all(dir).unwrap();
-  let fields = Fields::default();
-  let index = Index::create(
-    MmapDirectory::open(dir).unwrap(),
-    fields.schema.clone(),
-    Default::default(),
-  )
-  .unwrap();
-  fields.register(&index).unwrap();
-  let mut writer: IndexWriter<argus_index::IndexDocument> =
-    index.writer_with_num_threads(1, 50_000_000).unwrap();
-  for (doc, seq, origin) in contents
-    .docs
-    .values()
-    .chain(contents.docs.values().take(twice))
-  {
-    writer
-      .add_document(fields.document(doc, *seq, *origin).unwrap())
-      .unwrap();
+/// Take a copy of the running store, as ingest does once a day.
+fn copy(writer: &mut Writer, metrics: &Metrics) {
+  let copy = writer.start_events_copy(|| false).unwrap();
+  while !copy.is_finished() {
+    std::thread::sleep(Duration::from_millis(10));
   }
-  let old = argus_index::CommitPayload {
-    schema_version: argus_index::SCHEMA_VERSION,
-    batch: payload.batch,
-    max_seq: payload.max_seq,
-    positions: payload.positions.clone(),
-    spool: payload.spool.clone(),
-    store_id: payload.store_id.clone(),
-  };
-  let mut prepared = writer.prepare_commit().unwrap();
-  prepared.set_payload(&serde_json::to_string(&old).unwrap());
-  prepared.commit().unwrap();
+  assert_eq!(copy.finish(metrics), Some(Some(writer.payload().batch)));
 }
 
 #[test]
-fn a_converted_store_equals_the_store_it_was_converted_from() {
+fn a_copy_removes_what_a_failed_one_left() {
   let root = tempfile::tempdir().unwrap();
   let metrics = Metrics::new(["relay-a".into(), "relay-b".into()], []).unwrap();
   let mut writer = open(root.path(), Recovery::Normal, &metrics);
   stream(&mut writer, &metrics);
-  let payload = writer.payload().clone();
-  writer.close().unwrap();
-  let data = root.path().join("data");
-  let events = data.join("events.redb");
-  let expected = contents(&events);
-  assert!(expected.docs.len() > 50 && !expected.docs.contains_key(&id(6)));
-  assert_eq!(expected.docs[&id(4)].0.sources.len(), 2);
-  assert!(
-    expected.docs[&id(4)].1 > expected.docs[&id(4)].2,
-    "rewritten"
-  );
-
-  // The store as the release before R3 left it: the working index and meta.redb.
-  tantivy_index(&data.join("index"), &payload, &expected, 0);
-  fs::rename(&events, root.path().join("kept.redb")).unwrap();
-  let options = MigrateOptions {
-    root: data.clone(),
-    backup: root.path().join("backup"),
-    spill: None,
-    readers: 2,
-    copy_only: false,
-  };
-  migrate_events(&options).unwrap();
-  assert!(contents(&events) == expected, "the converted store differs");
-  assert!(
-    !data.join(".events-migrate").exists(),
-    "the spill is removed"
-  );
-  let copies = events_copy::copies(&root.path().join("backup/events")).unwrap();
-  assert_eq!(copies.len(), 1, "the first copy");
-  assert_eq!(copies[0].manifest.batch, payload.batch);
-  assert_eq!(
-    copies[0].manifest.store_id,
-    payload.store_id.clone().unwrap()
-  );
-
-  // Converted once only; the store opens and goes on.
-  assert!(migrate_events(&options).is_err());
-  let mut writer = open(root.path(), Recovery::Normal, &metrics);
-  commit(
-    &mut writer,
-    vec![judged(300, 1, vec![], "relay-a")],
-    &metrics,
-  );
-  assert_eq!(writer.payload().batch, payload.batch + 1);
-  writer.close().unwrap();
-}
-
-#[test]
-fn a_failed_conversion_leaves_nothing_and_a_failed_first_copy_is_told_apart() {
-  let root = tempfile::tempdir().unwrap();
-  let metrics = Metrics::new(["relay-a".into(), "relay-b".into()], []).unwrap();
-  let mut writer = open(root.path(), Recovery::Normal, &metrics);
-  stream(&mut writer, &metrics);
-  let payload = writer.payload().clone();
-  writer.close().unwrap();
-  let data = root.path().join("data");
-  let events = data.join("events.redb");
-  let expected = contents(&events);
-  fs::remove_file(&events).unwrap();
-  let leftovers = |data: &Path| {
-    fs::read_dir(data)
-      .unwrap()
-      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-      .filter(|name| name.contains("events"))
-      .collect::<Vec<_>>()
-  };
-
-  // Verification fails: no events.redb, no half-made store, no spill.
-  tantivy_index(&data.join("index"), &payload, &expected, 3);
-  let mut options = MigrateOptions {
-    root: data.clone(),
-    backup: root.path().join("backup"),
-    spill: None,
-    readers: 2,
-    copy_only: false,
-  };
-  let error = migrate_events(&options).unwrap_err();
-  assert!(
-    error.downcast_ref::<FirstCopyFailed>().is_none(),
-    "{error:#}"
-  );
-  assert!(leftovers(&data).is_empty(), "{:?}", leftovers(&data));
-
-  // A spill directory that is not the tool's is not removed.
-  fs::remove_dir_all(data.join("index")).unwrap();
-  tantivy_index(&data.join("index"), &payload, &expected, 0);
-  let foreign = root.path().join("foreign");
-  fs::create_dir_all(&foreign).unwrap();
-  fs::write(foreign.join("keep"), b"x").unwrap();
-  options.spill = Some(foreign.clone());
-  assert!(migrate_events(&options).is_err());
-  assert!(foreign.join("keep").exists());
-  options.spill = None;
-
-  // The conversion succeeds and only the first copy fails: told apart, events.redb in place.
-  fs::write(root.path().join("backup"), b"not a directory").unwrap();
-  let error = migrate_events(&options).unwrap_err();
-  assert!(
-    error.downcast_ref::<FirstCopyFailed>().is_some(),
-    "{error:#}"
-  );
-  assert!(contents(&events) == expected);
-  assert_eq!(leftovers(&data), ["events.redb"]);
-  fs::remove_file(root.path().join("backup")).unwrap();
-  // What an earlier copy that failed (a full volume) or was killed left: the next copy removes it.
+  // A copy that failed (a full volume) or was killed leaves its temporary file.
   let copies = root.path().join("backup/events");
   fs::create_dir_all(&copies).unwrap();
   let stale = copies.join(".events-00000001-00000000000000000001.redb.tmp");
   fs::write(&stale, vec![0u8; 4096]).unwrap();
-  options.copy_only = true;
-  migrate_events(&options).unwrap();
-  assert_eq!(events_copy::copies(&copies).unwrap().len(), 1);
+  copy(&mut writer, &metrics);
+  let payload = writer.payload().clone();
+  writer.close().unwrap();
   assert!(!stale.exists());
+  let held = events_copy::copies(&copies).unwrap();
+  assert_eq!(held.len(), 1);
+  assert_eq!(held[0].manifest.batch, payload.batch);
+  assert_eq!(held[0].manifest.store_id, payload.store_id.unwrap());
+  assert!(
+    contents(&held[0].path) == contents(&root.path().join("data/events.redb")),
+    "the copy differs"
+  );
 }
 
 #[test]
-fn a_store_with_a_working_index_and_no_events_redb_is_refused() {
+fn a_copy_that_cannot_be_written_is_a_failure() {
   let root = tempfile::tempdir().unwrap();
   let metrics = Metrics::new(["relay-a".into(), "relay-b".into()], []).unwrap();
   let mut writer = open(root.path(), Recovery::Normal, &metrics);
   stream(&mut writer, &metrics);
-  let payload = writer.payload().clone();
+  fs::create_dir_all(root.path().join("backup")).unwrap();
+  fs::write(root.path().join("backup/events"), "not a directory").unwrap();
+  let copy = writer.start_events_copy(|| false).unwrap();
+  assert_eq!(copy.finish(&metrics), None);
+  assert_eq!(metrics.events_copy_failures_total.get(), 1);
+  writer.close().unwrap();
+}
+
+#[test]
+fn a_store_without_its_events_redb_is_refused() {
+  let root = tempfile::tempdir().unwrap();
+  let metrics = Metrics::new(["relay-a".into(), "relay-b".into()], []).unwrap();
+  let mut writer = open(root.path(), Recovery::Normal, &metrics);
+  stream(&mut writer, &metrics);
   writer.close().unwrap();
   let data = root.path().join("data");
-  let expected = contents(&data.join("events.redb"));
-  tantivy_index(&data.join("index"), &payload, &expected, 0);
   fs::remove_file(data.join("events.redb")).unwrap();
   let Err(error) = Writer::open(
     Options {
@@ -376,22 +257,9 @@ fn a_store_with_a_working_index_and_no_events_redb_is_refused() {
   ) else {
     panic!("opened without events.redb");
   };
-  assert!(format!("{error:#}").contains("argus events-migrate"));
-  assert!(!data.join("SAFE_MODE").exists());
-
-  // Without the working index either, a restore is what is left.
-  fs::remove_dir_all(data.join("index")).unwrap();
-  let Err(error) = Writer::open(
-    Options {
-      root: data.clone(),
-      backup: root.path().join("backup"),
-    },
-    Recovery::Normal,
-    &metrics,
-  ) else {
-    panic!("opened without events.redb");
-  };
   assert!(format!("{error:#}").contains("--restore-events"));
+  assert!(!data.join("SAFE_MODE").exists());
+  assert!(!data.join("events.redb").exists());
 }
 
 #[test]

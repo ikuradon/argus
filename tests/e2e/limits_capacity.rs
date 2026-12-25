@@ -50,7 +50,7 @@ fn wait_c10(serve: &Serve, requested: &Value) -> String {
 }
 
 #[test]
-#[ignore = "R2 serve (OpenSearch percolator): 1,024 live registrations take about 9 s and a rejoin about 7 s on the shared dev host, past this test's tantivy-era 3 s budget; needs a serve-side decision (R3 does not change serve)"]
+#[ignore = "serve on the OpenSearch percolator: 1,024 live registrations take about 9 s and a rejoin about 7 s on the shared dev host, past this test's 3 s budget; needs a serve-side decision"]
 fn s3_synchronized_simple_pool_replay_preserves_every_subscription() {
   use std::io::{BufRead, BufReader};
   use std::process::Stdio;
@@ -142,7 +142,7 @@ fn s3_synchronized_simple_pool_replay_preserves_every_subscription() {
 }
 
 #[test]
-#[ignore = "R2 serve (OpenSearch percolator): 1,024 live registrations take about 9 s and a rejoin about 7 s on the shared dev host, past this test's tantivy-era 3 s budget; needs a serve-side decision (R3 does not change serve)"]
+#[ignore = "serve on the OpenSearch percolator: 1,024 live registrations take about 9 s and a rejoin about 7 s on the shared dev host, past this test's 3 s budget; needs a serve-side decision"]
 fn s3_lifetime_reconnect_burst_restores_the_public_subscription_cap() {
   const CONNECTIONS: usize = 128;
   const VERSIONS: usize = 8;

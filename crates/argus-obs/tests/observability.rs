@@ -96,6 +96,66 @@ fn config_merges_environment_and_validates_source_scope() {
   assert!(Config::parse(Some(&text.replace("1, 5, 30023", "4")), |_| Ok(None)).is_err());
 }
 
+/// The follow-list limit is read and is not checked against `absolute_input_bytes` (which
+/// bounds it anyway: a larger message is refused before the size policy).
+#[test]
+fn the_follow_list_limit_is_read() {
+  let defaults = Config::parse(None, |_| Ok(None)).unwrap();
+  assert_eq!(defaults.size_limits.kind3_event_bytes, 1_048_576);
+  let config = Config::parse(Some("[size_limits]\nkind3_event_bytes = 2097152\n"), |_| {
+    Ok(None)
+  })
+  .unwrap();
+  assert_eq!(config.size_limits.kind3_event_bytes, 2_097_152);
+}
+
+/// Ingest reads `spool_dir` of `[scorer]` and accepts the scorer's own keys unread, so the
+/// configuration of the scorer's release still starts a release without it (design §5.5).
+#[test]
+fn ingest_reads_the_score_spool_and_leaves_the_scorer_keys_alone() {
+  let none = Config::parse(None, |_| Ok(None)).unwrap();
+  assert!(none.score_spool_dir().is_none());
+  let config = Config::parse(
+    Some(
+      "[scorer]\nspool_dir = \"/var/lib/argus/score-spool\"\nworkers = 4\n[scorer.laya]\nmodel = \"x\"\n",
+    ),
+    |_| Ok(None),
+  )
+  .unwrap();
+  assert_eq!(
+    config.score_spool_dir(),
+    Some(std::path::Path::new("/var/lib/argus/score-spool"))
+  );
+  let section = config.scorer.unwrap();
+  assert!(section.rest.contains_key("workers") && section.rest.contains_key("laya"));
+  // Other unknown keys are still refused.
+  assert!(Config::parse(Some("[scorers]\nspool_dir = \"x\"\n"), |_| Ok(None)).is_err());
+}
+
+/// The input limit is checked against the follow-list limit only when a source takes kind 3
+/// (listed, or every indexed kind by an empty list); it is a warning, not a refusal.
+#[test]
+fn a_source_of_follow_lists_wants_the_input_limit_above_their_size() {
+  let config = |input: usize, kinds: &str| {
+    Config::parse(
+      Some(&format!(
+        "absolute_input_bytes = {input}\n[[sources]]\nid = \"a\"\ntransport = {{ type = \"spool\", directory = \"s\" }}\nkinds = {kinds}\n"
+      )),
+      |_| Ok(None),
+    )
+    .unwrap()
+  };
+  assert!(config(524_288, "[1, 3]").kind3_input_short());
+  assert!(config(524_288, "[]").kind3_input_short());
+  assert!(!config(524_288, "[0, 1]").kind3_input_short());
+  assert!(!config(1_310_720, "[1, 3]").kind3_input_short());
+  assert!(
+    !Config::parse(None, |_| Ok(None))
+      .unwrap()
+      .kind3_input_short()
+  );
+}
+
 #[test]
 fn absolute_input_limit_is_validated_against_both_policy_byte_limits() {
   use argus_obs::ConfigError;
@@ -155,12 +215,9 @@ fn prometheus_registers_closed_labels_and_both_serializers() {
 }
 
 #[test]
-fn failed_boundary_decodes_and_index_documents_are_redacted() {
-  use argus_index::Fields;
+fn failed_boundary_decodes_are_redacted() {
   use argus_nostr::{Event, Filter};
-  use argus_proto::{Annotations, SourcedEvent};
-  use argus_rules::IndexedEvent;
-  use std::collections::BTreeSet;
+  use argus_proto::SourcedEvent;
 
   let lured = "synthetic private malformed value";
   let content = "synthetic private stored content";
@@ -171,18 +228,6 @@ fn failed_boundary_decodes_and_index_documents_are_redacted() {
   });
   let bytes = serde_json::to_vec(&event).unwrap();
   let valid = Event::from_json(&bytes, bytes.len()).unwrap();
-  let doc = Fields::default()
-    .document(
-      &IndexedEvent {
-        event: valid,
-        sources: BTreeSet::new(),
-        judge_version: 1,
-        annotations: Annotations::new(),
-      },
-      1,
-      1,
-    )
-    .unwrap();
 
   event["kind"] = json!(lured);
   let bytes = serde_json::to_vec(&event).unwrap();
@@ -205,10 +250,9 @@ fn failed_boundary_decodes_and_index_documents_are_redacted() {
     .with_writer(move || Capture(writer.clone()))
     .finish();
   tracing::subscriber::with_default(subscriber, || {
-    tracing::warn!(%event_error, ?event_error, %filter_error, ?filter_error, %spool_error, ?spool_error, %wire_error, ?wire_error, ?doc);
+    tracing::warn!(%event_error, ?event_error, %filter_error, ?filter_error, %spool_error, ?spool_error, %wire_error, ?wire_error, ?valid);
   });
   let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-  assert!(output.contains("IndexDocument([redacted])"));
   assert!(output.contains("invalid JSON input"));
   for secret in [
     lured.to_owned(),
@@ -345,37 +389,25 @@ fn history_events_per_second_defaults_to_the_owner_rate() {
 #[test]
 fn opensearch_settings_parse_with_env_overrides() {
   use argus_obs::ConfigError;
-  use argus_proto::SearchBackend;
 
   let defaults = Config::parse(None, |_| Ok(None)).unwrap();
-  assert_eq!(defaults.serve.search_backend, None);
   assert_eq!(defaults.serve.mirror_lag_limit_seconds, 60);
   assert_eq!(defaults.opensearch.timeout_ms, 2000);
   let text = "[opensearch]\nurl = \"http://search.example:9200\"\ntimeout_ms = 1500\n\
-              [serve]\nsearch_backend = \"opensearch\"\nmirror_lag_limit_seconds = 30\n";
+              [serve]\nmirror_lag_limit_seconds = 30\n";
   let cfg = Config::parse(Some(text), |_| Ok(None)).unwrap();
   assert_eq!(cfg.opensearch.url, "http://search.example:9200");
   assert_eq!(cfg.opensearch.timeout_ms, 1500);
-  assert_eq!(cfg.serve.search_backend, Some(SearchBackend::Opensearch));
   assert_eq!(cfg.serve.mirror_lag_limit_seconds, 30);
   let cfg = Config::parse(Some(text), |name| {
     Ok(match name {
       "ARGUS_OPENSEARCH_URL" => Some("http://other.example:9201".into()),
-      "ARGUS_SEARCH_BACKEND" => Some("tantivy".into()),
       _ => None,
     })
   })
   .unwrap();
   assert_eq!(cfg.opensearch.url, "http://other.example:9201");
-  // Parsed (serve then refuses to start on it); an empty value clears the setting.
-  assert_eq!(cfg.serve.search_backend, Some(SearchBackend::Tantivy));
-  let cfg = Config::parse(Some(text), |name| {
-    Ok((name == "ARGUS_SEARCH_BACKEND").then(String::new))
-  })
-  .unwrap();
-  assert_eq!(cfg.serve.search_backend, None);
   for (name, value) in [
-    ("ARGUS_SEARCH_BACKEND", "OpenSearch"),
     ("ARGUS_OPENSEARCH_URL", "https://search.example"),
     ("ARGUS_OPENSEARCH_URL", "http://user:pw@search.example"),
   ] {
@@ -394,6 +426,61 @@ fn opensearch_settings_parse_with_env_overrides() {
     ));
   }
   assert!(Config::parse(Some("[opensearch]\nuser = \"x\"\n"), |_| Ok(None)).is_err());
+  // The account: a path in the file or the environment; an empty value clears it.
+  let text = "[opensearch]\ncredentials_file = \"/a\"\n";
+  for (env, path) in [
+    (None, Some("/a")),
+    (Some("/b"), Some("/b")),
+    (Some(""), None),
+  ] {
+    let cfg = Config::parse(Some(text), |name| {
+      Ok(
+        env
+          .filter(|_| name == "ARGUS_OPENSEARCH_CREDENTIALS_FILE")
+          .map(Into::into),
+      )
+    })
+    .unwrap();
+    assert_eq!(cfg.opensearch.credentials_file, path.map(Into::into));
+  }
+}
+
+#[test]
+fn settings_of_earlier_releases_are_ignored_and_named() {
+  let clean = Config::parse(Some("[serve]\nmax_limit = 50\n"), |_| Ok(None)).unwrap();
+  assert!(clean.removed_settings.is_empty());
+  let old = "snapshot_retention_seconds = 600\nsignal_socket = \"/run/argus/s\"\n\
+             [serve]\nmax_limit = 50\nsearch_backend = \"opensearch\"\n";
+  let config = Config::parse(Some(old), |name| {
+    Ok((name == "ARGUS_SEARCH_BACKEND").then(|| "opensearch".into()))
+  })
+  .unwrap();
+  assert_eq!(
+    config.removed_settings,
+    [
+      "snapshot_retention_seconds",
+      "signal_socket",
+      "search_backend",
+      "ARGUS_SEARCH_BACKEND"
+    ]
+  );
+  // The settings beside them count.
+  assert_eq!(config.serve.max_limit, 50);
+  // An empty variable is no setting, and any other unknown key still stops the start.
+  let empty = |name| Ok((name == "ARGUS_SEARCH_BACKEND").then(String::new));
+  assert!(
+    Config::parse(None, empty)
+      .unwrap()
+      .removed_settings
+      .is_empty()
+  );
+  for unknown in [
+    "search_backend = \"opensearch\"\n",
+    "[serve]\nsignal_socket = \"/s\"\n",
+    "snapshot_retention = 1\n",
+  ] {
+    assert!(Config::parse(Some(unknown), |_| Ok(None)).is_err());
+  }
 }
 
 #[test]
@@ -544,5 +631,122 @@ fn weekly_meta_check_is_optional_and_must_fit_the_night_window() {
       Config::parse(Some(invalid), |_| Ok(None)).is_err(),
       "{invalid}"
     );
+  }
+}
+
+#[test]
+fn a_request_to_vanish_reaches_argus_by_the_relays_it_names() {
+  use argus_obs::{VanishMode, VanishReach, relay_url_key};
+  let default = Config::parse(None, |_| Ok(None)).unwrap();
+  assert_eq!(default.vanish.mode, VanishMode::Off);
+  assert!(
+    Config::parse(Some("[vanish]\nown_urls = [\"example.com\"]\n"), |_| Ok(
+      None
+    ))
+    .is_err()
+  );
+  assert!(Config::parse(Some("[vanish]\nmode = \"on\"\n"), |_| Ok(None)).is_err());
+
+  let key = relay_url_key("wss://relay.example.com").unwrap();
+  for same in [
+    "wss://relay.example.com/",
+    "ws://relay.example.com:80",
+    " WSS://Relay.Example.COM:443/ ",
+    "wss://relay.example.com./?x=1#y",
+  ] {
+    assert_eq!(relay_url_key(same).as_ref(), Some(&key), "{same}");
+  }
+  for other in [
+    "wss://relay.example.com:4848",
+    "wss://relay.example.com/inbox",
+    "wss://example.com",
+    "wss://relay.example.com.example.org",
+  ] {
+    assert_ne!(relay_url_key(other).unwrap(), key, "{other}");
+  }
+  for none in [
+    "",
+    "ALL_RELAYS",
+    "relay.example.com",
+    "https://relay.example.com",
+  ] {
+    assert_eq!(relay_url_key(none), None, "{none}");
+  }
+
+  let config = Config::parse(
+    Some(
+      r#"
+[vanish]
+mode = "dry_run"
+own_urls = ["wss://search.example.com"]
+source_urls = ["wss://relay.example.com"]
+[[sources]]
+id = "a"
+transport = { type = "relay", url = "ws://relay-internal:7777" }
+[[sources]]
+id = "b"
+transport = { type = "relay", url = "wss://second.example.com/" }
+"#,
+    ),
+    |_| Ok(None),
+  )
+  .unwrap();
+  let scope = config.vanish_scope();
+  let reach = |relays: &[&str]| {
+    scope.reach(&argus_nostr::Event {
+      id: argus_nostr::EventId::from_bytes([1; 32]),
+      pubkey: argus_nostr::Pubkey::from_bytes([1; 32]),
+      created_at: 1,
+      kind: 62,
+      tags: relays
+        .iter()
+        .map(|relay| vec!["relay".into(), (*relay).into()])
+        .collect(),
+      content: argus_nostr::Sensitive::new(String::new()),
+      sig: argus_nostr::Signature::from_bytes([0; 64]),
+    })
+  };
+  assert_eq!(
+    reach(&["wss://x.example", "ALL_RELAYS"]),
+    VanishReach::AllRelays
+  );
+  assert_eq!(
+    reach(&["all_relays"]),
+    VanishReach::Other,
+    "the NIP: upper case"
+  );
+  assert_eq!(reach(&["wss://search.example.com/"]), VanishReach::Own);
+  assert_eq!(reach(&["wss://relay.example.com/"]), VanishReach::Source);
+  assert_eq!(reach(&["wss://second.example.com"]), VanishReach::Source);
+  assert_eq!(reach(&["wss://x.example"]), VanishReach::Other);
+  assert_eq!(reach(&[]), VanishReach::Other);
+}
+
+#[test]
+fn counting_reactions_is_off_by_default_and_keeps_its_key_out_of_the_data_and_the_backups() {
+  let default = Config::parse(None, |_| Ok(None)).unwrap();
+  assert!(!default.reactions.enabled);
+  assert_eq!(default.reactions.documents_per_second.get(), 50);
+  let parse = |file: &str| {
+    Config::parse(
+      Some(&format!(
+        "data_dir = \"/data\"\nbackup_dir = \"/backup\"\n[reactions]\nenabled = true\n{file}"
+      )),
+      |_| Ok(None),
+    )
+  };
+  let config = parse("secret_file = \"/etc/argus-policy/reactions.key\"").unwrap();
+  assert!(
+    config.serve.reaction_counts,
+    "serve knows from the same section"
+  );
+  assert!(!Config::default().serve.reaction_counts);
+  for refused in [
+    "",
+    "secret_file = \"/data/reactions.key\"",
+    "secret_file = \"/backup/reactions.key\"",
+    "secret_file = \"/etc/key\"\ndocuments_per_second = 0",
+  ] {
+    assert!(parse(refused).is_err(), "{refused}");
   }
 }

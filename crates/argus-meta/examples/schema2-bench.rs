@@ -1,5 +1,5 @@
 //! Schema 2 at review scale (docs/history/schema2.md, measurements). Synthetic kind 5 events with about
-//! 2.1 `e` targets each go through the real write path minus Tantivy and signatures: the redb
+//! 2.1 `e` targets each go through the real write path minus events.redb and signatures: the redb
 //! reads of the writer's `View::for_events`, `argus_rules::Batch`, the receipt the writer adds,
 //! `MetaDb::record` and `prune_through`, one durable commit per batch. `MetaDb` sizes its cache
 //! from the container memory, so run it under a memory limit to see the cache the server would
@@ -157,7 +157,7 @@ fn main() {
     let events: Vec<Judged> = (done..(done + batch).min(deletions))
       .map(|index| judged(deletion(&mut rng, index, &authors), &source))
       .collect();
-    // The redb reads of `View::for_events` for an accepted kind 5 (Tantivy left out: no target
+    // The redb reads of `View::for_events` for an accepted kind 5 (events.redb left out: no target
     // is indexed here).
     let snapshot = db.read().expect("read");
     let mut state = State::default();

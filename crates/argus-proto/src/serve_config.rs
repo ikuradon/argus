@@ -5,29 +5,6 @@ pub enum LiveAccess {
   Anyone,
 }
 
-/// The former choice of search backend. Serve searches OpenSearch only: `opensearch` is
-/// accepted (and logged as deprecated), `tantivy` is refused at start.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchBackend {
-  /// The published tantivy generation: no longer served.
-  Tantivy,
-  /// OpenSearch (`[opensearch]`), fed by the mirror inside `argus ingest`.
-  Opensearch,
-}
-
-impl std::str::FromStr for SearchBackend {
-  type Err = ();
-
-  fn from_str(value: &str) -> Result<Self, ()> {
-    match value {
-      "tantivy" => Ok(Self::Tantivy),
-      "opensearch" => Ok(Self::Opensearch),
-      _ => Err(()),
-    }
-  }
-}
-
 /// Whether ingest runs the OpenSearch mirror.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +35,9 @@ impl std::str::FromStr for MirrorMode {
 pub struct OpenSearchConfig {
   /// Base URL, `http://host:port` (no TLS or credentials).
   pub url: String,
+  /// A file with one line, `user:password`: the account of OpenSearch's security plugin. Unset or
+  /// empty: no account is sent. Env: `ARGUS_OPENSEARCH_CREDENTIALS_FILE`.
+  pub credentials_file: Option<std::path::PathBuf>,
   /// Whole-request timeout in milliseconds.
   pub timeout_ms: u64,
   /// Whether ingest mirrors events.redb into OpenSearch. Env: `ARGUS_MIRROR`.
@@ -71,6 +51,7 @@ impl Default for OpenSearchConfig {
   fn default() -> Self {
     Self {
       url: "http://127.0.0.1:9200".into(),
+      credentials_file: None,
       timeout_ms: 2000,
       mirror: MirrorMode::Auto,
       url_set: false,
@@ -92,6 +73,10 @@ impl OpenSearchConfig {
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServeConfig {
+  /// `[reactions] enabled`: reactions are counted, so their operators can be answered. Not a key
+  /// of `[serve]`.
+  #[serde(skip)]
+  pub reaction_counts: bool,
   pub listen: std::net::SocketAddr,
   pub ws_listen: std::net::SocketAddr,
   pub metrics_listen: std::net::SocketAddr,
@@ -124,8 +109,6 @@ pub struct ServeConfig {
   /// Seconds `serve` may take to stop after SIGTERM or SIGINT: stop accepting, finish in-flight
   /// requests, close every WebSocket. A shutdown that takes longer exits 1.
   pub shutdown_seconds: u64,
-  /// Deprecated: serve searches OpenSearch only. Unset or `opensearch`; `tantivy` is refused.
-  pub search_backend: Option<SearchBackend>,
   /// While the store has events the index has not (`_doc/source` ahead of `_doc/state`), live
   /// REQs are refused (`live updates unavailable: search index behind`) when the mirror's last
   /// state write is older than this many seconds. One-shot searches still answer.
@@ -150,11 +133,53 @@ pub struct ServeConfig {
   /// outgoing message (strfry: `maxWebsocketPayloadSize`), or every relay subscription of a client
   /// that meets a larger one is closed.
   pub upstream_max_message_length: usize,
+  /// `mode:semantic` and `mode:hybrid` (design §7.2). Off: both answer `unsupported_mode`.
+  pub semantic: SemanticConfig,
+  /// `feed:` (named feeds, kind 31890). Off: it answers `unsupported_operator`.
+  pub feeds: bool,
+  /// `in:` (lists of people, kinds 30000 and 39089), typed or in a feed. Off: it answers
+  /// `unsupported_operator`.
+  pub lists: bool,
+}
+
+/// `[serve.semantic]`: the query embedding of semantic and hybrid search. The model must be the
+/// scorer's (`[scorer.ruri]`): serve searches only documents embedded with the same version.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SemanticConfig {
+  pub enabled: bool,
+  /// `tokenizer.json` and `model.onnx` (fp32) or `model_int8.onnx`.
+  pub dir: std::path::PathBuf,
+  /// `130m`, `310m`, ...: part of the embedding version.
+  pub size: String,
+  /// `fp32` or `int8`.
+  pub precision: String,
+  /// Query embeddings at once, one ONNX Runtime thread each.
+  pub embed_permits: usize,
+  /// A request that waits longer for a permit answers `semantic_busy`.
+  pub permit_wait_millis: u64,
+  /// Query vectors kept by their text.
+  pub cache_entries: usize,
+}
+
+impl Default for SemanticConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      dir: "/usr/share/argus/models/ruri".into(),
+      size: "130m".into(),
+      precision: "fp32".into(),
+      embed_permits: 2,
+      permit_wait_millis: 500,
+      cache_entries: 10_000,
+    }
+  }
 }
 
 impl Default for ServeConfig {
   fn default() -> Self {
     Self {
+      reaction_counts: false,
       listen: ([127, 0, 0, 1], 8080).into(),
       ws_listen: ([127, 0, 0, 1], 8081).into(),
       metrics_listen: ([127, 0, 0, 1], 9090).into(),
@@ -181,7 +206,6 @@ impl Default for ServeConfig {
       live_access: LiveAccess::Anyone,
       public_origin: None,
       shutdown_seconds: 20,
-      search_backend: None,
       mirror_lag_limit_seconds: 60,
       mirror_lag_limit_seq: 10_000,
       upstream_url: None,
@@ -189,6 +213,9 @@ impl Default for ServeConfig {
       upstream_max_connections: 64,
       upstream_max_connections_per_ip: 8,
       upstream_max_message_length: 1_376_256,
+      semantic: SemanticConfig::default(),
+      feeds: false,
+      lists: false,
     }
   }
 }
@@ -210,21 +237,12 @@ mod tests {
   }
 
   #[test]
-  fn search_backend_is_unset_by_default() {
+  fn opensearch_and_lag_defaults() {
     let config = serde_json::from_value::<ServeConfig>(json!({})).unwrap();
-    assert_eq!(config.search_backend, None);
     assert_eq!(config.mirror_lag_limit_seconds, 60);
     assert_eq!(config.mirror_lag_limit_seq, 10_000);
     let config = serde_json::from_value::<ServeConfig>(json!({"mirror_lag_limit_seq": 5})).unwrap();
     assert_eq!(config.mirror_lag_limit_seq, 5);
-    let config =
-      serde_json::from_value::<ServeConfig>(json!({"search_backend": "opensearch"})).unwrap();
-    assert_eq!(config.search_backend, Some(SearchBackend::Opensearch));
-    assert!(
-      serde_json::from_value::<ServeConfig>(json!({"search_backend": "OpenSearch"})).is_err()
-    );
-    assert_eq!("opensearch".parse(), Ok(SearchBackend::Opensearch));
-    assert!("".parse::<SearchBackend>().is_err());
     let os = serde_json::from_value::<OpenSearchConfig>(json!({"url": "http://os:9200"})).unwrap();
     assert_eq!((os.url.as_str(), os.timeout_ms), ("http://os:9200", 2000));
     assert!(serde_json::from_value::<OpenSearchConfig>(json!({"user": "x"})).is_err());

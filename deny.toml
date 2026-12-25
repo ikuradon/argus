@@ -48,3 +48,13 @@ deny = [
   { name = "lmdb-sys" },
   { name = "liblmdb-sys" },
 ]
+
+# cld2 (post language, argus-os) builds its vendored C++ with build-dependencies from 2016. They run
+# only in cld2-sys's build script, never in Argus: toml 0.1 (rustc-serialize) reads that crate's own
+# Cargo.toml, and regex 0.1 (thread_local 0.2) matches one fixed file-name pattern.
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2022-0004", reason = "rustc-serialize: cld2-sys build script only, reads its own Cargo.toml" },
+  { id = "RUSTSEC-2022-0006", reason = "thread_local 0.2: cld2-sys build script only (via regex 0.1), single-threaded" },
+  { id = "RUSTSEC-2022-0013", reason = "regex 0.1: cld2-sys build script only, one fixed pattern" },
+]

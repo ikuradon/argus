@@ -4,7 +4,7 @@ use argus_nostr::{Event, IdForm, JsonInputError, VerificationError};
 use argus_proto::{
   Annotations, FUTURE_TOLERANCE_SECONDS, Judged, Rejection, SourcedEvent, Verdict,
 };
-use argus_rules::{Denylist, is_indexed_kind};
+use argus_rules::{Denylist, VANISH_KIND, is_indexed_kind};
 use secp256k1::{Secp256k1, VerifyOnly};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,8 @@ pub trait Judge: Send + Sync {
   fn name(&self) -> &'static str;
   /// Change the version when code, thresholds, or configuration change the decision.
   fn version(&self) -> u64;
-  /// Only the judges that return true run for deletion requests (kind 5): authenticity and time.
+  /// Only the judges that return true run for deletion requests (kind 5) and requests to vanish
+  /// (kind 62): authenticity and time.
   /// The size policy and the content policies do not, so every readable deletion is honored; the
   /// only size limit of a kind 5 event is the pipeline's absolute input limit.
   fn checks_deletions(&self) -> bool {
@@ -104,7 +105,7 @@ impl Pipeline {
       judge_version: self.version,
     };
     for judge in &self.judges {
-      if output.sourced.event.kind == 5 && !judge.checks_deletions() {
+      if matches!(output.sourced.event.kind, 5 | VANISH_KIND) && !judge.checks_deletions() {
         continue;
       }
       let started = Instant::now();
@@ -179,6 +180,10 @@ pub struct SizeLimits {
   pub content_bytes: usize,
   pub tags: usize,
   pub event_bytes: usize,
+  /// The whole-event limit of a follow list (kind 3) in place of `event_bytes` and `tags`: its
+  /// `p` tags make it the one kind whose ordinary events exceed them. The pipeline's
+  /// `absolute_input_bytes` still bounds it.
+  pub kind3_event_bytes: usize,
 }
 
 impl Default for SizeLimits {
@@ -187,6 +192,7 @@ impl Default for SizeLimits {
       content_bytes: 64 * 1024,
       tags: 2_000,
       event_bytes: 256 * 1024,
+      kind3_event_bytes: 1024 * 1024,
     }
   }
 }
@@ -199,18 +205,28 @@ impl Judge for Size {
   }
   fn version(&self) -> u64 {
     let mut hash = Sha256::new();
-    hash.update(b"argus-minos-size-v1");
-    for limit in [self.0.content_bytes, self.0.tags, self.0.event_bytes] {
+    hash.update(b"argus-minos-size-v2");
+    for limit in [
+      self.0.content_bytes,
+      self.0.tags,
+      self.0.event_bytes,
+      self.0.kind3_event_bytes,
+    ] {
       hash.update((limit as u64).to_be_bytes());
     }
     truncate(hash)
   }
   fn judge(&self, input: &SourcedEvent, _: u64) -> Decision {
     let event = &input.event;
+    let (tags, bytes) = if event.kind == 3 {
+      (usize::MAX, self.0.kind3_event_bytes)
+    } else {
+      (self.0.tags, self.0.event_bytes)
+    };
     reject_if(
       event.content.expose().len() > self.0.content_bytes
-        || event.tags.len() > self.0.tags
-        || !fits_json_budget(event, self.0.event_bytes),
+        || event.tags.len() > tags
+        || !fits_json_budget(event, bytes),
       Rejection::Size,
     )
   }

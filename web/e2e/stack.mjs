@@ -78,7 +78,7 @@ metrics_listen = "127.0.0.1:${metricsPort}"
 trusted_proxies = ["127.0.0.1/32"]
 requests_per_minute = ${opts.requestsPerMinute ?? 6000}
 request_burst = ${opts.requestBurst ?? 300}
-${opts.publicOrigin === 'none' ? '' : `public_origin = "${origin}"`}
+${opts.publicOrigin === 'none' ? '' : `public_origin = "${origin}"\nfeeds = true\nlists = true`}
 ${opts.serve ?? ''}
 ${os ? `[opensearch]\nurl = "${os}"\ntimeout_ms = 5000` : ''}
 `
@@ -191,6 +191,8 @@ ${os ? `[opensearch]\nurl = "${os}"\ntimeout_ms = 5000` : ''}
     originFor: (name) => `http://${name}.localhost:${proxyPort}`,
     direct: `http://127.0.0.1:${httpPort}`,
     publish,
+    /** What `argus serve` has written so far. */
+    log: () => serveLog,
     /** Resolves when OpenSearch holds every commit: `publish` already waits for it. */
     async mirrored() {},
     async metrics() {

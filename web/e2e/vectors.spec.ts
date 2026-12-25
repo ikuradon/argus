@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { serialize } from '../src/lib/serialize';
-import { utf8ToUtf16 } from '../src/lib/queryops';
+import { utf8ToUtf16 } from '../src/lib/utf8';
 import type { Expr } from '../src/lib/types';
 import { expect, test } from './fixtures';
 
@@ -30,7 +30,7 @@ test.describe('vectors against the real parser (T3)', () => {
     };
     for (const v of vectors.valid) {
       const got = await parse(v.q);
-      expect(got.grammar_version).toBe(3);
+      expect(got.grammar_version).toBe(10);
       expect(got.ast, v.q).toEqual(v.ast);
       expect(got.canonical, v.q).toBe(v.canonical);
       const again = await parse(serialize(v.ast));

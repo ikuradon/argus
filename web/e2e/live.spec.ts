@@ -120,13 +120,13 @@ test.describe('newest order is one REQ that stays open (v3 §2; T30 T31 T32 T38)
     void context;
   });
 
-  test('an expression of 5 operators stays open as well (nothing is appended); the box is untouched', async ({
+  test('an expression at the 8-operator limit stays open as well (nothing is appended); the box is untouched', async ({
     page,
     app
   }) => {
     const sent = frames(page);
     await app.goto(page);
-    const q = '猫 OR 犬 OR 鳥 OR 魚 OR 花 OR 草';
+    const q = '猫 OR 犬 OR 鳥 OR 魚 OR 花 OR 草 OR 空 OR 海 OR 山';
     await searchBox(page).fill(q);
     await searchBox(page).press('Enter');
     await expect(page.getByTestId('results').or(page.getByTestId('empty'))).toBeVisible();

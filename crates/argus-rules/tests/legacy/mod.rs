@@ -160,6 +160,7 @@ impl<'a> Batch<'a> {
           self.meta(MetaOp::DeniedAuthor { id, author });
         }
       }
+      Input::Vanished(_) => unreachable!("the rules before NIP-62 know no request to vanish"),
       Input::Allow(id) => {
         if self
           .exclusion(id)

@@ -14,9 +14,7 @@ labels. Only the methodology and the aggregate results in `docs/` are public.
 
 To rerun an evaluation, fetch your own corpus of 200,000 events with `fetch/corpus.py` (the
 scripts check that size). Keep the ID list, the manifest and your own known items beside the
-corpus (for example in `data/eval/`), not in the repository:
-
-- `tools/prepare-s3-measurements CORPUS_DIRECTORY WORK_DIRECTORY` expects `events.jsonl.zst`,
-  `manifest.sha256`, `corpus-ids.txt` and `known-items.yaml` in `CORPUS_DIRECTORY`.
+corpus (for example in `data/eval/`), not in the repository. The tool that prepared the measurements
+of the first search engine went with that engine; commit `55d305a` is the last one that has it.
 
 Results on a different corpus are not comparable with the numbers in the reports.

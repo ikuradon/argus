@@ -1,16 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { applyForm, toForm } from '../src/lib/form';
-import {
-  checkLimits,
-  forHttp,
-  getAt,
-  hasLive,
-  replaceAt,
-  topChildren,
-  utf8ToUtf16,
-  withLive
-} from '../src/lib/queryops';
+import { checkLimits, forHttp, getAt, hasLive, replaceAt, topChildren, withLive } from '../src/lib/queryops';
+import { utf8ToUtf16 } from '../src/lib/utf8';
 import { countOperators, serialize } from '../src/lib/serialize';
 import type { Expr } from '../src/lib/types';
 
@@ -22,7 +14,7 @@ const vectors = JSON.parse(readFileSync(new URL('../../tests/query-vectors.json'
 
 describe('shared query vectors (T1, T2)', () => {
   it('uses the grammar version this UI expects', () => {
-    expect(vectors.grammar_version).toBe(3);
+    expect(vectors.grammar_version).toBe(10);
   });
 
   it.each(vectors.valid.map((v) => [v.q, v] as const))('serialize(ast) is the canonical text: %s', (_q, v) => {
@@ -65,17 +57,30 @@ describe('shared query vectors (T1, T2)', () => {
     }
     expect(new Set(vectors.invalid.map((v) => v.code))).toEqual(
       new Set([
+        'invalid_around',
         'invalid_date',
+        'invalid_include_placement',
         'invalid_live_placement',
         'invalid_live_value',
         'invalid_offset_placement',
+        'invalid_me_placement',
         'invalid_mode_placement',
+        'invalid_per_author_placement',
+        'invalid_proximity',
+        'invalid_nsfw_placement',
         'invalid_sort_placement',
+        'invalid_step',
         'invalid_value',
+        'invalid_prefix',
+        'invalid_similar_placement',
+        'per_author_with_offset',
         'positive_required',
+        'query_too_long',
         'syntax',
-        'unsupported_has_zap',
-        'unsupported_mode'
+        'too_many_nip05',
+        'too_many_operators',
+        'too_many_prefixes',
+        'unsupported_has_zap'
       ])
     );
   });
@@ -123,15 +128,33 @@ const word = (value: string): Expr => ({ type: 'predicate', predicate: { type: '
 const kind = (value: number): Expr => ({ type: 'predicate', predicate: { type: 'kind', value } });
 
 describe('grammar limits of generated expressions (T6)', () => {
-  it('four keyed terms plus live is exactly five operators', () => {
-    const base: Expr = { type: 'and', children: [kind(1), kind(2), kind(3), kind(4)] };
-    expect(checkLimits(withLive(base, true)).operators).toBe(5);
+  it('modifiers are not operators (grammar 4): eight keyed terms plus live stay at eight', () => {
+    const base: Expr = {
+      type: 'and',
+      children: [kind(1), kind(2), kind(3), kind(4), kind(5), kind(6), kind(7), kind(8)]
+    };
+    expect(checkLimits(withLive(base, true)).operators).toBe(8);
+    // the values of `feed:` and `me:` are not counted (grammar 9)
+    const a = `31890:${'ab'.repeat(32)}:`;
+    const two = (d: string): Expr => ({
+      type: 'or',
+      children: [1, 2].map((n) => ({ type: 'predicate', predicate: { type: 'feed', value: a + d + n } }))
+    });
+    expect(checkLimits(two('x'.repeat(100))).ok).toBe(true);
+    expect(checkLimits(two('x'.repeat(500))).reason).toBe('chars');
+    expect(checkLimits({ type: 'raw', text: `feed:a:${a}${'x'.repeat(250)}` }).ok).toBe(true);
     expect(checkLimits(withLive(base, true)).ok).toBe(true);
+    const raw = (text: string): Expr => ({ type: 'raw', text });
+    const mods: Expr = {
+      type: 'and',
+      children: [base, raw('include:spam'), raw('nsfw:false'), raw('sort:newest'), raw('include:bots')]
+    };
+    expect(checkLimits(mods)).toMatchObject({ operators: 9, ok: false, reason: 'operators' });
   });
-  it('a root OR gains a parenthesis pair: 3 ORs + parens + live = 5 passes, 4 ORs = 6 fails', () => {
+  it('a root OR gains a parenthesis pair: 7 ORs + parens = 8 passes, 8 ORs = 9 fails, live adds none', () => {
     const or = (n: number): Expr => ({ type: 'or', children: Array.from({ length: n }, (_, i) => word(`w${i}`)) });
-    expect(checkLimits(withLive(or(4), true))).toMatchObject({ operators: 5, ok: true });
-    expect(checkLimits(withLive(or(5), true))).toMatchObject({ operators: 6, ok: false, reason: 'operators' });
+    expect(checkLimits(withLive(or(8), true))).toMatchObject({ operators: 8, ok: true });
+    expect(checkLimits(withLive(or(9), true))).toMatchObject({ operators: 9, ok: false, reason: 'operators' });
   });
   it('counts characters as Unicode scalars and bytes separately', () => {
     const astral = (n: number): Expr => word('\u{1F600}'.repeat(n));

@@ -1,13 +1,13 @@
 //! A thin async OpenSearch client over hyper (HTTP/1.1, keep-alive pool).
 //!
-//! Only `http://` URLs are accepted now. TLS and basic auth hook in at [`Client::new`]: swap the
-//! `HttpConnector` for a rustls connector and add an `authorization` header in `Client::send`
-//! (one place, every request goes through it). Not implemented: OpenSearch runs on an internal
-//! network with the security plugin disabled (plan §2.5).
+//! Only `http://` URLs are accepted: OpenSearch runs on an internal network of its own clients. With
+//! its security plugin on, every request carries the account of [`Config::credentials`]; without the
+//! plugin OpenSearch ignores the header. TLS would hook in at [`Client::new`].
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use argus_nostr::{Event, EventId};
+use base64::Engine as _;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, body::Bytes, header};
 use hyper_util::{
@@ -23,7 +23,7 @@ use crate::{
     EVENTS_ALIAS, GRAM_QUERY_ANALYZER, LIVE_INDEX, SENTINEL, SOURCE_DOC, STATE_DOC, STATE_INDEX,
     SYMBOL_ANALYZER, UNI_ANALYZER, events_index_body, live_index_body, state_index_body,
   },
-  translate::{LeafId, Sort, SortKey, TextLeaf, leaf_query},
+  translate::{LeafId, Sort, SortKey, TextLeaf},
 };
 
 /// Client settings.
@@ -35,6 +35,29 @@ pub struct Config {
   pub timeout: Duration,
   /// TCP connect timeout.
   pub connect_timeout: Duration,
+  /// The account; None sends no `authorization` header.
+  pub credentials: Option<Credentials>,
+}
+
+/// An account of OpenSearch's security plugin (HTTP basic). Its `Debug` hides it.
+#[derive(Clone, Debug)]
+pub struct Credentials(header::HeaderValue);
+
+impl Credentials {
+  /// Read the file's one line, `user:password`. The error never holds what the file says.
+  pub fn read(path: &Path) -> std::io::Result<Self> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not one user:password");
+    let text = std::fs::read_to_string(path)?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let filled = |(user, password): (&str, &str)| !user.is_empty() && !password.is_empty();
+    if line.contains(char::is_whitespace) || !line.split_once(':').is_some_and(filled) {
+      return Err(invalid());
+    }
+    let value = format!("Basic {}", base64::prelude::BASE64_STANDARD.encode(line));
+    let mut value = header::HeaderValue::from_str(&value).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    Ok(Self(value))
+  }
 }
 
 impl Default for Config {
@@ -43,6 +66,7 @@ impl Default for Config {
       url: "http://127.0.0.1:9200".into(),
       timeout: Duration::from_secs(2),
       connect_timeout: Duration::from_millis(500),
+      credentials: None,
     }
   }
 }
@@ -202,6 +226,22 @@ pub struct SearchHit {
   pub key: SortKey,
   pub event: Option<Event>,
   pub origin_seq: Option<u64>,
+  /// The query spans of the text leaves it matched (`matched_queries`, see
+  /// [`crate::translate::named`]).
+  pub matched: Vec<argus_query::Span>,
+}
+
+/// One hit of [`Client::select`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectHit {
+  pub event: Event,
+  pub origin_seq: u64,
+  /// The Laya version of its scores; None before it is scored.
+  pub ml: Option<String>,
+  /// The ruri version of its embedding; None before it is embedded (mapping 6).
+  pub emb_v: Option<String>,
+  /// The hit's sort values (`search_after` of the next page).
+  pub sort: Vec<Value>,
 }
 
 /// One document of the change feed: an event and its `origin_seq`.
@@ -209,6 +249,15 @@ pub struct SearchHit {
 pub struct FeedDoc {
   pub origin_seq: u64,
   pub event: Event,
+}
+
+/// A profile (kind 0) as [`Client::profiles`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+  pub origin_seq: u64,
+  pub pubkey: argus_nostr::Pubkey,
+  pub created_at: u64,
+  pub content: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,6 +314,7 @@ pub struct Client {
   /// The base URL without a trailing slash.
   base: String,
   timeout: Duration,
+  credentials: Option<Credentials>,
 }
 
 impl std::fmt::Debug for Client {
@@ -295,6 +345,7 @@ impl Client {
       http,
       base: url.as_str().trim_end_matches('/').to_owned(),
       timeout: config.timeout,
+      credentials: config.credentials,
     })
   }
 
@@ -550,11 +601,20 @@ impl Client {
         if event.as_ref().is_some_and(|event: &Event| event.id != id) {
           return Err(Error::Decode);
         }
+        let matched = crate::translate::matched_spans(
+          hit
+            .get("matched_queries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+        );
         Ok(SearchHit {
           id,
           key,
           event,
           origin_seq,
+          matched,
         })
       })
       .collect::<Result<_, Error>>()?;
@@ -568,15 +628,111 @@ impl Client {
     })
   }
 
+  /// The counts of an [`crate::aggregate::aggregate_body`] in `index`. `timed_out` or failed
+  /// shards are [`Error::Incomplete`]: never partial counts.
+  pub async fn aggregate(
+    &self,
+    index: &str,
+    body: &Value,
+  ) -> Result<crate::aggregate::Aggregation, Error> {
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_search?allow_partial_search_results=false"),
+        Some(Body::Json(body.clone())),
+      )
+      .await?;
+    complete(&response)?;
+    crate::aggregate::decode(&response).ok_or(Error::Decode)
+  }
+
+  /// The recent topics of a [`crate::topics::topics_body`] and the posts sampled; a timed-out
+  /// answer is [`Error::Incomplete`].
+  pub async fn topics(
+    &self,
+    index: &str,
+    body: &Value,
+  ) -> Result<(Vec<crate::topics::Topic>, u64), Error> {
+    let response = self
+      .send(
+        Method::POST,
+        &format!("/{index}/_search?allow_partial_search_results=false"),
+        Some(Body::Json(body.clone())),
+      )
+      .await?;
+    complete(&response)?;
+    crate::topics::decode(&response).ok_or(Error::Decode)
+  }
+
+  /// Up to `size` profiles (kind 0) of the event alias with `origin_seq` in `(after, upto]`, not
+  /// expired at `now`, in ascending `origin_seq` order: serve's bot list (`is:bot`). Only the
+  /// author, time and content are read. `bot_word` keeps only profiles whose text has the word
+  /// `bot` (the full load: a profile with `"bot": true` has it; few profiles do). The
+  /// index keeps only the newest profile of an author, so a changed profile comes again with a
+  /// higher `origin_seq`.
+  pub async fn profiles(
+    &self,
+    after: u64,
+    upto: u64,
+    now: u64,
+    size: usize,
+    bot_word: bool,
+  ) -> Result<Vec<Profile>, Error> {
+    if upto <= after || size == 0 {
+      return Ok(Vec::new());
+    }
+    let mut filter = vec![
+      json!({"range": {"origin_seq": {"gt": long(after), "lte": long(upto)}}}),
+      json!({"term": {"kind": 0}}),
+    ];
+    if bot_word {
+      filter.push(json!({"match": {"content": "bot"}}));
+    }
+    let body = json!({
+      "query": {"bool": {
+        "filter": filter,
+        "must_not": [{"range": {"expiration": {"lte": long(now)}}}]
+      }},
+      "sort": [{"origin_seq": {"order": "asc"}}],
+      "size": size,
+      "track_total_hits": false,
+      "_source": ["event.pubkey", "event.created_at", "event.content", "origin_seq"],
+    });
+    let path = format!("/{EVENTS_ALIAS}/_search?allow_partial_search_results=false");
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body)))
+      .await?;
+    complete(&response)?;
+    hits(&response)?
+      .iter()
+      .map(|hit| {
+        let source = hit.get("_source").ok_or(Error::Decode)?;
+        let profile = || -> Option<Profile> {
+          Some(Profile {
+            origin_seq: source.get("origin_seq")?.as_u64()?,
+            pubkey: source.pointer("/event/pubkey")?.as_str()?.parse().ok()?,
+            created_at: source.pointer("/event/created_at")?.as_u64()?,
+            content: source.pointer("/event/content")?.as_str()?.to_owned(),
+          })
+        };
+        profile().ok_or(Error::Decode)
+      })
+      .collect()
+  }
+
   /// Up to `size` documents of the event alias with `origin_seq` in `(after, upto]`, in
   /// ascending `origin_seq` order, with their events (the live feed). Fewer than `size` means
-  /// there are no more in the range now.
+  /// there are no more in the range now. Lists of people ([`crate::HIDDEN_KINDS`]) are left out: they
+  /// are never delivered, and at up to 1 MiB each a page of them would not fit a response.
   pub async fn feed(&self, after: u64, upto: u64, size: usize) -> Result<Vec<FeedDoc>, Error> {
     if upto <= after || size == 0 {
       return Ok(Vec::new());
     }
     let body = json!({
-      "query": {"range": {"origin_seq": {"gt": long(after), "lte": long(upto)}}},
+      "query": {"bool": {
+        "filter": [{"range": {"origin_seq": {"gt": long(after), "lte": long(upto)}}}],
+        "must_not": [{"terms": {"kind": crate::HIDDEN_KINDS}}],
+      }},
       "sort": [{"origin_seq": {"order": "asc"}}],
       "size": size,
       "track_total_hits": false,
@@ -592,6 +748,50 @@ impl Client {
       .map(|hit| match source_of(hit)? {
         (Some(event), Some(origin_seq)) => Ok(FeedDoc { origin_seq, event }),
         _ => Err(Error::Decode),
+      })
+      .collect()
+  }
+
+  /// The scorer's selection (design §5.2): a `_search` of the event alias with `body` (its own
+  /// query, sort and size; `_source` must name `event`, `origin_seq`, `ml` and `emb_v`). Each hit
+  /// with its event, `origin_seq`, `ml` and `emb_v` versions (None before scoring) and raw sort
+  /// values.
+  pub async fn select(&self, body: &Value) -> Result<Vec<SelectHit>, Error> {
+    let path = format!("/{EVENTS_ALIAS}/_search?allow_partial_search_results=false");
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body.clone())))
+      .await?;
+    complete(&response)?;
+    hits(&response)?
+      .iter()
+      .map(|hit| {
+        let (event, origin_seq) = source_of(hit)?;
+        let (Some(event), Some(origin_seq)) = (event, origin_seq) else {
+          return Err(Error::Decode);
+        };
+        let id_matches = hit.get("_id").and_then(Value::as_str) == Some(event.id.to_hex().as_str());
+        if !id_matches {
+          return Err(Error::Decode);
+        }
+        let version = |field: &str| match hit.pointer(&format!("/_source/{field}")) {
+          None | Some(Value::Null) => Ok(None),
+          Some(Value::String(version)) => Ok(Some(version.clone())),
+          Some(_) => Err(Error::Decode),
+        };
+        let ml = version("ml")?;
+        let emb_v = version("emb_v")?;
+        let sort = hit
+          .get("sort")
+          .and_then(Value::as_array)
+          .cloned()
+          .unwrap_or_default();
+        Ok(SelectHit {
+          event,
+          origin_seq,
+          ml,
+          emb_v,
+          sort,
+        })
       })
       .collect()
   }
@@ -720,19 +920,17 @@ impl Client {
     leaves: &'a [TextLeaf],
   ) -> Result<Option<&'a TextLeaf>, Error> {
     for leaf in leaves {
-      let mut empty = true;
-      for analyzer in [GRAM_QUERY_ANALYZER, SYMBOL_ANALYZER, UNI_ANALYZER] {
-        if !self
-          .analyze(index, analyzer, &nfkc(&leaf.text))
-          .await?
-          .is_empty()
-        {
-          empty = false;
-          break;
+      for text in leaf.analysed() {
+        let mut empty = true;
+        for analyzer in [GRAM_QUERY_ANALYZER, SYMBOL_ANALYZER, UNI_ANALYZER] {
+          if !self.analyze(index, analyzer, &nfkc(text)).await?.is_empty() {
+            empty = false;
+            break;
+          }
         }
-      }
-      if empty {
-        return Ok(Some(leaf));
+        if empty {
+          return Ok(Some(leaf));
+        }
       }
     }
     Ok(None)
@@ -760,15 +958,13 @@ impl Client {
     })
   }
 
-  /// Register leaves (id, text) with `refresh=true`: visible to the next percolate on return.
-  pub async fn put_leaves(&self, leaves: &[(LeafId, String)]) -> Result<(), Error> {
+  /// Register leaves (id, stored query: [`TextLeaf::stored_query`]) with `refresh=true`: visible
+  /// to the next percolate on return.
+  pub async fn put_leaves(&self, leaves: &[(LeafId, Value)]) -> Result<(), Error> {
     let mut body = Vec::new();
-    for (id, text) in leaves {
+    for (id, query) in leaves {
       ndjson(&mut body, &json!({"index": {"_id": id.as_str()}}))?;
-      ndjson(
-        &mut body,
-        &json!({"leaf": id.as_str(), "query": leaf_query(text, false)}),
-      )?;
+      ndjson(&mut body, &json!({"leaf": id.as_str(), "query": query}))?;
     }
     self.live_bulk(body, leaves.len()).await
   }
@@ -1022,7 +1218,7 @@ impl Client {
       .map(drop)
   }
 
-  /// Every request goes through here (the TLS/basic-auth hook point). Returns the parsed JSON
+  /// Every request goes through here. Returns the parsed JSON
   /// body of a 2xx response; other statuses become [`Error::Status`].
   pub(crate) async fn send(
     &self,
@@ -1053,6 +1249,9 @@ impl Client {
       .method(method)
       .uri(format!("{}{path}", self.base))
       .header(header::CONTENT_TYPE, content_type);
+    if let Some(Credentials(value)) = &self.credentials {
+      request = request.header(header::AUTHORIZATION, value.clone());
+    }
     if let Some(opaque_id) = opaque_id {
       request = request.header("x-opaque-id", opaque_id);
     }
@@ -1076,10 +1275,11 @@ impl Client {
     let (status, body) = tokio::time::timeout(self.timeout, exchange)
       .await
       .map_err(|_| Error::Timeout)??;
-    let value: Value = if body.is_empty() {
-      Value::Null
-    } else {
-      serde_json::from_slice(&body).map_err(|_| Error::Decode)?
+    let value: Value = match serde_json::from_slice(&body) {
+      Ok(value) => value,
+      // A refusal may be plain text: the security plugin's 401, and its 503 while it starts.
+      Err(_) if body.is_empty() || !status.is_success() => Value::Null,
+      Err(_) => return Err(Error::Decode),
     };
     if !status.is_success() {
       let error = value.get("error");
@@ -1239,6 +1439,72 @@ mod tests {
       Error::Timeout,
     ] {
       assert!(!other.is_document_rejected(), "{other:?}");
+    }
+  }
+
+  #[test]
+  fn an_account_is_one_line_and_is_never_printed() {
+    let path = std::env::temp_dir().join(format!("argus-os-account-{}", std::process::id()));
+    let read = |text: &str| {
+      std::fs::write(&path, text).unwrap();
+      Credentials::read(&path)
+    };
+    let account = read("argus-serve:s:e\n").unwrap();
+    assert_eq!(account.0, "Basic YXJndXMtc2VydmU6czpl");
+    assert_eq!(format!("{account:?}"), "Credentials(Sensitive)");
+    for bad in [
+      "",
+      "\n",
+      "argus-serve",
+      ":s",
+      "argus-serve:",
+      "a:b\nc:d\n",
+      "a:b c",
+      "a:b\r\n",
+    ] {
+      let error = read(bad).unwrap_err().to_string();
+      assert_eq!(error, "not one user:password", "{bad:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(Credentials::read(&path).is_err());
+  }
+
+  /// The security plugin refuses in plain text: the status must reach the log and the retries.
+  #[tokio::test]
+  async fn a_plain_text_refusal_keeps_its_status() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    for (status, body) in [
+      (401, "Unauthorized"),
+      (503, "OpenSearch Security not initialized."),
+      (200, "not JSON"),
+    ] {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let url = format!("http://{}", listener.local_addr().unwrap());
+      tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await.unwrap();
+        let answer = format!(
+          "HTTP/1.1 {status} x\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{body}",
+          body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+      });
+      let client = Client::new(Config {
+        url,
+        ..Config::default()
+      })
+      .unwrap();
+      let error = client.refresh("x").await.unwrap_err();
+      match status {
+        200 => assert!(matches!(error, Error::Decode), "{error:?}"),
+        _ => {
+          assert!(
+            matches!(error, Error::Status { status: got, .. } if got == status),
+            "{error:?}"
+          );
+          assert_eq!(error.is_retryable(), status == 503);
+        }
+      }
     }
   }
 

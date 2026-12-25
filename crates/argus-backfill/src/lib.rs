@@ -188,18 +188,24 @@ const NEG_SPLIT_COUNT: u64 = 50_000;
 /// A window with more events of one kind than this cannot be verified, as in ingest's reconcile.
 const MAX_WINDOW_COUNT: u64 = 250_000;
 
+///
+/// `kinds` replaces the source's kinds and the deletions (kind 5) that are fetched with them: a
+/// one-shot fetch of the kinds listed only (each must be indexed), e.g. the follow lists (kind 3)
+/// before a source's kinds gain them.
 pub fn spool_relay(
   config: &argus_obs::Config,
   source_id: &str,
   window: argus_proto::Window,
+  kinds: Option<&[u16]>,
 ) -> Result<Report> {
-  spool_relay_with(config, source_id, window, &Tuning::default())
+  spool_relay_with(config, source_id, window, kinds, &Tuning::default())
 }
 
 fn spool_relay_with(
   config: &argus_obs::Config,
   source_id: &str,
   window: argus_proto::Window,
+  only: Option<&[u16]>,
   tuning: &Tuning,
 ) -> Result<Report> {
   use argus_artemis::relay::{QueryError, RateLimits, Relay, WINDOW_SCAN_BUDGET};
@@ -215,13 +221,28 @@ fn spool_relay_with(
     anyhow::bail!("backfill source must be a relay");
   };
   anyhow::ensure!(source.negentropy, "relay backfill requires negentropy");
-  let mut kinds = source.kinds.clone();
-  if kinds.is_empty() {
-    kinds.extend(argus_rules::INDEXED_KINDS);
-  }
-  kinds.push(5);
-  kinds.sort_unstable_by_key(|kind| (*kind != 5, *kind));
-  kinds.dedup();
+  let kinds = match only {
+    Some(only) => {
+      anyhow::ensure!(
+        !only.is_empty() && only.iter().copied().all(argus_rules::is_indexed_kind),
+        "backfill kinds must be indexed kinds"
+      );
+      let mut kinds = only.to_vec();
+      kinds.sort_unstable();
+      kinds.dedup();
+      kinds
+    }
+    None => {
+      let mut kinds = source.kinds.clone();
+      if kinds.is_empty() {
+        kinds.extend(argus_rules::INDEXED_KINDS);
+      }
+      kinds.push(5);
+      kinds.sort_unstable_by_key(|kind| (*kind != 5, *kind));
+      kinds.dedup();
+      kinds
+    }
+  };
   let now = || {
     SystemTime::now()
       .duration_since(UNIX_EPOCH)

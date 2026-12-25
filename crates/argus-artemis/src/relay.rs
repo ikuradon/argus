@@ -672,6 +672,36 @@ pub struct Page {
   pub anonymous: usize,
   /// Every EVENT frame of the answer, decodable or not.
   pub frames: usize,
+  /// The oldest `created_at` that could be read, of the events and of the malformed frames.
+  pub oldest: Option<u64>,
+}
+
+impl Page {
+  fn see(&mut self, created_at: u64) {
+    self.oldest = Some(
+      self
+        .oldest
+        .map_or(created_at, |oldest| oldest.min(created_at)),
+    );
+  }
+
+  /// Where a walk goes on below this page, asked for with `until` and `limit`; none at the end.
+  /// `until` is inclusive, so the next page repeats the oldest second; one that holds nothing older
+  /// is stepped over. Frames that do not decode never stop the walk: their time counts too, and a
+  /// page without any readable time ends it unless the page was full.
+  pub fn next(&self, until: Option<u64>, limit: usize) -> Result<Option<u64>, QueryError> {
+    match self.oldest {
+      Some(oldest) if until == Some(oldest) => Ok(oldest.checked_sub(1)),
+      Some(oldest) => Ok(Some(oldest)),
+      None if self.frames < limit => Ok(None),
+      None => Err(QueryError::Limit),
+    }
+  }
+
+  /// EVENT frames that did not decode.
+  pub fn unreadable(&self) -> usize {
+    self.malformed.len() + self.anonymous + self.untimed
+  }
 }
 
 #[derive(Default)]
@@ -1202,9 +1232,31 @@ impl Relay {
   }
 
   pub fn history_page(&self, until: Option<u64>, limit: usize) -> Result<Page, QueryError> {
+    self.page_of(vec![5], until, limit)
+  }
+
+  /// [`Self::history_page`] of other kinds.
+  pub fn page_of(
+    &self,
+    kinds: Vec<u16>,
+    until: Option<u64>,
+    limit: usize,
+  ) -> Result<Page, QueryError> {
+    self.page_between(kinds, 0, until, limit)
+  }
+
+  /// [`Self::page_of`] back to `since`.
+  pub fn page_between(
+    &self,
+    kinds: Vec<u16>,
+    since: u64,
+    until: Option<u64>,
+    limit: usize,
+  ) -> Result<Page, QueryError> {
     let mut filter = Filter::default();
     // Always name the kind: the relay refuses a filter that can match kinds 4 and 1059.
-    filter.kinds = Some(vec![5]);
+    filter.kinds = Some(kinds);
+    filter.since = (since > 0).then_some(since);
     filter.until = until;
     filter.limit = Some(limit);
     let id = subscription("page");
@@ -1225,6 +1277,7 @@ impl Relay {
           return Err(QueryError::Protocol(ProtocolDetail::ResponseFilter));
         }
         page.frames += 1;
+        page.see(event.created_at);
         page.events.push(event);
         Ok(None)
       }
@@ -1239,6 +1292,7 @@ impl Relay {
           return Err(QueryError::Protocol(ProtocolDetail::ResponseFilter));
         }
         page.frames += 1;
+        frame.created_at.into_iter().for_each(|at| page.see(at));
         match (frame.created_at, frame.id) {
           (None, _) => page.untimed += 1,
           (Some(_), Some(id)) => {
@@ -1443,5 +1497,25 @@ mod request_budget_tests {
       wait >= Duration::from_millis(249) && wait <= Duration::from_millis(251),
       "{wait:?}"
     );
+  }
+}
+
+#[cfg(test)]
+mod page_tests {
+  use super::*;
+
+  #[test]
+  fn a_walk_passes_what_it_cannot_read() {
+    let page = |oldest, frames| Page {
+      oldest,
+      frames,
+      ..Page::default()
+    };
+    assert_eq!(page(Some(7), 3).next(None, 10).unwrap(), Some(7));
+    assert_eq!(page(Some(7), 1).next(Some(7), 10).unwrap(), Some(6));
+    assert_eq!(page(Some(0), 1).next(Some(0), 10).unwrap(), None);
+    assert_eq!(page(None, 0).next(Some(7), 10).unwrap(), None);
+    assert_eq!(page(None, 1).next(Some(7), 10).unwrap(), None);
+    assert!(page(None, 10).next(Some(7), 10).is_err());
   }
 }

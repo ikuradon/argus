@@ -1,0 +1,38 @@
+# Who a request is from. accounts.sh puts the values of the host in place of @…@ and leaves the provider out while it has none.
+_meta:
+  type: config
+  config_version: 2
+config:
+  dynamic:
+    http:
+      anonymous_auth_enabled: false
+      xff: { enabled: false }
+    do_not_fail_on_forbidden: false
+    kibana:
+      multitenancy_enabled: false
+      server_username: argus-dashboards
+      index: '.argus-dashboards'
+    authc:
+      accounts:
+        http_enabled: true
+        order: 0
+        http_authenticator: { type: basic, challenge: false }
+        authentication_backend: { type: internal }
+      # The ID token that Dashboards got at the login, checked against the key of the provider that is written here:
+      # OpenSearch asks nobody and has no way out. `noop` and no `authz`: nothing about the caller is cached.
+      provider:
+        http_enabled: true
+        order: 1
+        http_authenticator:
+          type: jwt
+          challenge: false
+          config:
+            signing_key: ['@KEYS@']
+            required_issuer: '@ISSUER@'
+            required_audience: '@CLIENT@'
+            roles_key: groups
+            # Nobody from the provider is one of the accounts, whatever it calls them.
+            forbidden_subjects:
+              [argus-ingest, argus-serve, argus-scorer, argus-monitor, argus-dashboards, argus-emergency, argus-admin]
+            jwt_clock_skew_tolerance_seconds: 30
+        authentication_backend: { type: noop }

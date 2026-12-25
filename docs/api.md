@@ -3,7 +3,7 @@
 serve が外に出す口の契約。検索文の書き方は [検索文法](query-grammar.md)、設定のキーは
 [設定の一覧](configuration.md#2-argustoml-serve)、仕組みは [構成](architecture.md#4-serve-検索と配信)。
 
-serve は OpenSearch だけで検索する（以前の tantivy バックエンドは取り除いた。[構成 §6](architecture.md#6-tantivy-の現状)）。
+serve は OpenSearch だけで検索する。
 
 ## 1. 口の一覧
 
@@ -12,6 +12,8 @@ serve は OpenSearch だけで検索する（以前の tantivy バックエン�
 | HTTP（`[serve] listen`） | `GET /` | WebUI（[§6](#6-webui-の配信)）。`Accept: application/nostr+json` なら NIP-11 |
 | | `POST /api/search` | 検索（[§3.1](#31-post-apisearch)） |
 | | `POST /api/query/parse` | 検索文の解析だけ（[§3.2](#32-post-apiqueryparse)） |
+| | `POST /api/aggregate` | 一致した投稿の件数の推移と種類ごとの件数（[§3.5](#35-post-apiaggregate)） |
+| | `POST /api/topics` | 最近の投稿で目立つ語（[§3.6](#36-post-apitopics)。アドオン D） |
 | | `GET /assets/…` など | WebUI の静的なファイル |
 | WebSocket（`[serve] ws_listen`） | NIP-01 の文 | NIP-50 の検索 REQ、NIP-45 の COUNT（[§4](#4-websocket-nip-50-と-nip-45)）、それ以外は入口（[§5](#5-入口)） |
 | 指標（`[serve] metrics_listen`） | `GET /metrics` | Prometheus 形式。監視用のネットワークだけ |
@@ -38,30 +40,32 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
   1 回だけ）。違えば 415。本文は 16 KiB まで（超えると 413 `body_too_large`）、応答は 16 MiB まで。
 - 期限: ヘッダー 5 秒、本文 5 秒、検索 5 秒、応答の送信 5 秒、接続全体 20 秒。HTTP は要求ごとに
   接続を閉じる。
-- 検索語は URL やアクセスログに入れない（POST の本文で送る）。応答とエラーは
-  `Cache-Control: no-store`。
+- API の検索語は URL やアクセスログに入れない（POST の本文で送る）。応答とエラーは
+  `Cache-Control: no-store`。例外は WebUI の共有用リンクと登録した検索エンジン（[§6](#6-webui-の配信)）:
+  式が `GET /?q=` の URL に入る。serve は URL を記録せず、前段の静的配信の経路はアクセスログと
+  トレースを付けない（この経路のアクセスログを有効にしない）。
 - エラーは `{code,message,span?}`。`span` は `{start,end}`（検索文の UTF-8 のバイト位置、終わりは
   含まない）。
 
 | 状態 | 主な `code` |
 | --- | --- |
-| 400 | 構文の誤り、`invalid_cursor`、`sort_conflict`、`invalid_date`（`since:`・`until:` が `YYYY-MM-DD` でない）、`empty_analysis`、`search_required`、`filter_limit` |
+| 400 | 構文の誤り、`invalid_cursor`、`sort_conflict`、`invalid_step`（反応の数の段でない値）、`invalid_date`（`since:`・`until:` が `YYYY-MM-DD` でない）、`empty_analysis`、`search_required`、`filter_limit`、`following_too_large`（`following:` の一覧が 20,000 人を超える、1 ページで 5 人以上の `following:`、一覧が合わせて 40,000 人を超える）、`too_many_bot_filters`（1 ページ・1 つの REQ・COUNT で `is:bot` が 5 つ以上）、`invalid_mode`（[§3.4](#34-意味検索)）、`me_required`・`invalid_me_placement`（[§3.7](#37-フィードfeed)） |
 | 408 | ヘッダーか本文の期限切れ |
 | 409 | `cursor_expired` |
 | 413 | `body_too_large` |
 | 415 | メディア型か charset の誤り |
-| 422 | 未対応（`live_requires_websocket`、`offset_requires_websocket` など）、費用の超過、解決できない NIP-05、1 件だけで応答の上限を超える |
+| 422 | 未対応（`live_requires_websocket`、`offset_requires_websocket`、`unsupported_mode`、`sort_needs_keywords` など）、`unsupported_operator`（文法 7 の演算子を、索引の mapping が 7 より前の間に使った、または反応の数の演算子・並びを、サーバが数えていない間に使った。0 件とは答えない）、費用の超過、解決できない NIP-05、リストの誤り（`list_not_found`・`list_empty`・`list_too_large`）、フィードの誤り（`feed_not_found`・`invalid_feed`・`unsupported_feed`・`feed_too_large`・`feed_too_deep`・`feed_cycle`。[§3.7](#37-フィードfeed)）、1 件だけで応答の上限を超える |
 | 429 | レートの超過（`Retry-After`） |
-| 503 | 混雑、`search_unavailable`（OpenSearch に届かない・時間切れ・部分結果、mirror の状態が無い、索引の mapping が 4 より古い） |
+| 503 | 混雑、`search_unavailable`（OpenSearch に届かない・時間切れ・部分結果、mirror の状態が無い、索引の mapping が 4 より古い）、`semantic_busy`・`semantic_unavailable`（[§3.4](#34-意味検索)） |
 
 ## 3. HTTP の検索 API
 
 ### 3.1 `POST /api/search`
 
-本文は次のどちらかの形。応答はどちらも `{hits:[{event,score}],next_cursor,generation}`。
+本文は次のどちらかの形。応答はどちらも `{hits:[{event,score,matched?}],next_cursor,generation,warnings?}`。`matched` は、その投稿が一致した文字の葉（語・引用・近接・前方一致）の検索文の中の位置 `[{start,end}]`（UTF-8 のバイト、終わりは含まない）で、一つ以上あるときだけ付く（OpenSearch の named query の `matched_queries`。強調表示用。文字の葉ごとに `bool` で包んで `_name` を `s<start>-<end>` にする。highlighter は使わない。WebUI は REQ で検索するので、この欄ではなく同じ AST の肯定の葉から印を付ける）。`sort:relevance` の点数は一致の強さに新しさの係数（`(2 + 2^(-経過/3 日)) / 2` に比例。作成時刻の `exp` の減衰、基準は 1 時間ごとに丸めた今。古い投稿に比べて 0 日で 1.5 倍、3 日で 1.25 倍、1 か月で約 1 倍。100 万件の合成データで、よく出る語の上位 20 件のうち新しさなしの上位と同じものが 2 倍では 3 件前後、1.5 倍では 6 件）を掛けたもの（OpenSearch の `function_score`。HTTP のページの間はカーソルが評価の時刻と PIT を保つので順位は動かない。NIP-50 の `offset:` のページは REQ ごとの時刻で決めるので、時刻の境をまたぐと重なりや抜けがありうる）。`similar:` には掛けない（`more_like_this` は索引の多くに一致し、`function_score` は一致したすべてを点数付けするので 100 万件で約 6 倍遅い）。ふつうの `sort:relevance` は 100 万件の合成データで p50 21 ms（新しさなし 31 ms）。`matched` は否定の下の葉を含まない。`warnings` は結果についての警告の配列で、あるときだけ付く（`following_unknown`: `following:` の公開鍵のフォローの一覧が索引に無いか有効期限が切れていて、その条件は何にも一致しない。`unknown_operator`: 知らないキーの演算子のように見える語があり、語として探した。そのときは `unknown_operators` も付く。[§3.2](#32-post-apiqueryparse)）。
 
 - **`{q, limit?, cursor?, sort?}`**: `q` が検索文。`limit` は既定 20、1〜100。`sort` は
-  `"newest"` か `"relevance"`（検索文の `sort:` と同じ。両方あって違えば 400 `sort_conflict`）。
+  `"newest"`・`"relevance"`・`"top"`・`"hot"`（検索文の `sort:` と同じ。両方あって違えば 400 `sort_conflict`）。
 - **`{filter, cursor?}`**: `filter` は NIP-01 のフィルタ 1 個（REQ に書くのと同じ JSON）。
   `search` が検索文（必須。無ければ 400 `search_required`）、`limit` がページの件数（既定 20、
   1〜100）。`ids`・`authors`・`kinds`・`since`・`until`・`#x` は REQ と同じく結果を絞る（一覧の上限も
@@ -78,12 +82,23 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
 - `event` は署名付きの元のイベント（索引の `_source.event`）。`generation` は検索した時点の mirror の状態の位置 `{store_id,batch}`（`batch` は mirror が写し終えた ingest の確定の番号）。
 - 順序: 既定は新しい順（`created_at` の降順、同じ時刻は ID の昇順）で、`score` は `null`。
   `sort:relevance` はスコア順（同点は新しい順・ID の昇順）で、`score` は OpenSearch のスコアの
-  100 万倍を丸めた整数。
+  100 万倍を丸めた整数。`sort:top`・`sort:hot` は[反応の数](query-grammar.md#反応の数)による順で、`score` は
+  その値の 100 万倍（反応の数そのものは返さない）。ページの送り方は `sort:relevance` と同じ（PIT、1,000 件まで）。
+  意味検索・`similar:` とは一緒に使えない（422 `sort_needs_keywords`）。
 - 検索の範囲は、mirror が OpenSearch に写し終えた位置 P（`argus-mirror-state` の `max_seq`）まで。
   続きのページは最初のページの P を使う。mirror の状態が無いときは 503 `search_unavailable`。
 - 各ヒットは期限（NIP-40）、kind、wire の条件を確かめてから返す。削除は mirror が索引から消した時点で
   検索から消える（serve はストアに問い合わせない）。落ちたヒットはそのまま消費し、同じ問いの続きを
   最大 3 ページまで取り直して、そこまでの結果を返す（落ちたヒットが多くてもエラーにしない）。
+
+**`per_author:N`。** 1 ページの中で同じ投稿者の投稿を N 件までにする。残りを埋めるため `limit` の 4 倍を読み、
+足りなければ最大 3 ページ読み足して打ち切るので、ページは `limit` より短いことがある（`next_cursor` があれば続く）。次のページでは
+数え直す。REQ では最初の結果のフィルタごとに同じ数え方、live では購読ごとに同じ投稿者へ 1 時間に N 件まで
+（最初の結果は数えない）。COUNT は反映しない。
+
+**同義語。** 引用しない語が[同義語](query-grammar.md#同義語)の辞書にあれば、同じ組の語も探し、答えに
+`synonyms: [{span:{start,end}, words:[…]}]` を付ける（無ければ項目ごと省く）。加えた語に一致したヒットの `matched` は、
+書いた語の位置を指す。COUNT・REQ・新着・`/api/aggregate` も同じように広げる（WebSocket には知らせる欄が無い）。
 
 **カーソル。** 続きのページは `next_cursor` を `cursor` に入れて同じ本文で求める。
 
@@ -97,22 +112,122 @@ HTTP の待ち受けへの Upgrade は 400 `http_listener`、WebSocket の待ち
   処理中で閉じられないときだけ新しいスコア順の検索を 503 `search_unavailable` にする。PIT を開けない
   ときも 503。
 
+**kind 3 は返さない。** フォローの一覧（kind 3）は `following:` のためだけに索引に置き、検索・COUNT・live の
+結果には出さない。`kind:3` やフィルタの `kinds:[3]` は何にも一致しない。
+
+**kind 31890 は求めたときだけ返す。** フィードの定義は、利用者の書いた検索文に否定でない `kind:31890` があるか、フィルタの `kinds`・
+`ids` で名指ししたときだけ、検索・COUNT・件数の推移・live に入る。フィードの定義の中の `kind:31890` は数えない。
+
 **失敗。** OpenSearch に届かない、時間切れ、5xx、部分結果（シャードの失敗など）、ヒットの確認中に
 要求の期限や予算が尽きた場合は 503 `search_unavailable`。語が二つの解析のどちらでも空になる語・
 引用は 400 `empty_analysis`。
 
 ### 3.2 `POST /api/query/parse`
 
-`{q}` → `{grammar_version,ast,canonical,warnings}`（`grammar_version` は 3）。解析だけで、
-NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:` も受け付ける（`live:` には警告
+`{q}` → `{grammar_version,ast,canonical,warnings,unknown_operators,synonyms}`（`grammar_version` は 10）。
+`unknown_operators` は知らないキーの演算子のように見える語（`colour:red`、`-form:x`）の配列で、それぞれ
+`{key, span, suggestion?, planned?}`（`key` は書いたままのキー、`span` はキーとコロンの UTF-8 バイト範囲、
+`suggestion` は近いキーの正規形、`planned` は予定のキーの印。今は予定のキーが無いので付かない）。一つでもあれば
+`warnings` に `unknown_operator` が入る。その語は語として探す（[検索文法](query-grammar.md#知らないキーの警告)）。解析だけで、
+NIP-05 の通信も索引への問い合わせもしない。`synonyms` は[同義語](query-grammar.md#同義語)も探す語の配列
+`{span, words}`（無ければ空。`ast` と `canonical` は書いたまま）。`live:`・`offset:` も受け付ける（`live:` には警告
 `ignored_live` を返す）。AST の形と例は
 [検索文法](query-grammar.md) と [共有ベクトル](../tests/query-vectors.json)。WebUI は検索文の解析を
 これに任せる。
 
 ### 3.3 予約したパス
 
-`/api/similar`・`/api/profiles` は意味検索のための予約で、今は 404。検索文の `mode:` は `keyword`
-だけを受け付ける。
+`/api/similar`・`/api/profiles` は意味検索のための予約で、今は 404。
+
+### 3.4 意味検索
+
+検索文の `mode:semantic` は意味の近さで、`mode:hybrid` は語の一致の後に意味の近い投稿を続けて返す
+（`mode:keyword` が既定）。設定 `[serve.semantic] enabled` が偽なら 422 `unsupported_mode`。
+
+- **問いの文。** 検索文の肯定の語と引用を空白でつないだもの（ruri-v3 の `検索クエリ: ` を前に付けて
+  埋め込む）。否定の語、キー付きの条件（`from:`・`since:`・`has:` など）、修飾子、wire の条件は結果を
+  絞るだけで順位には効かない。肯定の語が無ければ 400 `invalid_mode`。肯定の語と別の条件を OR で並べた枝
+  （`猫 OR has:video`）は、その OR 全体を絞り込みに使わない（語は順位に効くだけなので、「語または動画」を
+  「動画だけ」に狭めない）。否定の語は語の検索と同じく、どちらの解析でも空なら 400 `empty_analysis`。
+- **対象。** 既定は投稿（kind 1・30023 など投稿の kind）。`kind:0`（検索文かフィルタの `kinds`）だけなら
+  プロフィールを探す。プロフィールと投稿を一つの問いで混ぜると 400 `invalid_mode`。serve の埋め込みと
+  同じ版（`emb_v`）のベクトルを持つ文書だけが対象で、まだ埋め込まれていない文書は意味検索に出ない
+  （語の検索には出る）。
+- **件数と順序。** 近さの上位 100 件（k = 100、Lucene の 8x 圧縮を oversample 3 で再採点）までで、
+  `score` は OpenSearch のスコアの 100 万倍を丸めた整数（近い順、同点は新しい順・ID の昇順）。
+  `sort:newest` を書けばその 100 件を新しい順に並べる（`score` は付く）。`mode:semantic` の HTTP は
+  1 ページだけで `next_cursor` は無い。`limit` の既定は 20 なので、100 件すべては `"limit":100` で求める
+  （HTTP は `offset:` を受け付けない。REQ は `offset:` で 100 件の中を進める）。
+- **hybrid。** 語の検索（`sort:` に従う）をカーソルで送り、語の結果が尽きたページから、語の検索に
+  一致しない意味の近い投稿（上位 100 件）を同じページの残りと続きのページで返す。語の結果の
+  `score` は語の検索の規則、意味の結果は近さのスコア。
+- **失敗。** 索引にまだベクトルの欄が無い（mapping 6 より前、再構築の途中）は 503
+  `semantic_unavailable`。問いの埋め込みの枠（`embed_permits`）を 500 ms 待っても空かなければ 503
+  `semantic_busy`。同じ問いの文の埋め込みは serve の中に覚える（`cache_entries` 件）。
+
+### 3.5 `POST /api/aggregate`
+
+本文 `{q, bucket?, since?, until?}`（知らないキーは 400）。`bucket` は `hour` か `day`（JST の暦日。キーは JST の
+0 時の UNIX 秒）、省略時は期間が 3 日までなら `hour`、それより長ければ `day`。`until` は省略時と未来が今、`since`
+は省略時 `until - 7 日 + 1`。期間は `hour` で 14 日、`day` で 400 日まで（区間は 337・401 個まで）。超えるか空
+・負の期間は 400 `aggregate_range`。
+
+答えは `{grammar_version, bucket, since, until, times: [[区間の始め, 件数]…], kinds: [[kind, 件数]…],
+other_kinds, warnings, unknown_operators}`。`times` は期間のすべての区間を順に（0 件も）、`kinds` は多い順に 20 種類まで、
+残りは `other_kinds` に足す。式の `since:`・`until:` は期間の中で効く。公開位置までで、期限切れと kind 3 は
+数えない（検索と同じ）。`per_author:` は数に反映せず、警告 `ignored_per_author` を返す。
+
+上限: 同時に 2 つ、利用者のアドレスごとに 1 つ（超えると 503 `aggregate_busy`）。OpenSearch の timeout 2 秒と
+serve の期限（超えると 422 `query_too_expensive`。途中の件数は返さない）。語の一致だけ（`mode:semantic`・
+`mode:hybrid` は 422 `unsupported_mode`、`similar:` は 422 `unsupported_similar`）。WebUI の件数グラフは、開いている間だけ（開いたとき、期間か実行した検索が変わったとき）呼ぶ。要求ごとにアドレスのレート（§2.1）を 1 つ使う。
+
+### 3.6 `POST /api/topics`
+
+アドオン D。本文 `{range?, size?}`（知らないキーは 400）。`range` は `1h`・`6h`・`24h`（既定）・`7d`、`size` は
+1〜20（既定 10）。ほかは 400 `topics_range`。期間の公開位置までの kind 1・42・1111（期限切れを除く）から、
+`sampler`（シャードごとに期間全体から無作為に 200 件。点数を `seq` の `random_score` にし、種は 60 秒ごとに変わる（serve が答えを覚える長さ）。新しい順に取るとどの期間も同じ投稿になり、点数が一定だと文書番号の小さい古いセグメントの投稿になる）の上で `significant_text`（`content` の語、照合は
+`_source` の `event.content` を解析し直す。`filter_duplicate_text`、`min_doc_count` 3。シャードごとの `shard_min_doc_count` も 3 にして、1 件の投稿だけの語で候補が埋まらないようにする。シャード 1 つの索引で正確。シャードが増えると 2 件ずつのような語を落とし、`sampled` も 200 を超えうる）で目立つ語を選ぶ。
+URL の断片、1 字のかな・記号、3 字以下のひらがなだけの語は除く。
+
+期間ごとにその期間の投稿の語になる（7d は週の投稿全体から取り、直近の投稿には偏らない）。キャッシュなしの
+時間は、期間が長いほど、取り出す件数が多いほど延びる（散らばった投稿の `_source` を読むため）。200 件取り出して語が 1 つも残らないときは警告のログ
+（`phase = "topics_empty"`）を出す。
+
+bot の一覧（`is:bot`）の投稿者の投稿は取り出さない（`must_not` に `pubkey` の `terms`。背景は索引全体のまま）。
+決まった文面を繰り返す bot は、投稿の数は少なくても、一部の語の投稿の多くを占めるため。除いても時間はほとんど変わらない。
+一覧を読み終える前は 503 `search_unavailable`。
+
+答えは `{range, at, sampled, topics: [{text, count, background}]}`（`sampled` は取り出した件数、`count` はそのうち
+語を含む件数、`background` は索引全体の件数）。期間ごとの答えを serve が 60 秒覚えて使い回す（`at` は求めた時刻）。
+
+上限: `/api/aggregate` と同じ同時の枠（全体 2、アドレスごと 1。超えると 503 `aggregate_busy`）、OpenSearch の timeout
+2 秒と serve の期限（超えると 422 `query_too_expensive`）、要求ごとにアドレスのレート（§2.1）を 1 つ。覚えた答えがあれば枠を取らずに返す。スパムの絞り込みはしない。WebUI は最初の画面の「最近の話題」を開いたときだけ呼ぶ。
+
+### 3.7 フィード（`feed:`）
+
+`feed:<naddr>` は kind 31890 のイベント（NIP-FE の案、未採用）の定義を式の木に置き換える。HTTP の検索、件数の推移、COUNT、REQ、live は
+同じ一つの段（`argus-serve` の `feeds.rs`）を通る。読む形と上限は[文法](query-grammar.md#フィードと-me)、利用者向けの説明は
+[使い方](public-api.md#45-フィードfeed-と-me)。
+
+- 定義は要求のたびに索引（`argus-events`）から読む。アドレスごとに 1 回の検索で、入れ子は段ごとにまとめて読む。写しは持たないので、置き換え・
+  kind 5・NIP-40・NIP-62・拒否リストは次の要求から効く。ほかのリレーにも、`naddr` のリレーの手がかりにも問い合わせない。
+- `/api/query/parse` は索引を読まず、`feed:` を一つの条件として返す。
+- 見つからないフィードは 422 `feed_not_found`（0 件とは答えない）。扱わない条件が一つでもあれば全体を 422 `unsupported_feed` にする。
+- HTTP のカーソルは読んだ定義のイベント ID に結び付く。ページの間に変わると 409 `cursor_expired`。
+- `[serve] feeds` が `false` の間は 422 `unsupported_operator`。
+- 検索のログには今までどおり演算子の名前と数だけを書く（`feed`・`me`）。フィードのアドレス、定義、`me:` の値はログにも指標にも出さない。
+- 指標は `argus_serve_feeds_total{result}`。`result` は読んだ定義ごとに `ok` か上の `code`。
+
+### 3.8 人のリスト（`in:`）
+
+`in:<naddr>` は kind 30000 か 39089 の公開のメンバー（`p` タグ）を著者の集合にする。`following:` と同じ段（`argus-serve` の `following.rs`）で、
+フィードを展開した後に解決する。HTTP の検索、件数の推移、COUNT、REQ、live は同じ集合を使う。意味と上限は[文法](query-grammar.md#人のリスト)。
+
+- リストは要求のたびに索引から読む（番地ごとに 1 回の検索）。集合だけをイベント ID で覚え、覚えているリストは最新の ID だけを読む。後のページは、その時のリストをもう一度読む。
+- リストのイベントは `kinds`・`ids`・`#p`・`#d`・`kind:` で名指ししても**検索の結果に出ない**（フォローの一覧と同じ）。索引で探せるのは作者、kind、時刻、`d` だけで、
+  名前とメンバーは文書に付けた元のイベント（`_source.event`）にしか無い。「この人を載せているリスト」を尋ねる方法を作らないため。`search` の無い REQ は今までどおり後ろのリレーに渡る。
+- 検索のログには `in` の数だけを書く。番地、名前、メンバーはログにも指標にも誤りの文にも出さない。
+- 指標は `argus_serve_lists_total{result}`（`hit`・`miss`・`not_found`・`empty`・`too_large`）。
 
 ## 4. WebSocket: NIP-50 と NIP-45
 
@@ -122,6 +237,10 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 有効なら背後のリレーへ送り（[§5](#5-入口)）、無効なら `CLOSED` で断る。両方を一つの REQ に混ぜると
 `CLOSED`（`unsupported: search and filters without search in one request`）。
 
+NIP-50 には警告の欄が無いので、検索文に知らないキーの演算子のように見える語があると、REQ・COUNT の答えの前に
+`NOTICE` を一つ送る（`warning: unknown_operator colour:, form: (did you mean from:?) are searched as words`。
+キーは 4 つまで）。検索はその語で行い、答えは変わらない。
+
 **新しい順は live。** 新しい順（既定の `sort:newest`）の REQ は、最初の結果の `EVENT`（0 件以上）と
 `EOSE` の後も続き、新しく一致したイベントを配る（[§4.2](#42-live)）。クライアントの `CLOSE`、接続の
 終了、寿命（`ws_max_lifetime`）まで続くので、EOSE の後に要らなければ `CLOSE` を送る。
@@ -129,6 +248,22 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 **関連度順とページは一度きり。** どれか一つのフィルタが `sort:relevance` か `offset:N`（N ≥ 1）なら、
 その REQ は `EVENT`（0 件以上）、`EOSE`、`CLOSED`（`live updates only in newest order without offset:`）
 の順に返して終わる。`offset:0` は `offset:` が無いのと同じで live。
+
+**反応の数も一度きり。** `sort:top`・`sort:hot` は関連度順と同じ理由の `CLOSED` で終わる。`likes:`・`reposts:`・
+`zaps:`・`replies:` を含むフィルタが一つでもあれば、新しい順でも `CLOSED`（`live updates only without reaction counts`）
+で終わる（反応は投稿の後に付くので、新着の投稿は一致しない）。
+
+**意味検索は一度きり。** どれか一つのフィルタが `mode:semantic` か `mode:hybrid` なら、その REQ は
+`EVENT`、`EOSE`、`CLOSED`（`live updates only in keyword mode`）で終わる（[§3.4](#34-意味検索)）。
+`offset:N` は意味検索では上位 100 件の中を N 件飛ばし、hybrid では語の結果の後を数える。
+
+**`similar:` も一度きり。** どれか一つのフィルタに `similar:` があれば、その REQ は `EVENT`、`EOSE`、
+`CLOSED`（`live updates only without similar:`）で終わる。順位は既定で関連度順（`sort:` を書けばそれ）。
+投稿が索引に無いか本文が空なら `CLOSED`（`invalid: the post of similar: is not indexed or has no text`）。
+
+**索引がまだ持たない演算子。** 索引の mapping が 7 より前の間、文法 7 の演算子を含む REQ・COUNT は `CLOSED`
+（`unsupported: the search index does not have this operator yet`）で断る。サーバが反応を数えていない間の `likes:`・`reposts:`・
+`zaps:`・`replies:` と `sort:top`・`sort:hot` も同じ。
 
 **過去で終わる範囲も一度きり。** すべてのフィルタの `until` が現在より前なら、その REQ も `EOSE` の後に `CLOSED`（`live updates only without an until in the past`）
 で終える（`until` で遡る古いページなど）。後から索引に入った古い日付の投稿は、この REQ には
@@ -149,7 +284,7 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 `1000 − N` に切り詰め、どのページも先頭から 1,000 件の中に収まる。ページごとに別の時点の検索なので、
 重複はイベント ID で除く。新しい順の続きは REQ の `until` で取る（上限なし）。
 
-**順序。** HTTP と同じ（既定は新しい順、`sort:relevance` でスコア順）。
+**順序。** HTTP と同じ（既定は新しい順、`sort:relevance` でスコア順、`sort:top`・`sort:hot` で反応の数による順）。
 
 ### 4.2 live
 
@@ -159,12 +294,24 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
   EOSE の後に順に配る。最初の検索と live の境目は P で、欠けも重なりもない。ただし最初の検索の後に
   削除されて同じイベントがまた入った場合は二度配ることがあり、索引から読んだ後に消された投稿は
   そのまま配る。
+- `is:bot` は照合する時点の bot の一覧で決める（購読の後にプロフィールで bot と名乗った・やめた投稿者は、その後の
+  投稿から変わる）。serve は一覧を 5 秒ごとに公開されたプロフィール（kind 0）から更新し、1 時間ごとに読み直す
+  （そのときは本文に `bot` を含むプロフィールだけを読む。プロフィールのごく一部）。読み直しに失敗すると 5 秒から
+  間を倍にして試し直し（最初に読み終えるまでは 1 分まで、その後は 5 分まで）、その間も新しいプロフィールで一覧を更新する。一覧の人数は
+  `argus_serve_bot_authors`（読み終える前は -1）。5 万人を超えるとログ `bots_large`（OpenSearch の `terms` の上限は
+  既定で 65,536）。
 - 索引が遅れていれば、新しい順の REQ も一度きりとして答え、EOSE の後に `CLOSED`
   （`live updates unavailable: search index behind`）で終える: ストアの位置（`_doc/source` の
   `source_max_seq`、同じストアのもの）が P より先で、状態の更新が `mirror_lag_limit_seconds`（既定 60）
   より古いか、差が `mirror_lag_limit_seq`（既定 10000）を超えるとき。
 - mirror の状態の `store_id` が変わったら（ストアの作り直し）、live の購読をすべて閉じる。
   `argus_serve_mirror_behind` がこの状態を 1 で示す。
+- `following:` の一覧は REQ の時点のものを購読の終わりまで使う。一覧の置き換え・期限切れ・削除は
+  次の REQ から効き、接続の寿命（`ws_max_lifetime` の 90〜100%）で REQ は必ず送り直されるので、
+  遅れは最大でおよそ 1 時間。一覧が無い公開鍵の警告 `following_unknown` は REQ・COUNT には無い
+  （HTTP の検索だけ）。
+- `feed:` の定義、`in:` のメンバー、`me:` も REQ の時点のものを使い続ける。フィードやリストの置き換え・削除・期限切れは次の REQ から効く（同じくおよそ
+  1 時間まで）。フィードの語は、直に書いた語と同じく、購読の間だけ percolator に登録される。
 - 語と引用の照合は OpenSearch の percolator（`argus-live`）で行う。葉は一度ずつ登録して共有し、
   登録の `refresh` を待ってから EOSE を返す。否定・OR・属性・期限・wire の条件は serve が評価する。
 - 照合が続けて失敗したら、その購読を最後に確定した位置で待たせ、P か mirror の位置が変わったら同じ位置から照合し直す
@@ -179,6 +326,8 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 `["COUNT", <id>, <filter>...]` の各フィルタに `search` が要る（無ければ入口へ送るか、入口が無ければ
 `CLOSED`（`unsupported: COUNT needs search`））。応答は `["COUNT", <id>, {"count": N, "approximate": true}]`。
 
+- `mode:semantic`・`mode:hybrid` のフィルタは数えない（`CLOSED`（`unsupported: search mode`））。
+- `similar:` のフィルタも数えない（`CLOSED`（`unsupported: similar: is answered by a search, not a count`））。
 - 件数は上限の目安で、実際の結果より多いことがある（期限切れ・削除済みでまだ索引から消えていない
   投稿を含みうる）。複数のフィルタは和集合。`limit` と `offset:` は件数に影響しない。
 - 受け付け・レート・最初の処理の枠は一度きりの検索と共有し、誤りや混雑は検索と同じ理由の `CLOSED`。
@@ -190,6 +339,7 @@ NIP-05 の通信も索引への問い合わせもしない。`live:`・`offset:`
 | live の購読の全体（`max_total_subscriptions`） | 一度きりで答え、EOSE の後に `CLOSED`（`live updates unavailable: subscription limit`） |
 | アドレスごと（`max_subscriptions_per_ip`） | 同じく `live updates unavailable: client subscription limit` |
 | 1 接続（`max_subscriptions`） | 同じく `live updates unavailable: connection subscription limit` |
+| 語の前方一致（`nost*`）の live の購読の全体（16） | 同じく `live updates unavailable: prefix limit`（パーコレータで語を取り出せない葉は新しい投稿ごとに必ず評価するため。数は `argus_serve_live_prefix_refused_total`） |
 | 購読が使うメモリ（全体 64 MiB、アドレスごと `subscription_memory_per_ip`、購読ごと 4 MiB） | `CLOSED`（`error: subscription memory limit`）で断る |
 | 購読ごとの出力 | `CLOSED`（`error: subscription output limit`） |
 
@@ -261,7 +411,15 @@ serve は起動しない。
 
 `GET /`（NIP-11 の `Accept` でも Upgrade でもないもの）は組み込みの WebUI。ほかに
 `GET /assets/<ハッシュつきの名前>`・`/favicon.svg`・`/apple-touch-icon.png`・`/og.jpg`・
-`/THIRD_PARTY.txt` だけを配り、`/index.html` を含むそれ以外は 404。HEAD と POST `/` は 405。
+`/THIRD_PARTY.txt`・`/opensearch.xml` だけを配り、`/index.html` を含むそれ以外は 404。HEAD と POST `/` は 405。
+
+- **カードのリンク**: `GET /?q=<検索文>`（WebUI の共有ボタンがコピーする形、ブラウザの検索エンジンが開く形）は
+  同じ WebUI で、`public_origin` があれば `<title>`・`og:title`・`og:description`・`description` に検索文
+  （1,024 バイトまで、制御文字・書式文字は空白に、表示は 80 文字まで）を、`og:url` にそのリンクを入れる。
+  投稿・プロフィール・件数はカードに入れない。WebUI は開いた直後にアドレスバーを `#q=` の形に直す。
+- **`/opensearch.xml`**: ブラウザの検索エンジン登録（OpenSearch description、`<link rel="search">`）。
+  URL が絶対でなければならないので `public_origin` があるときだけ配り、無ければ 404。検索の URL は
+  `<origin>/?q={searchTerms}`。
 
 - **圧縮**: ビルド時に `br`・`gzip`・無圧縮の 3 つを作る。`Accept-Encoding` を解釈し、受け入れられる
   表現が無ければ 406。表現ごとの強い `ETag` と `If-None-Match` で 304。
@@ -286,9 +444,9 @@ WebUI の検索は WebSocket の REQ と COUNT だけで行い、`/api/search` �
 
 ## 7. NIP-11
 
-`Accept: application/nostr+json` の `GET /` に答える。`supported_nips` は `[1, 11, 45, 50]`。
+`Accept: application/nostr+json` の `GET /` に答える。`supported_nips` は `[1, 11, 40, 45, 50]`。
 `limitation` に接続の全体とアドレスごとの上限、購読の実効の上限、`max_limit`・`default_limit`・
 `max_filters`・`max_subid_length`・`max_message_length`、`ws_max_lifetime`、live の条件
-（`search_live_opt_in` は `false`（指定は要らない）、`search_live_access` は live を使える相手）、`auth_required: false` を載せる。読み取り専用のときは
+（`search_live_opt_in` は `false`（指定は要らない）、`search_live_access` は live を使える相手）、反応を数えているか（`reaction_counts`）、`feed:` を使えるか（`feeds`）、`in:` を使えるか（`lists`）、`auth_required: false` を載せる。読み取り専用のときは
 `restricted_writes: true`。入口が有効なときは説明文が入口のものになり、`max_subscriptions` は検索と
 背後の小さい方で、`restricted_writes` は載せない（書き込みの可否は背後のリレーが決める）。

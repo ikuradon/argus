@@ -10,13 +10,15 @@ import { applyForm, toForm, type FormModel } from './form';
 import { PageError, TimelineClient, type Phase, type State, type StateInfo, type StopReason } from './timeline';
 import type { IWebSocketConstructor } from 'rx-nostr';
 import { RateGate } from './ratelimit';
-import { forHttp, offsetOf, pageSearch, sortOf, utf8ToUtf16, withLive } from './queryops';
+import { forHttp, hasPerAuthor, hasSimilar, offsetOf, pageSearch, sortOf, withLive, withRange } from './queryops';
 import { serialize } from './serialize';
+import { utf8ToUtf16 } from './utf8';
 import { resolveDates, resolveDatesMapped } from './dates';
 import { GRAMMAR } from './storage';
 import { CountClient, type Total } from './count';
-import { CLOSED_TEXT, UNAVAILABLE_TEXT, showCode, type Shown } from './messages';
-import type { Expr, Hit, Limitation, Nostr } from './types';
+import { t } from './i18n/index.svelte';
+import { STOP_NOTE, UNAVAILABLE_NOTE, Shown, showCode, type ErrorKey, type NoteKey } from './messages';
+import type { Expr, Hit, Limitation, Nostr, Synonyms, UnknownOperator } from './types';
 
 /** The server's depth (`offset:` + limit stay below it): the most a relevance search can list. */
 export const MAX_HITS = 1000;
@@ -48,14 +50,46 @@ const CLOSED_CODES: Record<string, [string, number]> = {
   'error: query too expensive': ['query_too_expensive', 422],
   'error: result too large': ['result_too_large', 422],
   'unsupported: search mode': ['unsupported_mode', 422],
+  'invalid: semantic search needs words, and searches either profiles (kind:0) or posts': ['invalid_mode', 400],
+  'error: semantic search busy': ['semantic_busy', 503],
+  'error: semantic search unavailable until the index has vectors': ['semantic_unavailable', 503],
   'unsupported: has:zap requires zap receipts': ['unsupported_has_zap', 422],
+  'unsupported: the search index does not have this operator yet': ['unsupported_operator', 422],
+  'unsupported: similar: is answered by a search, not a count': ['unsupported_similar', 422],
+  'invalid: the post of similar: is not indexed or has no text': ['similar_not_found', 422],
   'invalid: query syntax': ['syntax', 400],
   'invalid: positive query term required': ['positive_required', 400],
   'invalid: query term has no tokens': ['empty_analysis', 400],
   'invalid: query value or limit': ['invalid_value', 400],
   'invalid: since: and until: take a date as YYYY-MM-DD (JST)': ['invalid_date', 400],
-  'invalid: NIP-05 could not be resolved': ['nip05_unresolved', 422]
+  'invalid: NIP-05 could not be resolved': ['nip05_unresolved', 422],
+  'invalid: the follow list is too large': ['following_too_large', 400],
+  'invalid: too many follow lists in one request': ['following_too_large', 400],
+  'invalid: is:bot more than 4 times in one request': ['too_many_bot_filters', 400],
+  'invalid: feed not found': ['feed_not_found', 422],
+  'invalid: the feed is broken or selects nothing': ['invalid_feed', 422],
+  'unsupported: the feed asks for something Argus cannot search for': ['unsupported_feed', 422],
+  'invalid: with its feeds the query has too many conditions (64), or the request too many feeds (8) or following: (8)':
+    ['feed_too_large', 422],
+  'invalid: feeds use feeds more than 3 deep': ['feed_too_deep', 422],
+  'invalid: a feed uses itself': ['feed_cycle', 422],
+  'invalid: list not found': ['list_not_found', 422],
+  'invalid: the list names nobody in public': ['list_empty', 422],
+  'invalid: too many lists (8) or people in them (40000) in one request': ['list_too_large', 422],
+  'invalid: the query or a feed in it uses me; add me:<npub>': ['me_required', 400],
+  'invalid: me: once per query, not negated, not alone as an OR branch': ['invalid_me_placement', 400]
 };
+
+const FEED_CODES = new Set([
+  'feed_not_found',
+  'invalid_feed',
+  'unsupported_feed',
+  'feed_too_large',
+  'feed_too_deep',
+  'feed_cycle',
+  'me_required'
+]);
+const LIST_CODES = new Set(['list_not_found', 'list_empty', 'list_too_large']);
 
 /**
  * A page REQ that ended without EOSE, as the API error the HTTP search would have given: the same
@@ -69,7 +103,7 @@ export function closedError(e: PageError): ApiError {
   // budget, at its lifetime or on shutdown): retried automatically like a busy answer, each try on
   // a fresh socket; shown as a connection failure if it keeps failing
   if (e.reason === 'unreachable')
-    return new ApiError(503, undefined, undefined, undefined, { title: '接続できませんでした。', retry: 'manual' });
+    return new ApiError(503, undefined, undefined, undefined, new Shown('page_unreachable'));
   const known = CLOSED_CODES[e.reason];
   const [code, status] = known ??
     ([
@@ -81,15 +115,24 @@ export function closedError(e: PageError): ApiError {
   return new ApiError(status, code, undefined, status === 429 ? CLOSED_PAUSE_MS : undefined, showCode(code, status));
 }
 
-export interface ErrorView extends Shown {
-  code?: string;
-  status?: number;
-  retryInMs?: number;
+/** A failure as the page shows it: its text (by key), and the code and status for the technical details. */
+export class ErrorView extends Shown {
+  constructor(
+    key: ErrorKey,
+    readonly code?: string,
+    readonly status?: number
+  ) {
+    super(key);
+  }
 }
 export interface ParseView {
   ast: Expr | null;
   canonical: string;
   warnings: string[];
+  /** Words read as words although they look like operators; spans are UTF-16 in the input. */
+  unknown: UnknownOperator[];
+  /** Words that also find others (the same positions). */
+  synonyms: Synonyms[];
   error: ErrorView | null;
   /** UTF-16 range of the error inside the input. */
   span: { start: number; end: number } | null;
@@ -114,12 +157,23 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export class Controller {
   input = $state('');
-  parse = $state<ParseView>({ ast: null, canonical: '', warnings: [], error: null, span: null });
+  parse = $state<ParseView>({
+    ast: null,
+    canonical: '',
+    warnings: [],
+    unknown: [],
+    synonyms: [],
+    error: null,
+    span: null
+  });
   status = $state<Status>('idle');
   error = $state<ErrorView | null>(null);
   hits = $state<Hit[]>([]);
   ended = $state(false);
-  notice = $state<string | null>(null);
+  private noticeKey = $state<NoteKey | null>(null);
+  get notice(): string | null {
+    return this.noticeKey && t().notes[this.noticeKey];
+  }
   /** Relevance order: the server's depth (MAX_HITS) is reached; no further page. */
   capped = $state(false);
   limit = $state(20);
@@ -131,7 +185,10 @@ export class Controller {
   timeline = $state(false);
   liveState = $state<State>('idle');
   liveStop = $state<StopReason | null>(null);
-  liveNote = $state<string | null>(null);
+  private liveNoteKey = $state<NoteKey | null>(null);
+  get liveNote(): string | null {
+    return this.liveNoteKey && t().notes[this.liveNoteKey];
+  }
   /** New posts held back while the reader is scrolled down ("新着 N 件"). */
   fresh = $state<Nostr[]>([]);
   /** The reader is at the top of the list: new posts go straight into it. */
@@ -241,10 +298,13 @@ export class Controller {
 
   /** Parses the current draft. Stale answers (input changed meanwhile) are dropped. */
   async parseNow(priority: 'user' | 'background'): Promise<ParseView | null> {
+    // the parse that waits for a pause in typing would only cut this one off
+    if (this.parseTimer) clearTimeout(this.parseTimer);
+    this.parseTimer = null;
     const text = this.input;
     const at = this.inputVersion;
     if (text.trim() === '') {
-      this.parse = { ast: null, canonical: '', warnings: [], error: null, span: null };
+      this.parse = { ast: null, canonical: '', warnings: [], unknown: [], synonyms: [], error: null, span: null };
       this.parsedAt = at;
       return this.parse;
     }
@@ -258,11 +318,17 @@ export class Controller {
       const r = await parseQuery(sent, ctl.signal);
       if (at !== this.inputVersion) return null;
       if (r.grammar_version !== GRAMMAR)
-        throw new ApiError(0, 'grammar_version', undefined, undefined, {
-          title: 'サーバの検索文法の版がこの画面と合いません。',
-          retry: 'none'
-        });
-      this.parse = { ast: r.ast, canonical: r.canonical, warnings: r.warnings, error: null, span: null };
+        throw new ApiError(0, 'grammar_version', undefined, undefined, new Shown('page_grammar'));
+      this.parse = {
+        ast: r.ast,
+        canonical: r.canonical,
+        warnings: r.warnings,
+        // the server's positions are in the resolved text: map them back to what was typed
+        unknown: (r.unknown_operators ?? []).map((u) => ({ ...u, span: this.typedSpan(sent, u.span, resolved.back) })),
+        synonyms: (r.synonyms ?? []).map((x) => ({ ...x, span: this.typedSpan(sent, x.span, resolved.back) })),
+        error: null,
+        span: null
+      };
       this.parsedFor = text;
       this.parsedAt = at;
       return this.parse;
@@ -274,9 +340,11 @@ export class Controller {
           ast: null,
           canonical: '',
           warnings: [],
+          unknown: [],
+          synonyms: [],
           // the server's position is in the resolved text: map it back to what was typed
           span: e.span ? this.typedSpan(sent, e.span, resolved.back) : null,
-          error: { ...e.shown, ...(e.code ? { code: e.code } : {}), status: e.status }
+          error: new ErrorView(e.shown.key, e.code, e.status)
         };
         this.parsedAt = at;
         return this.parse;
@@ -359,9 +427,9 @@ export class Controller {
   private fail(e: unknown): void {
     if (e instanceof DOMException && e.name === 'AbortError') return;
     if (e instanceof ApiError) {
-      this.error = { ...e.shown, ...(e.code ? { code: e.code } : {}), status: e.status };
+      this.error = new ErrorView(e.shown.key, e.code, e.status);
     } else {
-      this.error = { title: '予期しないエラーが起きました。', retry: 'manual' };
+      this.error = new ErrorView('page_unexpected');
     }
     this.status = 'error';
   }
@@ -378,7 +446,7 @@ export class Controller {
     const text = this.input;
     this.status = 'loading';
     this.error = null;
-    this.notice = null;
+    this.noticeKey = null;
     this.liveBlocked = null;
     this.liveAfterLoad = false;
     this.pageUntil = 0;
@@ -403,7 +471,7 @@ export class Controller {
       if (!view) view = await this.parseNow('user');
       if (version !== this.version) return;
       if (!view || !view.ast) {
-        this.error = view?.error ?? { title: '検索語を入力してください。', retry: 'none' };
+        this.error = view?.error ?? new ErrorView('page_empty');
         this.status = 'error';
         return;
       }
@@ -413,7 +481,7 @@ export class Controller {
       this.executedAst = ast;
       if (!ast || !forHttp(ast)) {
         this.status = 'error';
-        this.error = { title: '検索語を入力してください（リアルタイムの指定だけでは検索できません）。', retry: 'none' };
+        this.error = new ErrorView('page_live_only');
         return;
       }
       this.executedQuery = serialize(ast);
@@ -449,7 +517,7 @@ export class Controller {
     if (text === null) {
       // ` offset:N` would take the expression over the length limit: no further page
       this.olderLeft = false;
-      this.notice = '式が長いため、続きの結果は読み込めません。';
+      this.noticeKey = 'tooLongForMore';
       if (first) this.status = 'ready';
       return 0;
     }
@@ -470,6 +538,11 @@ export class Controller {
     this.olderLeft = full && this.relOffset < MAX_HITS;
     this.capped = full && this.relOffset >= MAX_HITS;
     this.ended = !full;
+    if (full && hasPerAuthor(this.executedAst)) {
+      // `per_author:` cannot be combined with `offset:`: there is no second page
+      this.olderLeft = this.ended = false;
+      this.capped = true;
+    }
     this.status = 'ready';
     return add.length;
   }
@@ -492,6 +565,9 @@ export class Controller {
   private startCount(version: number): void {
     if (version !== this.version || this.countFor !== version) return;
     this.countFor = -1;
+    // `similar:` has no count (the server refuses it): the list is the answer
+    // and `per_author:` is not counted: the total would be of another list
+    if (hasSimilar(this.executedAst) || hasPerAuthor(this.executedAst)) return;
     void this.loadCount(version, this.executedQuery);
   }
 
@@ -570,6 +646,8 @@ export class Controller {
   private async older(): Promise<void> {
     if (this.lock || !this.olderLeft || this.status === 'loading' || this.hits.length === 0) return;
     const version = this.version;
+    // `per_author:` leaves posts out: a page that is not full is not the last one
+    const perAuthor = hasPerAuthor(this.executedAst);
     // a typed `offset:` places the first page only: older pages go on from `until` without it
     const q = pageSearch(this.executedAst, 0) ?? this.executedQuery;
     this.lock = true;
@@ -589,18 +667,19 @@ export class Controller {
         this.pageUntil = events.reduce((m, e) => Math.min(m, e.created_at), until);
         const add = events.filter((e) => showable(e.kind) && !this.known(e.id));
         this.hits = [...this.hits, ...add.map((event) => ({ event, score: null }))].sort(byNewest).slice(0, MAX_LIST);
-        this.olderLeft = events.length >= ask && this.hits.length < MAX_LIST;
+        this.olderLeft = (events.length >= ask || (perAuthor && events.length > 0)) && this.hits.length < MAX_LIST;
         this.ended = !this.olderLeft;
-        // a full page of posts all already shown (one crowded second): step past that second once
+        // a full page of posts all already shown (one crowded second), or with `per_author:` a post
+        // already shown that used up its author's share: step past that second once
         if (add.length > 0 || !this.olderLeft) break;
-        until -= 1;
+        until = (perAuthor ? this.pageUntil : until) - 1;
         this.pageUntil = until;
       }
     } catch (e) {
       if (version !== this.version || (e instanceof DOMException && e.name === 'AbortError')) return;
       // rate-limited: the shared pause holds every request and shows the countdown
       if (e instanceof PageError && e.action.type === 'pause') this.gate.pause(60_000);
-      this.error = { title: '続きを読み込めませんでした。', retry: 'manual' };
+      this.error = new ErrorView('page_more_failed');
     } finally {
       if (version === this.version) {
         this.lock = false;
@@ -686,8 +765,7 @@ export class Controller {
     const newest =
       this.live.newestSeen || this.hits.reduce((m, h) => Math.max(m, Math.min(h.event.created_at, now)), 0);
     const live = this.liveWanted;
-    this.liveBlocked =
-      this.keepLive && this.liveAllowed && !live ? 'ページの指定（offset:）があるため、新着は受け取れません。' : null;
+    this.liveBlocked = this.keepLive && this.liveAllowed && !live ? 'offset' : null;
     this.live.start(
       { search: this.executedQuery, limit: this.limit, live },
       resume && newest > 0 ? { since: newest } : undefined
@@ -695,7 +773,7 @@ export class Controller {
   }
 
   /** Why the newest-order search could not stay open although the switch is on (shown with the state). */
-  private liveBlocked: string | null = null;
+  private liveBlocked: NoteKey | null = null;
   /** The switch went on while a one-shot REQ was loading: subscribe after its EOSE. */
   private liveAfterLoad = false;
   /** Oldest created_at of the first and older pages (0: none): where "もっと見る" goes on. */
@@ -715,7 +793,7 @@ export class Controller {
   private onTimelineEose(info: { phase: Phase; count: number; limit: number }): void {
     if (!this.timeline) return;
     if (info.phase === 'initial') {
-      this.olderLeft = info.count >= info.limit;
+      this.olderLeft = info.count >= info.limit || (info.count > 0 && hasPerAuthor(this.executedAst));
       this.ended = !this.olderLeft;
     } else if (info.phase === 'recovery' && info.count >= info.limit) {
       // the REQ re-sent after a reconnect came back full (posts already held are not counted):
@@ -743,34 +821,37 @@ export class Controller {
     const stop = info.stop ?? null;
     this.liveState = s;
     this.liveStop = stop;
-    this.liveNote = stop
-      ? (CLOSED_TEXT[stop] ??
-        (stop === 'attempts'
-          ? '再接続を繰り返したため停止しました。'
-          : stop === 'timeout'
-            ? 'サーバから応答がありません。'
-            : null))
-      : this.liveBlocked;
+    const known = info.closed ? CLOSED_CODES[info.closed] : undefined;
+    this.liveNoteKey = stop ? (STOP_NOTE[stop] ?? null) : this.liveBlocked;
+    // asked again after a reconnect: its feed was deleted or changed meanwhile
+    if (known && FEED_CODES.has(known[0])) this.liveNoteKey = 'feed';
+    else if (known && LIST_CODES.has(known[0])) this.liveNoteKey = 'list';
     // the search was answered but the server could not keep it open (no live slot, index behind):
     // the results stay, and the note stays while they are shown
     if (info.unavailable && this.timeline) {
-      this.liveBlocked = UNAVAILABLE_TEXT[info.unavailable];
-      this.liveNote = this.liveBlocked;
+      this.liveBlocked = UNAVAILABLE_NOTE[info.unavailable];
+      this.liveNoteKey = this.liveBlocked;
       return;
     }
     // a subscription that ends before its first EOSE is the search failing
     if (stop && this.timeline && this.status === 'loading') {
-      this.error = {
-        title:
-          stop === 'invalid'
-            ? '検索式を受け付けられませんでした。'
-            : stop === 'limit'
-              ? 'サーバが混み合っています。しばらくしてから再度お試しください。'
-              : stop === 'timeout' || stop === 'attempts'
-                ? 'サーバに接続できないか、応答がありません。'
-                : '検索できませんでした。',
-        retry: stop === 'invalid' || stop === 'unsupported' ? 'none' : 'manual'
-      };
+      if (known) {
+        this.liveNoteKey = null;
+        this.error = new ErrorView(showCode(...known).key, ...known);
+        this.status = 'error';
+        return;
+      }
+      this.error = new ErrorView(
+        stop === 'invalid'
+          ? 'page_refused'
+          : stop === 'limit'
+            ? 'page_server_busy'
+            : stop === 'timeout' || stop === 'attempts'
+              ? 'page_no_answer'
+              : stop === 'unsupported'
+                ? 'page_search_unsupported'
+                : 'page_search_failed'
+      );
       this.status = 'error';
     }
   }
@@ -842,7 +923,7 @@ export class Controller {
   /** The switch went off: a note about why new posts could not come no longer applies. */
   private clearLiveNote(): void {
     this.liveBlocked = null;
-    this.liveNote = null;
+    this.liveNoteKey = null;
   }
 
   pauseLive(): void {
@@ -856,6 +937,24 @@ export class Controller {
     if (this.status === 'loading') this.live.keepAfterEose();
     // coming back from a hidden tab: ask again from shortly before the newest post held
     else if (this.liveState === 'idle') this.startTimeline(this.version, true);
+  }
+
+  /** The executed search limited to one time range (instants), or null when that is over the limits. */
+  narrowQuery(since: string, until: string): string | null {
+    const next = withRange(this.executedAst, since, until);
+    return next ? serialize(next) : null;
+  }
+
+  /** The executed search for the count graph (`offset:` removed); null when nothing has run. */
+  get countQuery(): string | null {
+    void this.executedQuery; // reactive through the executed text
+    return this.executedAst ? (pageSearch(this.executedAst, 0) ?? this.executedQuery) : null;
+  }
+
+  /** The executed search can be counted (not `similar:`, which the server does not count). */
+  get countable(): boolean {
+    void this.executedQuery; // reactive through the executed text
+    return !hasSimilar(this.executedAst);
   }
 
   /** Newest order: the list holds MAX_LIST posts, the most it shows (no "もっと見る"). */
@@ -890,7 +989,7 @@ export class Controller {
    */
   applyForm(form: FormModel, token?: { at: number; ast: Expr | null }): boolean {
     if (token && (token.at !== this.parsedAt || this.parsedAt !== this.inputVersion)) {
-      this.notice = '式が変わったため、詳細検索を開き直してください。';
+      this.noticeKey = 'formStale';
       return false;
     }
     const ast = applyForm(token ? token.ast : this.parse.ast, form);

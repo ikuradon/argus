@@ -1,0 +1,37 @@
+[package]
+name = "argus-scorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argus-nostr.workspace = true
+argus-obs.workspace = true
+argus-os.workspace = true
+argus-proto.workspace = true
+base64.workspace = true
+blake3 = "=1.8.7"
+crossbeam-channel = "=0.5.17"
+hex.workspace = true
+lru = "=0.18.5"
+# ONNX Runtime 1.31.0, statically linked (plan D12); nothing is loaded at run time. ort-sys takes
+# pyke's build from its cache (~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/<sha256 of the
+# download>/libonnxruntime.a). No TLS feature: the build never downloads; the Dockerfile puts the
+# sha256-pinned library there (named build context `ort`), and a dev host keeps its own copy.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31", "download-binaries", "tls-rustls-no-provider"] }
+prometheus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "net", "time"] }

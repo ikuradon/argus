@@ -71,6 +71,7 @@ pub struct Metrics {
   pub bulk_errors: IntCounter,
   pub restarts: IntCounter,
   pub opensearch_up: IntGauge,
+  pub rebuilding: IntGauge,
 }
 
 impl Metrics {
@@ -125,6 +126,10 @@ impl Metrics {
       opensearch_up: gauge(
         "mirror_opensearch_up",
         "1 if the last OpenSearch request was answered",
+      )?,
+      rebuilding: gauge(
+        "mirror_rebuilding",
+        "1 while a new event index is filled beside the searched one",
       )?,
       registry,
     })
@@ -207,6 +212,7 @@ mod tests {
       "argus_mirror_bulk_errors_total",
       "argus_mirror_restarts_total",
       "argus_mirror_opensearch_up",
+      "argus_mirror_rebuilding",
     ] {
       assert!(text.contains(&format!("\n{name} 0\n")), "{name}");
     }

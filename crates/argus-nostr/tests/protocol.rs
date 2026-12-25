@@ -200,6 +200,26 @@ fn nip19_checks_prefix_tlv_checksum_and_size() {
   ));
   tlv.extend([0, 32]);
   assert!(encode("nevent", &tlv).parse::<Pointer>().is_err());
+  let mut address = vec![0, 3, b'a', b':', b'b', 2, 32];
+  address.extend(id);
+  let kind = [3, 4, 0, 0, 0x75, 0x37];
+  assert!(
+    encode("naddr", &address).parse::<Pointer>().is_err(),
+    "no kind"
+  );
+  address.extend(kind);
+  let Pointer::Address { address: found, .. } = encode("naddr", &address).parse().unwrap() else {
+    panic!("not an address")
+  };
+  assert_eq!(
+    found.to_wire(),
+    format!("30007:{}:a:b", Pubkey::from_bytes(id).to_hex())
+  );
+  address.extend(kind);
+  assert!(
+    encode("naddr", &address).parse::<Pointer>().is_err(),
+    "twice"
+  );
   assert!(
     bech32::encode::<bech32::Bech32m>(Hrp::parse("npub").unwrap(), &id)
       .unwrap()

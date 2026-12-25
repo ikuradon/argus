@@ -38,6 +38,8 @@ export const ONCE_REASON = 'live updates only in newest order without offset:';
  * left (`... subscription limit`) or its index is behind (`... search index behind`).
  */
 export const UNAVAILABLE_PREFIX = 'live updates unavailable: ';
+/** Why an answered search could not stay open: no live slot, the index behind, or too many live word prefixes. */
+export type Unavailable = 'limit' | 'behind' | 'prefix';
 const LIVE_UPDATES = 'live updates ';
 /** On a reconnect the REQ asks again from this long before the newest post held; `uniq` drops the overlap. */
 export const RESUME_OVERLAP_S = 600;
@@ -73,7 +75,7 @@ const LIMITS = new Set([
 ]);
 
 export type ClosedAction =
-  | { type: 'complete'; unavailable?: 'limit' | 'behind' }
+  | { type: 'complete'; unavailable?: Unavailable }
   | { type: 'retry' }
   | { type: 'pause' }
   | { type: 'stop'; reason: StopReason };
@@ -87,7 +89,12 @@ export function classifyClosed(reason: string, ctx: { eose: boolean }): ClosedAc
   if (reason.startsWith(LIVE_UPDATES)) {
     if (!ctx.eose) return { type: 'stop', reason: 'mismatch' };
     if (!reason.startsWith(UNAVAILABLE_PREFIX)) return { type: 'complete' };
-    return { type: 'complete', unavailable: reason.endsWith('index behind') ? 'behind' : 'limit' };
+    const unavailable = reason.endsWith('index behind')
+      ? 'behind'
+      : reason.endsWith('prefix limit')
+        ? 'prefix'
+        : 'limit';
+    return { type: 'complete', unavailable };
   }
   if (LIMITS.has(reason)) return { type: 'stop', reason: 'limit' };
   // every initial search slot of the server is taken (many clients came back at once): try again soon
@@ -119,9 +126,11 @@ export interface TimelineOptions {
 
 export interface StateInfo {
   stop?: StopReason;
+  /** The relay's own words for `stop`: compared with the reasons the page knows, never shown. */
+  closed?: string;
   retryInMs?: number;
   /** The search was answered but the server could not keep it open: no new posts will come. */
-  unavailable?: 'limit' | 'behind';
+  unavailable?: Unavailable;
 }
 
 export interface Query {
@@ -436,7 +445,7 @@ export class TimelineClient {
       case 'stop':
         this.subId = null;
         this.clearDeadline();
-        this.set(action.reason === 'limit' ? 'stopped' : 'failed', { stop: action.reason });
+        this.set(action.reason === 'limit' ? 'stopped' : 'failed', { stop: action.reason, closed: reason });
         break;
     }
   }

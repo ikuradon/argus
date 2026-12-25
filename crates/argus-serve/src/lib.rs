@@ -1,6 +1,10 @@
 mod api;
+mod bots;
 mod cursor;
 mod drain;
+mod feeds;
+mod following;
+mod heavy;
 mod http;
 mod index;
 mod input;
@@ -11,6 +15,7 @@ mod os;
 mod relay;
 mod resources;
 mod search;
+mod semantic;
 #[cfg(test)]
 mod test_fixture;
 mod view;
@@ -22,7 +27,8 @@ use std::{
   time::Duration,
 };
 
-use argus_proto::{OpenSearchConfig, SearchBackend, ServeConfig};
+use anyhow::Context as _;
+use argus_proto::{OpenSearchConfig, ServeConfig};
 use argus_query::{QueryError, Span};
 use serde::Serialize;
 
@@ -67,6 +73,10 @@ impl From<QueryError> for Failure {
   fn from(error: QueryError) -> Self {
     let (status, message) = match error.code {
       "unsupported_has_zap" => (422, "unsupported: has:zap requires zap receipts"),
+      "invalid_step" => (
+        400,
+        "invalid: likes:, reposts:, zaps: and replies: take >=N or <N, N one of 1, 2, 3, 5, 10, 20, 30, 50, 100, 200, 300, 500, 1000, 2000, 3000, 5000, 10000, 20000",
+      ),
       "unsupported_mode" => (422, "unsupported: search mode"),
       "syntax" => (400, "invalid: query syntax"),
       "positive_required" => (400, "invalid: positive query term required"),
@@ -88,7 +98,47 @@ impl From<QueryError> for Failure {
       ),
       "invalid_date" => (
         400,
-        "invalid: since: and until: take a date as YYYY-MM-DD (JST)",
+        "invalid: since: and until: take YYYY-MM-DD (a JST day), YYYY-MM-DDTHH:MM[:SS] with Z or an offset, or -N with m, h, d or w; newer_than: and older_than: take N with d, w, m or y; at most 3650 days back",
+      ),
+      "invalid_around" => (
+        400,
+        "invalid: AROUND n, BEFORE and -AROUND n join two words, quotes or OR groups of them (A AROUND n B); quote \"BEFORE\" to search the word",
+      ),
+      "invalid_proximity" => (
+        400,
+        "invalid: the number of ~N, AROUND n or BEFORE n is 1 to 10",
+      ),
+      "invalid_prefix" => (
+        400,
+        "invalid: a prefix (word*) takes at least 3 Latin letters or digits; t:tag* at least 3 characters",
+      ),
+      "too_many_prefixes" => (
+        400,
+        "invalid: one word prefix (word*) and one hashtag prefix (t:tag*) per query",
+      ),
+      "invalid_similar_placement" => (
+        400,
+        "invalid: similar: once per query, not negated, not alone as an OR branch",
+      ),
+      "feed_not_found" => (422, "invalid: feed not found"),
+      "invalid_feed" => (422, "invalid: the feed is broken or selects nothing"),
+      "unsupported_feed" => (
+        422,
+        "unsupported: the feed asks for something Argus cannot search for",
+      ),
+      "feed_too_large" => (
+        422,
+        "invalid: with its feeds the query has too many conditions (64), or the request too many feeds (8) or following: (8)",
+      ),
+      "feed_too_deep" => (422, "invalid: feeds use feeds more than 3 deep"),
+      "feed_cycle" => (422, "invalid: a feed uses itself"),
+      "me_required" => (
+        400,
+        "invalid: the query or a feed in it uses me; add me:<npub>",
+      ),
+      "invalid_me_placement" => (
+        400,
+        "invalid: me: once per query, not negated, not alone as an OR branch",
       ),
       _ => (400, "invalid: query value or limit"),
     };
@@ -104,6 +154,10 @@ struct Server {
   os: Arc<os::OsBackend>,
   live: live::LiveHub,
   resolver: nip05::Nip05Resolver,
+  /// Follow lists (`following:`), cached by event id.
+  follows: following::FollowLists,
+  /// Authors whose newest profile says bot (`is:bot`, topics).
+  bots: bots::BotList,
   /// The relay that receives everything but search (`upstream_url`, v3 §6).
   upstream: Option<Arc<relay::Upstream>>,
   limits: Arc<resources::Limits>,
@@ -111,6 +165,8 @@ struct Server {
   cursor: cursor::CursorCodec,
   next_version: AtomicU64,
   drain: Arc<drain::Drain>,
+  /// The query embedder of `mode:semantic|hybrid`; None when semantic search is off.
+  semantic: Option<Arc<semantic::Semantic>>,
   #[cfg(test)]
   before_initial_fifo: std::sync::Mutex<Option<test_fixture::Gate>>,
   /// Stops the NIP-50 initial search between its page and the page's checks.
@@ -163,35 +219,21 @@ fn metrics_listener_separate(config: &ServeConfig) -> bool {
       .all(|addr| *addr != metrics || addr.port() == 0)
 }
 
-/// The OpenSearch client of `opensearch`. `search_backend` is deprecated: `tantivy` is refused
-/// (serve no longer reads the published generations), `opensearch` is logged.
-fn os_client(
-  config: &ServeConfig,
-  opensearch: &OpenSearchConfig,
-  metrics: &metrics::Metrics,
-) -> anyhow::Result<argus_os::Client> {
-  match config.search_backend {
-    Some(SearchBackend::Tantivy) => anyhow::bail!(
-      "search_backend = \"tantivy\" is no longer supported: serve searches OpenSearch only; \
-       remove the setting (ARGUS_SEARCH_BACKEND)"
-    ),
-    Some(SearchBackend::Opensearch) => tracing::warn!(
-      setting = "search_backend",
-      "search_backend is deprecated and has no effect: serve searches OpenSearch only"
-    ),
-    None => {}
-  }
-  metrics
-    .search_backend
-    .with_label_values(&["opensearch"])
-    .set(1);
+/// The OpenSearch client of `opensearch`.
+fn os_client(opensearch: &OpenSearchConfig) -> anyhow::Result<argus_os::Client> {
+  let credentials = opensearch
+    .credentials_file
+    .as_deref()
+    .map(argus_os::Credentials::read)
+    .transpose()
+    .context("cannot read the OpenSearch account")?;
   let client = argus_os::Client::new(argus_os::Config {
     url: opensearch.url.clone(),
+    credentials,
     timeout: Duration::from_millis(opensearch.timeout_ms),
     ..argus_os::Config::default()
   })
   .map_err(|_| anyhow::anyhow!("invalid OpenSearch URL"))?;
-  tracing::info!(backend = "opensearch", "search backend");
   Ok(client)
 }
 
@@ -248,6 +290,12 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
   if let Some(origin) = config.public_origin.as_deref() {
     web::csp(Some(origin)).map_err(|error| anyhow::anyhow!(error))?;
   }
+  // A feed made for this relay names its public address; without one it would be refused as made
+  // for another, also when it was published from this server's own page.
+  anyhow::ensure!(
+    !config.feeds || config.public_origin.is_some(),
+    "[serve] feeds needs public_origin"
+  );
   tracing::info!(web_stub = web::STUB, "WebUI assets");
   anyhow::ensure!(
     metrics_listener_separate(config),
@@ -264,16 +312,19 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
   tracing::info!(entrance = upstream.is_some(), "upstream relay");
   let limits = resources::Limits::new(config.clone())?;
   let metrics = Arc::new(metrics::Metrics::new()?);
-  let index = index::Index::Os(os_client(config, opensearch, &metrics)?);
+  let index = index::Index::Os(os_client(opensearch)?);
   let views = Arc::new(view::Views::new(
     index.clone(),
     view::Lag {
       seconds: config.mirror_lag_limit_seconds,
       seq: config.mirror_lag_limit_seq,
     },
+    config.reaction_counts,
     Arc::clone(&metrics),
   ));
   let os = Arc::new(os::OsBackend::new(index, Arc::clone(&metrics)));
+  let semantic = semantic::Semantic::load(&config.semantic)?;
+  tracing::info!(enabled = semantic.is_some(), "semantic search");
   let server = Arc::new(Server {
     live: live::LiveHub::new(
       Arc::clone(&views),
@@ -286,10 +337,13 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
     limits,
     metrics,
     resolver: nip05::Nip05Resolver::new(nip05_deny),
+    follows: following::FollowLists::default(),
+    bots: bots::BotList::default(),
     upstream,
     cursor: cursor::CursorCodec::new()?,
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
+    semantic,
     #[cfg(test)]
     before_initial_fifo: std::sync::Mutex::default(),
     #[cfg(test)]
@@ -344,6 +398,7 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
         _ = server.views.run() => Ok(()),
         _ = server.live.run() => Ok(()),
         _ = os::run(&server.os) => Ok(()),
+        _ = bots::run(&server) => Ok(()),
     }
   };
   tokio::pin!(serving);
@@ -407,38 +462,5 @@ mod listener_tests {
         "{listen} {ws} {metrics}"
       );
     }
-  }
-}
-
-#[cfg(test)]
-mod backend_tests {
-  use super::*;
-
-  /// An old `.env` with `ARGUS_SEARCH_BACKEND=tantivy` stops serve before it binds; `opensearch`
-  /// and unset both start on OpenSearch.
-  #[test]
-  fn search_backend_tantivy_is_refused() {
-    let metrics = metrics::Metrics::new().unwrap();
-    let opensearch = OpenSearchConfig::default();
-    let with = |backend| ServeConfig {
-      search_backend: backend,
-      ..ServeConfig::default()
-    };
-    let refused = os_client(&with(Some(SearchBackend::Tantivy)), &opensearch, &metrics);
-    assert!(
-      refused
-        .err()
-        .is_some_and(|error| error.to_string().contains("no longer supported"))
-    );
-    for backend in [None, Some(SearchBackend::Opensearch)] {
-      assert!(os_client(&with(backend), &opensearch, &metrics).is_ok());
-    }
-    assert_eq!(
-      metrics
-        .search_backend
-        .with_label_values(&["opensearch"])
-        .get(),
-      1
-    );
   }
 }

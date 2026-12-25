@@ -1,8 +1,12 @@
 <script lang="ts">
   import type { Controller } from '../lib/controller.svelte';
+  import { t } from '../lib/i18n/index.svelte';
   import type { ProfileText } from '../lib/text';
   import type { Nostr } from '../lib/types';
+  import type { ZeroHelp } from '../lib/zerohelp';
+  import type { Item } from './Context.svelte';
   import Note from './Note.svelte';
+  import Rich from './Rich.svelte';
 
   let {
     c,
@@ -12,7 +16,10 @@
     who,
     now,
     onopen,
-    onfresh
+    onfresh,
+    contextOf = () => [],
+    help = null,
+    onquery = () => {}
   }: {
     c: Controller;
     showScore: boolean;
@@ -22,6 +29,10 @@
     now: number;
     onopen: (e: Nostr) => void;
     onfresh: () => void;
+    contextOf?: (e: Nostr) => Item[];
+    help?: ZeroHelp | null;
+    /** Puts an expression in the box and runs it (the zero-hit suggestions). */
+    onquery?: (text: string) => void;
   } = $props();
 
   // newest order reads on as the reader nears the end of the list (v3 §4); the button stays for
@@ -55,30 +66,90 @@
 </script>
 
 {#snippet row(e: Nostr, score: number | null)}
-  <li><Note {e} {score} {showScore} {images} {terms} profile={who(e.pubkey)} {now} {onopen} /></li>
+  <li>
+    <Note
+      {e}
+      {score}
+      {showScore}
+      {images}
+      {terms}
+      profile={who(e.pubkey)}
+      {now}
+      {onopen}
+      context={contextOf(e)}
+      lookup={who}
+    />
+  </li>
 {/snippet}
 
 {#if c.fresh.length > 0}
   <div class="fresh">
     <button type="button" class="primary" data-testid="fresh-button" onclick={onfresh}>
-      新着 {c.fresh.length} 件
+      {t().results.fresh(c.fresh.length)}
     </button>
   </div>
 {/if}
 {#if c.gapUncertain}
   <div class="banner warn" data-testid="gap-warning">
-    取りこぼしの可能性があります{c.freshTruncated ? '（新着が多く、古い分を省きました）' : ''}。
-    <button type="button" class="link" onclick={() => void c.restart()}>検索し直す</button>
+    {t().results.gap(c.freshTruncated)}
+    <button type="button" class="link" onclick={() => void c.restart()}>{t().results.again}</button>
   </div>
 {/if}
 {#if c.status === 'ready' && c.hits.length === 0}
   <div class="panel hero" data-testid="empty">
-    <p><strong>該当する投稿がありません</strong></p>
-    <p class="state">条件を減らす・OR を足す・期間を広げるなどをお試しください。</p>
+    <p><strong>{t().results.none}</strong></p>
+    {#if help}
+      <div class="zero" data-testid="zero-help">
+        {#each help.spelling as s (s.written)}
+          <p data-testid="zero-spelling">
+            <Rich text={t().results.spelling} values={{ written: s.written }} /><button
+              type="button"
+              class="link"
+              onclick={() => onquery(s.text)}
+            >
+              <Rich text={t().results.searchFixed} values={{ fixed: s.fixed }} />
+            </button>
+          </p>
+        {/each}
+        {#each help.unknown as note, i (i)}
+          <p data-testid="zero-unknown">{note}</p>
+        {/each}
+        {#if help.lowerOr}<p data-testid="zero-or">
+            <Rich text={t().results.lowerOr} />
+          </p>{/if}
+        {#if help.drops.length}
+          <p>{t().results.drop}</p>
+          <ul class="zero-list">
+            {#each help.drops as d (d.label)}
+              <li>
+                <button type="button" class="small" data-testid="zero-drop" onclick={() => onquery(d.text)}>
+                  <Rich text={t().results.dropOne} values={{ term: d.label }} />
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if help.sort}<p>
+            <button
+              type="button"
+              class="small"
+              data-testid="zero-sort"
+              onclick={() => help?.sort && onquery(help.sort.text)}
+            >
+              {t().results.otherOrder[help.sort.value]}
+            </button>
+          </p>{/if}
+        <p class="state">
+          <Rich text={t().results.tips} />
+        </p>
+      </div>
+    {:else}
+      <p class="state">{t().results.tipsShort}</p>
+    {/if}
   </div>
 {/if}
 {#if c.hits.length > 0}
-  <ol class="results" data-testid="results" aria-label="検索結果">
+  <ol class="results" data-testid="results" aria-label={t().results.list}>
     {#each c.hits as h (h.event.id)}{@render row(h.event, h.score)}{/each}
   </ol>
   {#if c.hasMore}
@@ -90,16 +161,14 @@
         disabled={c.busyMore || c.retrying !== null}
         onclick={() => void c.more()}
       >
-        {c.busyMore ? '読み込み中…' : 'もっと見る'}
+        {c.busyMore ? t().common.loading : t().results.more}
       </button>
     </div>
   {:else if c.full}
     <p class="state end-note" data-testid="full">
-      {c.timeline
-        ? '表示は 1,000 件までです。古い投稿は条件を絞って検索してください。'
-        : '関連度順で表示できるのは上位 1,000 件までです。条件を絞って検索してください。'}
+      {c.timeline ? t().results.fullNewest : t().results.fullRelevance}
     </p>
   {:else if c.ended}
-    <p class="state end-note" data-testid="end">これ以上の結果はありません。</p>
+    <p class="state end-note" data-testid="end">{t().results.end}</p>
   {/if}
 {/if}

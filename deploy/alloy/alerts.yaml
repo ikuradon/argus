@@ -37,6 +37,12 @@ groups:
         for: 1m
         annotations:
           summary: Argus reconciliation has removals awaiting approval
+      - alert: ArgusVanishRequestsUnread
+        # Read in full at every start and once a day; no series while [vanish] is off.
+        expr: time() - argus_ingest_vanish_last_read_timestamp_seconds{job="argus-ingest"} > 172800
+        for: 10m
+        annotations:
+          summary: Argus has not read the requests to vanish (NIP-62) of a source for two days
       - alert: ArgusIngestStopped
         expr: |
           (

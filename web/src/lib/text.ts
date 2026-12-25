@@ -1,6 +1,8 @@
 // Display safety for untrusted text (docs/history/s5-design.md §5.4). Everything here returns plain
 // strings / segments; templates render them as text nodes only.
 
+import { t } from './i18n/index.svelte';
+
 // Invisible or direction-changing characters are shown as visible ⟨U+XXXX⟩ markers.
 // Ranges are written as numbers on purpose: the source stays free of invisible characters.
 const INVISIBLE_RANGES: [number, number][] = [
@@ -36,6 +38,12 @@ export function sanitize(text: string, max = 200_000): string {
   }
   return out;
 }
+
+/** A short text of a stranger, such as a title: at most `max` characters, made visible. */
+export const cut = (text: string, max: number): string => {
+  const chars = Array.from(sanitize(text.slice(0, max * 4)).trim());
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+};
 
 export interface Segment {
   kind: 'text' | 'link';
@@ -94,6 +102,7 @@ const JST = new Intl.DateTimeFormat('ja-JP', {
   minute: '2-digit',
   hour12: false
 });
+/** `YYYY-MM-DD HH:MM JST`, the same in every language. */
 export function jst(seconds: number): string {
   return `${JST.format(new Date(seconds * 1000)).replace(/\//g, '-')} JST`;
 }
@@ -116,6 +125,23 @@ export interface ProfileText {
   website?: string;
   /** Lightning address (`name@domain`), shown as text. */
   lud16?: string;
+  /** NIP-30 custom emoji of the kind 0 event (its `emoji` tags), for the name and the about text. */
+  emoji?: Map<string, string>;
+}
+
+/** NIP-30 shortcodes: letters, digits, underscore and hyphen. */
+const SHORTCODE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The `emoji` tags of an event: shortcode -> https image (first tag wins; at most 64). */
+export function emojiMap(tags: string[][]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const t of tags) {
+    if (out.size >= 64) break;
+    if (t[0] !== 'emoji' || typeof t[1] !== 'string' || !SHORTCODE.test(t[1]) || out.has(t[1])) continue;
+    const src = imageSrc(t[2]);
+    if (src) out.set(t[1], src);
+  }
+  return out;
 }
 
 /** The https URL to load for an image URL from an event, or null when it is not a plain http(s) URL. */
@@ -199,8 +225,11 @@ function webLink(value: unknown): string | undefined {
   }
 }
 
-/** A kind 0 content as profile fields (all text sanitized, URLs checked), or null when it is not a JSON object. */
-export function profileOf(content: string): ProfileText | null {
+/**
+ * A kind 0 content as profile fields (all text sanitized, URLs checked), or null when it is not a
+ * JSON object. The event's tags give the custom emoji.
+ */
+export function profileOf(content: string, tags: string[][] = []): ProfileText | null {
   let v: unknown;
   try {
     v = JSON.parse(content);
@@ -225,33 +254,29 @@ export function profileOf(content: string): ProfileText | null {
     website: webLink(o.website),
     lud16: lud16 && /^[^\s@]{1,64}@[a-z0-9.-]{1,253}$/i.test(lud16) ? lud16 : undefined
   };
+  const emoji = emojiMap(tags);
+  if (emoji.size > 0) out.emoji = emoji;
   for (const k of Object.keys(out) as (keyof ProfileText)[]) if (out[k] === undefined) delete out[k];
   return out;
 }
 
-/** Profile fields of a kind 0 content; empty when the content is not a JSON object. */
-export function profileText(content: string): ProfileText {
-  return profileOf(content) ?? {};
+/** Profile fields of a kind 0 event's content; empty when the content is not a JSON object. */
+export function profileText(content: string, tags: string[][] = []): ProfileText {
+  return profileOf(content, tags) ?? {};
 }
 
-const DAY_JST = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'long', day: 'numeric' });
-const DATE_JST = new Intl.DateTimeFormat('ja-JP', {
-  timeZone: 'Asia/Tokyo',
-  year: 'numeric',
-  month: 'long',
-  day: 'numeric'
-});
-const yearJst = (ms: number): number => new Date(ms + 9 * 3600 * 1000).getUTCFullYear();
-
-/** Short relative time for a card ("3分前", "2時間前", "5日前", then the JST date). */
+/** Short relative time for a card ("3分前", "2 hr ago"), then the JST date. */
 export function relative(seconds: number, nowMs: number = Date.now()): string {
   const diff = Math.floor(nowMs / 1000) - seconds;
-  if (diff < 60) return diff < -60 ? jst(seconds) : 'たった今';
-  if (diff < 3600) return `${Math.floor(diff / 60)}分前`;
-  if (diff < 86_400) return `${Math.floor(diff / 3600)}時間前`;
-  if (diff < 7 * 86_400) return `${Math.floor(diff / 86_400)}日前`;
-  const ms = seconds * 1000;
-  return yearJst(ms) === yearJst(nowMs) ? DAY_JST.format(new Date(ms)) : DATE_JST.format(new Date(ms));
+  const text = t().date;
+  if (diff < 60) return diff < -60 ? jst(seconds) : text.now;
+  if (diff < 3600) return text.minutesAgo(Math.floor(diff / 60));
+  if (diff < 86_400) return text.hoursAgo(Math.floor(diff / 3600));
+  if (diff < 7 * 86_400) return text.daysAgo(Math.floor(diff / 86_400));
+  const jstDate = (ms: number) => new Date(ms + 9 * 3600 * 1000);
+  const d = jstDate(seconds * 1000);
+  const [year, month, day] = [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+  return year === jstDate(nowMs).getUTCFullYear() ? text.monthDay(month, day) : text.full(year, month, day);
 }
 
 /** A stable hue (0-359) and the letter shown in the generated avatar of a public key. */

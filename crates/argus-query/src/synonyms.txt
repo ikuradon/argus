@@ -1,0 +1,35 @@
+# Synonyms of the search (docs/query-grammar.md "同義語"). One group a line, its words separated by
+# commas. A bare word of a query that is one of them also finds the others; a quoted one does not.
+#
+# Take only words that mean the same whichever of them was written. A Japanese word matches inside
+# longer ones (すし would match ですし, サーバ matches サーバル, マンガ matches
+# マンガン), so leave out short kana words. Leave
+# out a word with a second meaning (リレー), and an English word so common that its posts would
+# bury the others (bitcoin). A group has at most 4 words, a word is in one group.
+
+漫画, manga
+アニメ, anime
+寿司, 鮨, sushi
+ラーメン, 拉麺, ramen
+コーヒー, 珈琲, coffee
+カメラ, camera
+キーボード, keyboard
+東京, tokyo
+大阪, osaka
+地震, earthquake
+台風, typhoon
+引っ越し, 引越し
+スマートフォン, スマホ, smartphone
+コンピューター, コンピュータ, computer
+サーバー, server
+プログラミング, programming
+オープンソース, open source
+機械学習, machine learning
+人工知能, artificial intelligence
+スクリーンショット, スクショ, screenshot
+ハッシュタグ, hashtag
+絵文字, emoji
+パスワード, password
+プライバシー, privacy
+暗号資産, 暗号通貨, 仮想通貨, cryptocurrency
+ライトニングネットワーク, lightning network
