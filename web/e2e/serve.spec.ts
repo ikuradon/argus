@@ -71,7 +71,16 @@ test.describe('embedded delivery (T20 T21 T22 T23 T24)', () => {
   });
 
   test('unknown paths are 404 (never the HTML), NIP-11 and API keep no-store, HEAD is 405', async ({ app, stack }) => {
-    for (const path of ['/nope', '/index.html', '/assets/missing.js', '/api/unknown', '/assets/', '/app.js']) {
+    for (const path of [
+      '/nope',
+      '/index.html',
+      '/stats.html',
+      '/stats/',
+      '/assets/missing.js',
+      '/api/unknown',
+      '/assets/',
+      '/app.js'
+    ]) {
       const r = await fetch(`${app.origin}${path}`, { headers: { accept: 'text/html' } });
       expect(r.status, path).toBe(404);
       expect(r.headers.get('cache-control')).toBe('no-store');

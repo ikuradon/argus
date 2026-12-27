@@ -550,6 +550,30 @@ fn the_upstream_relay_comes_from_toml_or_the_environment() {
   assert_eq!(cfg.serve.upstream_url, None);
 }
 
+/// The public statistics are off unless the environment says `on`; `argus.toml` has no key for
+/// them, and the hidden list is in no `Debug` output.
+#[test]
+fn the_statistics_come_from_the_environment_only() {
+  let parse = |stats: &'static str| {
+    Config::parse(None, move |name| {
+      Ok(match name {
+        "ARGUS_STATS" => Some(stats.into()),
+        "ARGUS_STATS_HIDDEN" => Some("secretword".into()),
+        _ => None,
+      })
+    })
+  };
+  assert!(!Config::parse(None, |_| Ok(None)).unwrap().serve.stats);
+  assert!(!parse("").unwrap().serve.stats);
+  assert!(!parse("off").unwrap().serve.stats);
+  let config = parse("on").unwrap();
+  assert!(config.serve.stats);
+  assert_eq!(config.serve.stats_hidden.expose(), "secretword");
+  assert!(!format!("{:?}", config.serve).contains("secretword"));
+  assert!(parse("yes").is_err());
+  assert!(Config::parse(Some("[serve]\nstats = true\n"), |_| Ok(None)).is_err());
+}
+
 #[test]
 fn nip05_deny_cidrs_come_from_toml_or_the_environment() {
   assert!(

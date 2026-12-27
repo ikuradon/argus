@@ -16,6 +16,7 @@ mod relay;
 mod resources;
 mod search;
 mod semantic;
+mod stats;
 #[cfg(test)]
 mod test_fixture;
 mod view;
@@ -167,6 +168,8 @@ struct Server {
   drain: Arc<drain::Drain>,
   /// The query embedder of `mode:semantic|hybrid`; None when semantic search is off.
   semantic: Option<Arc<semantic::Semantic>>,
+  /// The public statistics (`GET /api/stats`); None when they are off.
+  stats: Option<stats::Stats>,
   #[cfg(test)]
   before_initial_fifo: std::sync::Mutex<Option<test_fixture::Gate>>,
   /// Stops the NIP-50 initial search between its page and the page's checks.
@@ -219,8 +222,8 @@ fn metrics_listener_separate(config: &ServeConfig) -> bool {
       .all(|addr| *addr != metrics || addr.port() == 0)
 }
 
-/// The OpenSearch client of `opensearch`.
-fn os_client(opensearch: &OpenSearchConfig) -> anyhow::Result<argus_os::Client> {
+/// An OpenSearch client of `opensearch` that gives a request up after `timeout`.
+fn os_client(opensearch: &OpenSearchConfig, timeout: Duration) -> anyhow::Result<argus_os::Client> {
   let credentials = opensearch
     .credentials_file
     .as_deref()
@@ -230,7 +233,7 @@ fn os_client(opensearch: &OpenSearchConfig) -> anyhow::Result<argus_os::Client> 
   let client = argus_os::Client::new(argus_os::Config {
     url: opensearch.url.clone(),
     credentials,
-    timeout: Duration::from_millis(opensearch.timeout_ms),
+    timeout,
     ..argus_os::Config::default()
   })
   .map_err(|_| anyhow::anyhow!("invalid OpenSearch URL"))?;
@@ -312,7 +315,10 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
   tracing::info!(entrance = upstream.is_some(), "upstream relay");
   let limits = resources::Limits::new(config.clone())?;
   let metrics = Arc::new(metrics::Metrics::new()?);
-  let index = index::Index::Os(os_client(opensearch)?);
+  let index = index::Index::Os(os_client(
+    opensearch,
+    Duration::from_millis(opensearch.timeout_ms),
+  )?);
   let views = Arc::new(view::Views::new(
     index.clone(),
     view::Lag {
@@ -325,6 +331,13 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
   let os = Arc::new(os::OsBackend::new(index, Arc::clone(&metrics)));
   let semantic = semantic::Semantic::load(&config.semantic)?;
   tracing::info!(enabled = semantic.is_some(), "semantic search");
+  // A client of its own: a count may take longer than a search.
+  let stats = config
+    .stats
+    .then(|| os_client(opensearch, stats::REQUEST_TIMEOUT))
+    .transpose()?
+    .map(|client| stats::Stats::new(index::Index::Os(client), config, &metrics));
+  tracing::info!(enabled = stats.is_some(), "public statistics");
   let server = Arc::new(Server {
     live: live::LiveHub::new(
       Arc::clone(&views),
@@ -344,6 +357,7 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
     semantic,
+    stats,
     #[cfg(test)]
     before_initial_fifo: std::sync::Mutex::default(),
     #[cfg(test)]
@@ -399,6 +413,7 @@ async fn run_server(config: &ServeConfig, opensearch: &OpenSearchConfig) -> anyh
         _ = server.live.run() => Ok(()),
         _ = os::run(&server.os) => Ok(()),
         _ = bots::run(&server) => Ok(()),
+        _ = stats::run(&server) => Ok(()),
     }
   };
   tokio::pin!(serving);

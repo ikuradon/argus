@@ -132,7 +132,8 @@ const ja = {
       ['sort:relevance', '関連度順']
     ] as [string, string][],
     api: 'API の説明（NIP-50・HTTP）',
-    feeds: 'フィード'
+    feeds: 'フィード',
+    stats: '統計'
   },
 
   help: {

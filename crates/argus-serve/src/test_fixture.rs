@@ -44,8 +44,11 @@ pub(crate) fn test_server_on(config: ServeConfig, index: Index) -> Arc<Server> {
     .enabled
     .then(|| crate::semantic::Semantic::fake(&config.semantic));
   let counts = config.reaction_counts;
-  let limits = Limits::new(config).unwrap();
   let metrics = Arc::new(Metrics::new().unwrap());
+  let stats = config
+    .stats
+    .then(|| crate::stats::Stats::new(index.clone(), &config, &metrics));
+  let limits = Limits::new(config).unwrap();
   let views = Arc::new(Views::new(index.clone(), lag, counts, Arc::clone(&metrics)));
   let os = Arc::new(crate::os::OsBackend::new(index, Arc::clone(&metrics)));
   Arc::new(Server {
@@ -67,6 +70,7 @@ pub(crate) fn test_server_on(config: ServeConfig, index: Index) -> Arc<Server> {
     next_version: AtomicU64::new(1),
     drain: Arc::default(),
     semantic,
+    stats,
     before_initial_fifo: Mutex::default(),
     before_os_recheck: Mutex::default(),
     before_page_confirm: Mutex::default(),
@@ -5030,6 +5034,9 @@ async fn web_unknown_paths_and_methods_never_fall_back_to_html() {
   for path in [
     "/nope",
     "/index.html",
+    "/stats.html",
+    "/stats",
+    "/stats/",
     "/assets/none.js",
     "/api/unknown",
     "/assets/",
@@ -6610,6 +6617,108 @@ async fn topics_answer_the_words_of_recent_posts() {
   ] {
     let (status, error) = http_post(gate.addr, "/api/topics", body.clone(), &headers).await;
     assert_eq!(status, 400, "{body} {error}");
+  }
+}
+
+/// `GET /api/stats`: the same bytes from memory whatever the query string, revalidated by `ETag`,
+/// without a place of `/api/aggregate` or of the searches; an unknown route when it is off.
+#[tokio::test]
+async fn stats_a_query_string_changes_nothing() {
+  let gate = GateFixture::new(ServeConfig {
+    stats: true,
+    ..ServeConfig::default()
+  })
+  .await;
+  let get = |method: &'static str, path: &'static str, extra: Vec<(&'static str, String)>| {
+    let addr = gate.addr;
+    async move {
+      let headers: Vec<_> = extra
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+      raw_http(addr, method, path, &headers).await
+    }
+  };
+  let (status, headers, body) = get("GET", "/api/stats", Vec::new()).await;
+  assert_eq!(status, 503);
+  assert_eq!(header(&headers, "cache-control"), "no-store");
+  assert!(String::from_utf8_lossy(&body).contains("stats_loading"));
+  gate.app.bots.step(&gate.app).await.unwrap();
+  let app = Arc::clone(&gate.app);
+  let task = tokio::spawn(async move { crate::stats::run(&app).await });
+  let first = tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      let (status, headers, body) = get("GET", "/api/stats", Vec::new()).await;
+      if status == 200 {
+        return (headers, body);
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .unwrap();
+  task.abort();
+  let (headers, body) = first;
+  assert_eq!(header(&headers, "content-type"), "application/json");
+  assert_eq!(header(&headers, "cache-control"), "public, max-age=60");
+  let etag = header(&headers, "etag").to_owned();
+  assert!(etag.starts_with('"'), "{etag}");
+  // no place of the searches or the counts is needed
+  let held = Arc::clone(&gate.app.limits.http_requests)
+    .try_acquire_many_owned(gate.app.limits.http_requests.available_permits() as u32)
+    .unwrap();
+  for path in [
+    "/api/stats?q=from:me",
+    "/api/stats?range=1y&size=1000",
+    "/api/stats?",
+  ] {
+    let (status, headers, again) = get("GET", path, Vec::new()).await;
+    assert_eq!((status, &again), (200, &body), "{path}");
+    assert_eq!(header(&headers, "etag"), etag, "{path}");
+  }
+  drop(held);
+  let (status, headers, empty) =
+    get("GET", "/api/stats?x", vec![("If-None-Match", etag.clone())]).await;
+  assert_eq!((status, empty.len()), (304, 0));
+  assert_eq!(header(&headers, "etag"), etag);
+  assert_eq!(header(&headers, "cache-control"), "public, max-age=60");
+  let (status, _, _) = get("POST", "/api/stats", Vec::new()).await;
+  assert_eq!(status, 405);
+  // off
+  let gate = GateFixture::new(ServeConfig::default()).await;
+  for method in ["GET", "POST"] {
+    let (status, _, body) = raw_http(gate.addr, method, "/api/stats", &[]).await;
+    assert_eq!(status, 404);
+    assert!(String::from_utf8_lossy(&body).contains("not_found"));
+  }
+}
+
+/// The page `/stats` is there when the numbers are, and NIP-11 tells the search page so.
+#[tokio::test]
+async fn stats_the_page_and_its_mark_follow_the_setting() {
+  for stats in [true, false] {
+    let gate = GateFixture::new(ServeConfig {
+      stats,
+      ..ServeConfig::default()
+    })
+    .await;
+    let nip11 = [("Accept", "application/nostr+json")];
+    let (_, _, body) = raw_http(gate.addr, "GET", "/", &nip11).await;
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["limitation"]["stats"], stats);
+    let html = [("Accept", "text/html")];
+    let (status, headers, body) = raw_http(gate.addr, "GET", "/stats?x=1", &html).await;
+    if !stats || crate::web::STUB {
+      assert_eq!(status, 404);
+      continue;
+    }
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "content-type"), "text/html; charset=utf-8");
+    assert_eq!(header(&headers, "cache-control"), "no-cache");
+    assert!(header(&headers, "content-security-policy").starts_with("default-src 'none'"));
+    assert!(String::from_utf8_lossy(&body).contains("<div id=\"stats\">"));
+    let (status, _, _) = raw_http(gate.addr, "POST", "/stats", &html).await;
+    assert_eq!(status, 404);
   }
 }
 

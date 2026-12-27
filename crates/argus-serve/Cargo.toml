@@ -44,3 +44,4 @@ sha2.workspace = true
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
 secp256k1.workspace = true
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
+tracing-subscriber.workspace = true

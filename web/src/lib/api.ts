@@ -110,6 +110,7 @@ export async function loadLimitation(signal?: AbortSignal): Promise<{ limitation
         reaction_counts: l.reaction_counts === true,
         feeds: l.feeds === true,
         lists: l.lists === true,
+        stats: l.stats === true,
         search_live_access: typeof l.search_live_access === 'string' ? l.search_live_access : 'unknown',
         ws_max_lifetime: num(l.ws_max_lifetime, DEFAULTS.ws_max_lifetime, 60, 86400)
       }

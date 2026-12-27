@@ -27,6 +27,10 @@ pub(crate) struct Metrics {
   pub live_prefix_refused: IntCounter,
   /// Authors on the bot list (`is:bot`); -1 until it is first loaded.
   pub bot_authors: IntGauge,
+  /// Counts of the public statistics by period: duration, result, and when one last succeeded.
+  pub stats_seconds: HistogramVec,
+  pub stats_counts: IntCounterVec,
+  pub stats_success: IntGaugeVec,
   pub ws_live_park_closed: IntCounter,
   pub live_credits: IntGauge,
   pub initial_worker_unhealthy: IntGauge,
@@ -200,6 +204,28 @@ impl Metrics {
       "Authors whose newest profile says bot (is:bot, topics), -1 until first loaded",
     ))?;
     bot_authors.set(-1);
+    let stats_seconds = HistogramVec::new(
+      HistogramOpts::new(
+        "argus_serve_stats_count_seconds",
+        "Duration of the counts of the public statistics, by period",
+      )
+      .buckets(vec![0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0]),
+      &["range"],
+    )?;
+    let stats_counts = IntCounterVec::new(
+      opts(
+        "stats_counts_total",
+        "Counts of the public statistics by period and result (ok or the kind of error)",
+      ),
+      &["range", "result"],
+    )?;
+    let stats_success = IntGaugeVec::new(
+      opts(
+        "stats_last_success_timestamp_seconds",
+        "When the public statistics of a period were last counted, 0 before the first time",
+      ),
+      &["range"],
+    )?;
     let live_prefix_refused = IntCounter::with_opts(opts(
       "live_prefix_refused_total",
       "Live subscriptions refused for the cap on distinct word prefixes",
@@ -429,6 +455,9 @@ impl Metrics {
       Box::new(live_park_expired.clone()),
       Box::new(live_prefix_refused.clone()),
       Box::new(bot_authors.clone()),
+      Box::new(stats_seconds.clone()),
+      Box::new(stats_counts.clone()),
+      Box::new(stats_success.clone()),
       Box::new(ws_live_park_closed.clone()),
       Box::new(live_credits.clone()),
       Box::new(initial_worker_unhealthy.clone()),
@@ -471,6 +500,9 @@ impl Metrics {
       live_park_expired,
       live_prefix_refused,
       bot_authors,
+      stats_seconds,
+      stats_counts,
+      stats_success,
       ws_live_park_closed,
       live_credits,
       initial_worker_unhealthy,

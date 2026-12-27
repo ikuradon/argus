@@ -550,6 +550,17 @@ impl Config {
       // Checked by serve at start (a ws:// URL without credentials); empty: no upstream relay.
       config.serve.upstream_url = (!value.is_empty()).then_some(value);
     }
+    const STATS: &str = "ARGUS_STATS";
+    if let Some(value) = env(STATS)? {
+      config.serve.stats = match value.trim() {
+        "on" => true,
+        "off" | "" => false,
+        _ => return Err(ConfigError::Environment(STATS)),
+      };
+    }
+    if let Some(value) = env("ARGUS_STATS_HIDDEN")? {
+      config.serve.stats_hidden = argus_nostr::Sensitive::new(value);
+    }
     // A variable of an earlier release, as the REMOVED_SETTINGS.
     const SEARCH_BACKEND: &str = "ARGUS_SEARCH_BACKEND";
     if env(SEARCH_BACKEND)?.is_some_and(|value| !value.is_empty()) {

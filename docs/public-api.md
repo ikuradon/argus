@@ -280,13 +280,13 @@ NIP-01 のフィルタの形でも送れます（`search` が必須）。
 | 415  | `Content-Type` が `application/json` でない                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | 422  | `live_requires_websocket`、`offset_requires_websocket`、`unsupported_mode`、`unsupported_operator`（サーバの準備ができるまで使えない演算子・並び）、`unsupported_similar`、`sort_needs_keywords`（`sort:top`・`sort:hot` を意味検索・`similar:` と使った）、`similar_not_found`、`list_not_found`、`list_empty`、`list_too_large`、`feed_not_found`、`invalid_feed`、`unsupported_feed`、`feed_too_large`、`feed_too_deep`、`feed_cycle`、`query_too_expensive`、`result_too_large`、`nip05_unresolved`                                                                                                                                  |
 | 429  | `rate_limited`（`Retry-After` の秒数だけ待つ）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| 503  | `busy`、`aggregate_busy`、`search_unavailable`、`semantic_busy`、`semantic_unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 503  | `busy`、`aggregate_busy`、`search_unavailable`、`semantic_busy`、`semantic_unavailable`、`stats_loading`、`stats_unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 429 と 503 は少し待ってから送り直してください。400・422 は送り直しても同じ結果です（`unsupported_operator` はサーバの準備ができれば使えます）。
 
 ### 3.5 ブラウザから使う
 
-HTTP の API（`POST /api/search`・`/api/query/parse`・`/api/aggregate`・`/api/topics`）は CORS のヘッダーを返しません。ほかのオリジンの
+HTTP の API（`POST /api/search`・`/api/query/parse`・`/api/aggregate`・`/api/topics`、`GET /api/stats`）は CORS のヘッダーを返しません。ほかのオリジンの
 Web ページからは呼べないので、ブラウザでは WebSocket（[§2](#2-websocketnip-50)）を使ってください。
 
 ### 3.6 `POST /api/topics`（最近の話題）
@@ -319,6 +319,40 @@ Web ページからは呼べないので、ブラウザでは WebSocket（[§2](
 - 答えは期間ごとに 1 分間同じです（`at` は求めた時刻）。数えるのは kind 1・42・1111 の投稿です。
 - 同時に求められる数は `/api/aggregate` と共通です（503 `aggregate_busy`）。時間内に終わらなければ 422
   `query_too_expensive`、検索が使えないときは 503 `search_unavailable` です。
+
+### 3.7 `GET /api/stats`（公開の統計）
+
+[統計のページ](https://search.yabu.me/stats)と同じ数を返します。引数は無く、だれにも同じ答えです。
+
+```json
+{
+  "periods": [
+    {
+      "range": "7d",
+      "at": 1798350000,
+      "bucket": "hour",
+      "total": 42000,
+      "times": [[1797742800, 250]],
+      "kinds": [[1, 40000]],
+      "languages": { "top": [["ja", 30000]], "other": 300, "none": 5000 },
+      "clients": { "top": [["example", 9000]], "other": 20000, "none": 13000 },
+      "hashtags": [["nostr", 120]],
+      "media": { "image": 7000, "video": 400, "none": 35000 },
+      "bots": 2000
+    }
+  ]
+}
+```
+
+- `range` は `24h`・`7d`・`30d`・`1y` です。まだ数えていない期間は入りません。`at` は数えた時刻です。
+- `times` は `[始まり, 件数]` で、最後の 1 本は途中です。`bucket` は `hour`・`day`・`week`（日本時間の日と、月曜からの週）です。
+- 数えるのは、いま検索できる kind 1・20・42・1111・30023 の投稿です。消えた投稿は、次に数えたときに減ります。
+- 言語・クライアント・ハッシュタグの名前は、bot でない 11 人以上が使ったものだけ、20 個までです。言語とクライアントの
+  ほかの分は `other` に入り、ハッシュタグのほかの分は出ません。`none` は値の無い投稿の数です。不適切な名前は、運用者の判断で出さないことがあります。
+- `hashtags` は bot の投稿を数えません。`24h` には `hashtags` がありません。
+- `bots` はプロフィールで bot と名乗る投稿者の投稿の数です。
+- 数え直すのは 5 分〜1 時間ごとです。`ETag` があるので、`If-None-Match` を付けると、変わっていなければ 304 が返ります。
+- 数え終わる前は 503 `stats_loading`、数えられないときは 503 `stats_unavailable`、統計を出していないサーバでは 404 です。
 
 ## 4. 検索文の書き方
 

@@ -1,9 +1,10 @@
 import { defineConfig } from 'vitest/config';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { licensePlugin } from './scripts/license-plugin.mjs';
+import { plainTables } from './scripts/plain-tables.mjs';
 
 export default defineConfig({
-  plugins: [svelte(), licensePlugin()],
+  plugins: [svelte(), licensePlugin(), plainTables()],
   build: {
     target: 'es2022',
     sourcemap: false,

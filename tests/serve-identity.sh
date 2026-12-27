@@ -111,6 +111,8 @@ serve_upstream = (networks.get("upstream") or {}).get("ipv4_address")
 check(serve_upstream != "10.88.4.2", "serve: on the relay's upstream address")
 # Read-only unless .env sets the relay's URL.
 check((serve.get("environment") or {}).get("ARGUS_UPSTREAM_URL") == "", "serve: ARGUS_UPSTREAM_URL is not empty by default")
+# No public statistics unless .env turns them on.
+check((serve.get("environment") or {}).get("ARGUS_STATS") == "", "serve: ARGUS_STATS is not empty by default")
 if len(subnets) == 1 and serve_upstream:
     subnet = ipaddress.ip_network(subnets[0])
     check(ipaddress.ip_address(serve_upstream) in subnet, f"serve: upstream address outside {subnet}")

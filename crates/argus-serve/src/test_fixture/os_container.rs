@@ -99,7 +99,24 @@ impl OsFixture {
     Self::build(url, os_client(url), LAG, true).await
   }
 
+  /// [`Self::new`] with other settings.
+  async fn with_config(url: &str, change: impl FnOnce(&mut ServeConfig)) -> Self {
+    Self::build_with(url, os_client(url), LAG, change).await
+  }
+
   async fn build(url: &str, client: Client, lag: Lag, semantic: bool) -> Self {
+    Self::build_with(url, client, lag, |config| {
+      config.semantic.enabled = semantic
+    })
+    .await
+  }
+
+  async fn build_with(
+    url: &str,
+    client: Client,
+    lag: Lag,
+    change: impl FnOnce(&mut ServeConfig),
+  ) -> Self {
     let serial = SERIAL.lock().await;
     // The fixture's own writes may index MiBs of symbols at once.
     let admin = client_with_timeout(url, Duration::from_secs(120));
@@ -120,15 +137,12 @@ impl OsFixture {
       })
       .await
       .unwrap();
-    let config = ServeConfig {
+    let mut config = ServeConfig {
       mirror_lag_limit_seconds: lag.seconds,
       mirror_lag_limit_seq: lag.seq,
-      semantic: argus_proto::SemanticConfig {
-        enabled: semantic,
-        ..Default::default()
-      },
       ..config()
     };
+    change(&mut config);
     Self {
       gate: GateFixture::on(config, Index::Os(client)).await,
       admin,
@@ -2445,6 +2459,188 @@ async fn os_topics_leave_out_bots() {
   let words = answer["topics"].to_string();
   assert!(words.contains("ザップ"), "{answer}");
   assert!(!words.contains("速報"), "{answer}");
+}
+
+/// The bot list has no limit at the 10,000 hits OpenSearch answers at most for one search: it is
+/// read page by page, the last bot as well as the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_bot_list_reads_more_than_10000_profiles() {
+  const BOTS: u64 = 10_500;
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  // made-up keys: the index does not check signatures
+  let key = |n: u64| {
+    let mut key = [3; 32];
+    key[..8].copy_from_slice(&n.to_be_bytes());
+    key
+  };
+  let model = event(r#"{"name":"b","bot":true}"#, 0, unix_now() - 60, &[]);
+  let documents: Vec<_> = (0..BOTS)
+    .map(|n| {
+      let mut event = model.clone();
+      event.id = EventId::from_bytes(key(n));
+      event.pubkey = Pubkey::from_bytes(key(n));
+      let origin = n + 2;
+      let indexed = argus_rules::IndexedEvent {
+        event,
+        sources: Default::default(),
+        judge_version: 0,
+        annotations: Default::default(),
+      };
+      BulkOp::Index {
+        id: indexed.event.id,
+        version: origin,
+        document: argus_os::document(&indexed, origin, origin).unwrap(),
+      }
+    })
+    .collect();
+  for bulk in documents.chunks(1_500) {
+    let items = fixture.admin.bulk(INDEX, bulk).await.unwrap();
+    assert!(
+      items
+        .iter()
+        .all(|item| matches!(item.outcome, BulkOutcome::Done))
+    );
+  }
+  fixture.admin.refresh(INDEX).await.unwrap();
+  fixture.generation = 2;
+  fixture.state(BOTS + 1).await;
+  // load the list from nothing, not by following the new profiles
+  fixture.gate.app.bots.unload();
+  fixture.gate.app.bots.step(&fixture.gate.app).await.unwrap();
+  let bots = fixture.gate.app.bots.current().unwrap();
+  assert_eq!(bots.len() as u64, BOTS);
+  assert!(bots.contains(&Pubkey::from_bytes(key(BOTS - 1))));
+}
+
+/// `/api/stats` on OpenSearch: every rule on names, the bars and the attachments, and the
+/// deletion of a post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_stats_follow_the_rules() {
+  let url = os_url();
+  let mut fixture = OsFixture::with_config(&url, |config| {
+    config.stats = true;
+    config.stats_hidden = Sensitive::new("#Hushed, Hushed App".into());
+  })
+  .await;
+  let now = unix_now();
+  let author = |n: u8| [n + 1; 32];
+  let mut events = Vec::new();
+  let mut post = |by: u8, client: &str, tag: &str, text: &str| {
+    let n = events.len() as u64;
+    let text = format!("今日は良い天気です {n} {text}");
+    let tags: &[&[&str]] = &[&["client", client], &["t", tag]];
+    let event = signed(&text, 1, now - 100 - n, tags, author(by));
+    events.push((event.clone(), n + 2));
+    event
+  };
+  for n in 0..11 {
+    post(n, "Eleven", "eleven", "");
+  }
+  for n in 0..20 {
+    post(n % 10, "ten", "ten", "");
+  }
+  // authors 20 to 29 say bot, 30 does not
+  for n in 20..31 {
+    post(n, "botnet", "botnet", "");
+  }
+  for n in 0..15 {
+    post(n, "Hushed App", "Hushed", "");
+  }
+  post(0, "ten", "ten", "https://media.example/a.jpg");
+  post(0, "ten", "ten", "https://media.example/a.mp4");
+  let mut origin = events.len() as u64 + 2;
+  let mut add = |event: Event| {
+    events.push((event, origin));
+    origin += 1;
+  };
+  for n in 20..30 {
+    add(signed(
+      r#"{"name":"b","bot":true}"#,
+      0,
+      now - 900,
+      &[],
+      author(n),
+    ));
+  }
+  // not counted: the profiles above, an expired post, a post before the year
+  let expired = (now - 10).to_string();
+  add(signed(
+    "期限切れ",
+    1,
+    now - 50,
+    &[&["expiration", &expired]],
+    author(1),
+  ));
+  add(signed("去年の天気", 1, now - 380 * 86_400, &[], author(1)));
+  let article: &[&[&str]] = &[&["d", "a"], &["client", "eleven"]];
+  let months_ago = now - 200 * 86_400;
+  add(signed(
+    "長い記事です",
+    30023,
+    months_ago,
+    article,
+    author(1),
+  ));
+  let first = events[0].0.id;
+  fixture.publish(2, &events).await;
+
+  let count = |range: &'static str| {
+    let app = Arc::clone(&fixture.gate.app);
+    let addr = fixture.gate.addr;
+    async move {
+      app.stats.as_ref().unwrap().count_all(&app).await;
+      let (status, _, body) = raw_http(addr, "GET", "/api/stats", &[]).await;
+      assert_eq!(status, 200);
+      let text = String::from_utf8(body).unwrap();
+      assert!(!text.to_lowercase().contains("hushed"), "{text}");
+      let answer: Value = serde_json::from_str(&text).unwrap();
+      assert_eq!(answer["periods"].as_array().unwrap().len(), 4, "{answer}");
+      let mut periods = answer["periods"].as_array().unwrap().iter();
+      periods
+        .find(|period| period["range"] == range)
+        .unwrap()
+        .clone()
+    }
+  };
+  let day = count("24h").await;
+  assert_eq!(day["total"], 59, "{day}");
+  assert_eq!(
+    day["clients"],
+    json!({"top": [["eleven", 11]], "other": 48, "none": 0})
+  );
+  assert_eq!(
+    day["languages"],
+    json!({"top": [["ja", 59]], "other": 0, "none": 0})
+  );
+  assert_eq!(day["media"], json!({"image": 1, "video": 1, "none": 57}));
+  assert_eq!((&day["bots"], day.get("hashtags")), (&json!(10), None));
+  assert_eq!(day["kinds"], json!([[1, 59]]));
+  for (range, bars) in [("24h", 25), ("7d", 169), ("30d", 31), ("1y", 53)] {
+    let period = count(range).await;
+    let times = period["times"].as_array().unwrap();
+    assert_eq!(times.len(), bars, "{range}");
+    let posts: u64 = times.iter().map(|bar| bar[1].as_u64().unwrap()).sum();
+    assert_eq!(posts, period["total"].as_u64().unwrap(), "{range}");
+    assert_eq!(posts, if range == "1y" { 60 } else { 59 });
+    if range != "24h" {
+      assert_eq!(period["hashtags"], json!([["eleven", 11]]), "{range}");
+    }
+  }
+  // the eleventh author's post is deleted: the name goes with the next count
+  let deleted = [BulkOp::Delete {
+    id: first,
+    version: origin,
+  }];
+  fixture.admin.bulk(INDEX, &deleted).await.unwrap();
+  fixture.admin.refresh(INDEX).await.unwrap();
+  let week = count("7d").await;
+  assert_eq!(
+    (&week["total"], &week["hashtags"]),
+    (&json!(58), &json!([]))
+  );
 }
 
 // --- similar: by words (grammar 6) -------------------------------------------------------------

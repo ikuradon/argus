@@ -32,7 +32,7 @@ for (const path of files.sort()) {
   if (ext === 'map') throw new Error(`source map in output: ${path}`);
   if (!MIME[ext]) throw new Error(`unexpected file type in dist: ${path}`);
   if (
-    !/^(index\.html|favicon\.svg|apple-touch-icon\.png|og\.jpg|THIRD_PARTY\.txt|assets\/[A-Za-z0-9._-]+\.(js|css))$/.test(
+    !/^(index\.html|stats\.html|favicon\.svg|apple-touch-icon\.png|og\.jpg|THIRD_PARTY\.txt|assets\/[A-Za-z0-9._-]+\.(js|css))$/.test(
       path
     )
   )

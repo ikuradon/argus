@@ -39,7 +39,7 @@ function ipFor(host) {
   return `10.${h[0]}.${h[1]}.${h[2] || 1}`;
 }
 
-/** @param {{serve?: string, now?: number, events?: object[], publicOrigin?: 'localhost'|'none'}} opts */
+/** @param {{serve?: string, now?: number, events?: object[], stats?: 'on'|'off', publicOrigin?: 'localhost'|'none'}} opts */
 export async function startStack(opts = {}) {
   // a second stack (a test's own limits) has no OpenSearch: it must not wipe the shared cluster
   const os = opts.secondary ? '' : OS_URL;
@@ -98,7 +98,11 @@ ${os ? `[opensearch]\nurl = "${os}"\ntimeout_ms = 5000` : ''}
   if (os) await fetch(`${os}/argus-*?expand_wildcards=all`, { method: 'DELETE' });
   publish(opts.events ?? baseEvents(now));
 
-  const serve = spawn(ARGUS_BIN, ['--config', cfgPath, 'serve'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const serve = spawn(ARGUS_BIN, ['--config', cfgPath, 'serve'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    // serve reads this one from its environment only
+    env: { ...process.env, ARGUS_STATS: opts.stats ?? 'on', ARGUS_STATS_HIDDEN: '' }
+  });
   let serveLog = '';
   for (const stream of [serve.stdout, serve.stderr])
     stream.on('data', (d) => {

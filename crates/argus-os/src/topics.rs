@@ -126,17 +126,20 @@ pub const MAX_TOPIC_CHARS: usize = 32;
 /// NIP-19 prefixes: a quoted or mentioned post or profile repeated in the sample is no topic.
 const BECH32_PREFIXES: [&str; 6] = ["npub1", "nsec1", "note1", "nevent1", "nprofile1", "naddr1"];
 
+/// Whether a word is a key or an id: a NIP-19 string or a long hex string.
+pub(crate) fn is_id(word: &str) -> bool {
+  BECH32_PREFIXES
+    .iter()
+    .any(|prefix| word.starts_with(prefix))
+    || (word.len() >= 16 && word.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// Whether a word is worth showing: one character only if it is a kanji (`雪`), not kana-only of
 /// up to three (particles and endings), not digits or symbols only, not a part of a URL, at most
 /// [`MAX_TOPIC_CHARS`], not a NIP-19 string or a long hex string.
 pub fn keep(word: &str) -> bool {
   let chars: Vec<char> = word.chars().collect();
-  if chars.len() > MAX_TOPIC_CHARS
-    || BECH32_PREFIXES
-      .iter()
-      .any(|prefix| word.starts_with(prefix))
-    || (chars.len() >= 16 && chars.iter().all(char::is_ascii_hexdigit))
-  {
+  if chars.len() > MAX_TOPIC_CHARS || is_id(word) {
     return false;
   }
   let hiragana = |c: &char| matches!(c, 'ぁ'..='ゟ' | 'ー');

@@ -8,7 +8,8 @@
 //! `web/dist/manifest.tsv` lists the public files, 8 tab-separated fields: path, mime, then
 //! sha256 and byte length of the identity, `.br` and `.gz` representations. All three files must
 //! exist inside `dist` and match their own digest and length (the packer proved that br/gz
-//! decode to the identity bytes). `index.html`, `favicon.svg` and `THIRD_PARTY.txt` are required;
+//! decode to the identity bytes). `index.html`, `stats.html` (the page `/stats`), `favicon.svg` and
+//! `THIRD_PARTY.txt` are required, and what the two pages load from `/assets/` must be there;
 //! `apple-touch-icon.png` and `og.jpg` are the only other files allowed outside `assets/`.
 
 use std::{
@@ -93,7 +94,12 @@ fn mime(path: &str) -> Option<&'static str> {
 fn allowed_path(path: &str) -> bool {
   if matches!(
     path,
-    "index.html" | "favicon.svg" | "apple-touch-icon.png" | "og.jpg" | "THIRD_PARTY.txt"
+    "index.html"
+      | "stats.html"
+      | "favicon.svg"
+      | "apple-touch-icon.png"
+      | "og.jpg"
+      | "THIRD_PARTY.txt"
   ) {
     return true;
   }
@@ -191,27 +197,25 @@ fn load(dist: &Path) -> Result<Vec<Entry>, String> {
     }
     seen.insert(path.to_string(), (expected, files));
   }
-  for required in ["index.html", "favicon.svg", "THIRD_PARTY.txt"] {
+  for required in ["index.html", "stats.html", "favicon.svg", "THIRD_PARTY.txt"] {
     if !seen.contains_key(required) {
       return Err(format!("{required} is missing from manifest.tsv"));
     }
   }
-  let index = seen
-    .get("index.html")
-    .ok_or("index.html missing from manifest")?;
-  let html = fs::read_to_string(index.1[0].as_ref().map(|file| &file.0).expect("index"))
-    .map_err(|error| error.to_string())?;
-  let mut rest = html.as_str();
-  while let Some(at) = rest.find("/assets/") {
-    let tail = &rest[at + 1..];
-    let end = tail
-      .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
-      .unwrap_or(tail.len());
-    let reference = &tail[..end];
-    if !seen.contains_key(reference) {
-      return Err(format!("index.html references missing {reference}"));
+  for page in ["index.html", "stats.html"] {
+    let html = fs::read_to_string(root.join(page)).map_err(|error| error.to_string())?;
+    let mut rest = html.as_str();
+    while let Some(at) = rest.find("/assets/") {
+      let tail = &rest[at + 1..];
+      let end = tail
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+        .unwrap_or(tail.len());
+      let reference = &tail[..end];
+      if !seen.contains_key(reference) {
+        return Err(format!("{page} references missing {reference}"));
+      }
+      rest = &tail[end..];
     }
-    rest = &tail[end..];
   }
   Ok(
     seen

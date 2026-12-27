@@ -569,8 +569,18 @@ async fn route(
     }
     return result;
   }
+  // off: a route like any unknown one
+  if path == "/api/stats"
+    && let Some(stats) = &server.stats
+  {
+    if request.method() != Method::GET {
+      return Err(METHOD);
+    }
+    return stats.reply(request.headers());
+  }
   if matches!(path, "/api" | "/metrics")
     || path.starts_with("/api/")
+    || (path == "/stats" && server.stats.is_none())
     || request.method() != Method::GET
   {
     return Err(NOT_FOUND);
@@ -844,6 +854,7 @@ fn nip11(server: &Server) -> Reply {
           "reaction_counts": config.reaction_counts,
           "feeds": config.feeds,
           "lists": config.lists,
+          "stats": server.stats.is_some(),
           "search_live_access": config.live_access,
           "subscription_memory_per_ip": config.subscription_memory_per_ip,
           "max_filters": config.max_filters,

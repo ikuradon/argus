@@ -377,13 +377,14 @@ cat state/spool/backfill.prom
 | --- | --- | --- |
 | `traefik-dynamic.yaml` | 常設 | backend のサービスと transport（WebSocket の Upgrade の応答見出しに 15 秒） |
 | `traefik-closed.yaml` | 常設 | 対象のホストを 418 で閉じる（優先度 10000） |
-| `traefik-http.public.yaml` | 公開の間だけ（`argus-public.yaml` として） | API・NIP-11・WebUI・WebSocket の経路（WebSocket 10020、HTTP 10010、静的 10015） |
+| `traefik-http.public.yaml` | 公開の間だけ（`argus-public.yaml` として） | API・NIP-11・WebUI・WebSocket の経路（WebSocket 10020、静的 10015、統計 10012、HTTP 10010） |
 | `traefik-static.example.yaml` | 参考 | entryPoint の例 |
 
 - `GET /` は、Traefik では `Accept` に部分文字列 `nostr+json` を含まない要求が静的の経路（WebUI）に入る。
   serve の判定は q 値と大文字・小文字を解釈するので、まれに食い違う（`application/nostr+json;q=0, */*`
   など）。公開の範囲は変わらず、受ける枠（API か静的か）が変わるだけ。
-- HTTP の親の経路で同時 16、静的の経路は別（同時 8）。要求と応答はバッファリングの middleware なしで
+- HTTP の親の経路で同時 16、静的の経路（`/stats` のページも）は別に同時 8、`GET /api/stats` も別に同時 8。遅く読む相手が統計の枠を
+  埋めても検索の枠は減らず、検索が混んでも統計は読める。要求と応答はバッファリングの middleware なしで
   転送する。本文の上限・期限は serve が持つ。公開の経路の access log と tracing は無効にする。
 - 前段の entryPoint、TLS の設定、証明書が `<公開ホスト名>` を覆うこと、対象のホストに一致する他の
   経路（優先度 10000 以上や TCP の HostSNI）が無いことを確かめる。共有の HTTP（平文）の待ち受けも
@@ -1168,6 +1169,21 @@ kind 31890 の文書を消してから戻す（残すと COUNT と件数の推�
 **この機能より前の版へ戻すとき。** 設定から 30000・39089 と `lists` を外し、ingest を戻し、索引から 2 つの kind の文書を消してから、serve と
 scorer を戻す（残すと COUNT と `from:` に数えられる）。リストを含むジャーナルや保管の記録を前の版で読み直すことはできない。もう一度進めるときは
 backfill ではなく `argus mirror --reconcile` で索引を埋める（store はリストを持ったまま）。
+
+### 7.10 公開の統計
+
+`GET /api/stats`（[API §3.9](api.md#39-get-apistats)）と、そのページ `/stats`。設定は [設定 §4.7](configuration.md#47-公開の統計)。
+
+- **始める・止める。** `.env` の `ARGUS_STATS` を `on` か空にして serve を作り直す。数はメモリにだけあり、止めれば消える。
+- **ページ。** `on` のとき `GET /stats` がこの数のグラフを出し、検索画面の「統計」のリンクも出る（NIP-11 の `limitation.stats`）。止めれば
+  どちらも消える。公開しているなら、前段でも続けて `/stats` と `/api/stats` を通す（[§3.9](#39-公開する前段のリバースプロキシ)）。通すまで、
+  リンクの先は閉じた経路の 418 になる。先に `ARGUS_STATS_HIDDEN` を見直す（通した時から数は公開される）。
+- **名前を隠す。** ハッシュタグかクライアントを `ARGUS_STATS_HIDDEN` に足して serve を作り直す。空いた場所には次の名前が入る。
+  クライアントの投稿は「その他」に残る。
+- **指標。** `argus_serve_stats_counts_total{range,result}`（`ok` か失敗の種類）、`argus_serve_stats_count_seconds{range}`、
+  `argus_serve_stats_last_success_timestamp_seconds{range}`（まだなら 0）。無効なら出ない。`argus_serve_os_errors_total` には数えない。
+- **失敗したとき。** ログの `phase="stats_failed"` に期間と種類、期間が答えから外れたときは `phase="stats_dropped"`。`timeout`・`incomplete` が
+  続くなら OpenSearch の負荷（[§8.3](#83-opensearch-とホストの資源)）、`no_view` なら検索も止まっている（[§9.3](#93-serve-が-healthy-にならない検索が-503)）。
 
 ## 8. 監視
 

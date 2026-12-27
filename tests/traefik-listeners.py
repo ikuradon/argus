@@ -121,6 +121,7 @@ def static_routes(port, origin):
     "/og.jpg",
     "/THIRD_PARTY.txt",
     "/opensearch.xml",
+    "/stats",
   ):
     assert request(port, HOST, path=path) == (200, b"http"), path
   assert request(port, HOST, path="/", headers=html) == (200, b"http")
@@ -133,6 +134,8 @@ def static_routes(port, origin):
   assert request(port, HOST, "POST", "/assets/app.js")[0] == 418
   assert request(port, HOST, "GET", "/api/search")[0] == 418
   assert request(port, HOST, "GET", "/nope")[0] == 418
+  for method, path in (("HEAD", "/stats"), ("POST", "/stats"), ("GET", "/stats/"), ("GET", "/stats.html")):
+    assert request(port, HOST, method, path)[0] == 418, f"{method} {path}"
   assert request(port, HOST, "GET", "/og.png")[0] == 418
   assert request(port, "other.example", path="/assets/app.js")[0] == 404
   # slow static responses fill the static budget (8) but leave the API budget (16) alone
@@ -153,6 +156,23 @@ def static_routes(port, origin):
   for thread in threads:
     thread.join(30)
   assert results == [200] * 16
+
+
+def stats_route(port, origin):
+  assert request(port, HOST, path="/api/stats") == (200, b"http")
+  assert request(port, HOST, path="/api/stats?x=1") == (200, b"http")
+  for method, path in (("HEAD", "/api/stats"), ("POST", "/api/stats"), ("GET", "/api/stats/")):
+    assert request(port, HOST, method, path)[0] == 418, f"{method} {path}"
+  assert request(port, "other.example", path="/api/stats")[0] == 404
+  # slow readers of the statistics fill their own budget (8), not that of the searches or of the page
+  threads, results = hold(port, origin, 8, "GET", "/api/stats", {"X-Hold": "1"})
+  assert request(port, HOST, path="/api/stats")[0] == 429, "the 9th request for the statistics must be refused"
+  assert request(port, HOST, "POST", "/api/search") == (200, b"http")
+  assert request(port, HOST, path="/stats") == (200, b"http")
+  origin.release.set()
+  for thread in threads:
+    thread.join(30)
+  assert results == [200] * 8
 
 
 def main():
@@ -211,18 +231,19 @@ def main():
       assert stream.read(4) == b"\x81\x02ws"
 
       static_routes(port, origins["http"])
+      stats_route(port, origins["http"])
 
       (root / "traefik-http.public.yaml").unlink()
       eventually(lambda: request(port, HOST)[0] == 418)
-      for path in ("/assets/app.js", "/favicon.svg", "/og.jpg", "/THIRD_PARTY.txt", "/opensearch.xml"):
-        assert request(port, HOST, path=path)[0] == 418, "withdrawing the public file must close the static routes too"
+      for path in ("/assets/app.js", "/favicon.svg", "/og.jpg", "/opensearch.xml", "/stats", "/api/stats"):
+        assert request(port, HOST, path=path)[0] == 418, "withdrawing the public file must close every route"
       with ExitStack() as closed:
         assert websocket(port, closed)[0] == 418
       origins["ws"].stopped.set()
       assert stream.read(1) == b"", "stopping the WS origin must close the established session"
       assert request(port, "control.localhost") == (200, b"control")
       print(
-        f"Traefik {IMAGE}: HTTP, static and WSS routed separately, static/API budgets independent, withdrawal 418, WS stop, control Host 200"
+        f"Traefik {IMAGE}: HTTP, static and WSS routed separately, static/API/statistics budgets independent, withdrawal 418, WS stop, control Host 200"
       )
     except BaseException:
       docker("logs", name)

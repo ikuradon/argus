@@ -47,7 +47,7 @@ export const MAX_IMPORT_BYTES = 256 * 1024;
 const SAVED_KEY = 'argus.v2.saved';
 const PREFS_KEY = 'argus.v2.prefs';
 /** The display language chosen on this device; absent until the reader chooses one. Beside the preferences, whose format it leaves alone. */
-const LANG_KEY = 'argus.v2.lang';
+export const LANG_KEY = 'argus.v2.lang';
 /** Named feeds opened on this device: their address and title, newest first. */
 const FEEDS_KEY = 'argus.v2.feeds';
 export const MAX_FEEDS = 30;

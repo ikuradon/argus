@@ -7,6 +7,7 @@
 //! - [`attributes`]: the fields of mapping 7 and the texts of an event.
 //! - [`translate`]: a parsed query, its context and the NIP-01 wire filter to an OpenSearch query;
 //!   sorts and `search_after` keys; the percolator leaf query and leaf ids.
+//! - [`aggregate`], [`topics`], [`stats`]: counts for the WebUI and the public statistics.
 //! - [`client`]: a thin async HTTP/1.1 client for the calls the mirror and serve make.
 //!
 //! The crate holds the matching rules of the OpenSearch path in one place: the search path and the
@@ -22,6 +23,7 @@ pub mod lang;
 pub mod mapping;
 mod scan;
 pub mod semantic;
+pub mod stats;
 pub mod terms;
 pub mod topics;
 pub mod translate;

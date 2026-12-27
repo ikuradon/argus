@@ -246,13 +246,13 @@ The body of an error is `{"code": "…", "message": "…", "span": {"start": 0, 
 | 415    | `Content-Type` isn't `application/json`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | 422    | `live_requires_websocket`, `offset_requires_websocket`, `unsupported_mode`, `unsupported_operator` (an operator or order the server isn't ready for), `unsupported_similar`, `sort_needs_keywords` (`sort:top` or `sort:hot` with semantic search or `similar:`), `similar_not_found`, `list_not_found`, `list_empty`, `list_too_large`, `feed_not_found`, `invalid_feed`, `unsupported_feed`, `feed_too_large`, `feed_too_deep`, `feed_cycle`, `query_too_expensive`, `result_too_large`, `nip05_unresolved`                                                                                                                                                       |
 | 429    | `rate_limited` (wait for the number of seconds in `Retry-After`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| 503    | `busy`, `aggregate_busy`, `search_unavailable`, `semantic_busy`, `semantic_unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 503    | `busy`, `aggregate_busy`, `search_unavailable`, `semantic_busy`, `semantic_unavailable`, `stats_loading`, `stats_unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 After 429 or 503, wait a little and send the request again. After 400 or 422, sending it again gives the same answer (`unsupported_operator` starts working once the server is ready).
 
 ### 3.5 From a browser
 
-The HTTP API (`POST /api/search`, `/api/query/parse`, `/api/aggregate`, `/api/topics`) sends no CORS headers, so web pages on other origins can't call it. In a browser, use WebSocket ([§2](#2-websocket-nip-50)).
+The HTTP API (`POST /api/search`, `/api/query/parse`, `/api/aggregate`, `/api/topics`, and `GET /api/stats`) sends no CORS headers, so web pages on other origins can't call it. In a browser, use WebSocket ([§2](#2-websocket-nip-50)).
 
 ### 3.6 `POST /api/topics` (recent topics)
 
@@ -280,6 +280,39 @@ Returns words that stand out in recent posts. It takes a random sample of 200 po
 - The sample covers the whole period, so each period shows its own topics (`7d` the whole week, `1h` the last hour). Because it's random, less frequent words can change with each update, once a minute.
 - The answer for a period stays the same for one minute (`at` is when it was made). Kinds 1, 42 and 1111 are counted.
 - The limit on simultaneous requests is shared with `/api/aggregate` (503 `aggregate_busy`). If it doesn't finish in time, 422 `query_too_expensive`; if search is unavailable, 503 `search_unavailable`.
+
+### 3.7 `GET /api/stats` (public statistics)
+
+Returns the numbers of the [statistics page](https://search.yabu.me/stats). It takes no parameters, and everyone gets the same answer.
+
+```json
+{
+  "periods": [
+    {
+      "range": "7d",
+      "at": 1798350000,
+      "bucket": "hour",
+      "total": 42000,
+      "times": [[1797742800, 250]],
+      "kinds": [[1, 40000]],
+      "languages": { "top": [["ja", 30000]], "other": 300, "none": 5000 },
+      "clients": { "top": [["example", 9000]], "other": 20000, "none": 13000 },
+      "hashtags": [["nostr", 120]],
+      "media": { "image": 7000, "video": 400, "none": 35000 },
+      "bots": 2000
+    }
+  ]
+}
+```
+
+- `range` is `24h`, `7d`, `30d` or `1y`. A period that hasn't been counted yet is left out. `at` is when it was counted.
+- `times` holds `[start, count]`, and the last one isn't over yet. `bucket` is `hour`, `day` or `week` (days in Japan time, weeks from Monday).
+- Posts of kinds 1, 20, 42, 1111 and 30023 that can be searched now are counted. A deleted post leaves the numbers at the next count.
+- Languages, clients and hashtags are named only if 11 or more people who aren't bots used them, 20 at most. For languages and clients, the rest is in `other`, and `none` is the number of posts without a value. Other hashtags are left out. The operator can leave out inappropriate names.
+- `hashtags` doesn't count posts by bots. `24h` has no `hashtags`.
+- `bots` is the number of posts by authors whose profile says they're a bot.
+- The numbers are counted again every 5 minutes to 1 hour. There is an `ETag`: with `If-None-Match`, you get 304 if nothing has changed.
+- Before the first count, 503 `stats_loading`; if counting fails, 503 `stats_unavailable`; on a server without statistics, 404.
 
 ## 4. Writing queries
 

@@ -159,6 +159,8 @@ export interface Limitation {
   feeds?: boolean;
   /** Lists of people can be used: `in:`. */
   lists?: boolean;
+  /** There is a page of public statistics, `/stats`. */
+  stats?: boolean;
   search_live_access: string;
   ws_max_lifetime: number;
 }

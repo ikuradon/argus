@@ -64,6 +64,16 @@ impl Index {
     dispatch!(self, target => target.topics(index, body).await)
   }
 
+  pub async fn stats(
+    &self,
+    index: &str,
+    body: &Value,
+    period: argus_os::stats::Period,
+    now: u64,
+  ) -> Result<argus_os::stats::Count, Error> {
+    dispatch!(self, target => target.stats(index, body, period, now).await)
+  }
+
   pub async fn count(&self, index: &str, query: &Value) -> Result<u64, Error> {
     dispatch!(self, target => target.count(index, query).await)
   }

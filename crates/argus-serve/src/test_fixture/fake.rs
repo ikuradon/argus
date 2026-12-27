@@ -175,6 +175,96 @@ impl Doc {
   }
 }
 
+/// The aggregations of `argus_os::stats` on `docs`, in the shape OpenSearch answers.
+fn aggregations(aggs: &Value, docs: &[&Doc]) -> Value {
+  let matching = |query: &Value| -> Vec<&Doc> {
+    docs
+      .iter()
+      .copied()
+      .filter(|doc| doc.matches(query).0)
+      .collect()
+  };
+  let bucket = |inner: &Value, docs: &[&Doc]| {
+    let mut bucket = aggregations(inner, docs);
+    bucket["doc_count"] = docs.len().into();
+    bucket
+  };
+  let mut out = json!({});
+  for (name, agg) in aggs.as_object().into_iter().flatten() {
+    let field = |kind: &str| agg[kind]["field"].as_str().unwrap_or_default().to_owned();
+    let held = |doc: &Doc, field: &str| match &doc.document[field] {
+      Value::Null => Vec::new(),
+      Value::Array(list) => list.clone(),
+      one => vec![one.clone()],
+    };
+    out[name] = if agg.get("filter").is_some() {
+      bucket(&agg["aggs"], &matching(&agg["filter"]))
+    } else if let Some(filters) = agg.pointer("/filters/filters").and_then(Value::as_object) {
+      let buckets: serde_json::Map<_, _> = filters
+        .iter()
+        .map(|(name, query)| (name.clone(), bucket(&agg["aggs"], &matching(query))))
+        .collect();
+      json!({"buckets": buckets})
+    } else if agg.get("missing").is_some() {
+      let field = field("missing");
+      json!({"doc_count": docs.iter().filter(|doc| held(doc, &field).is_empty()).count()})
+    } else if agg.get("cardinality").is_some() {
+      let field = field("cardinality");
+      let values: std::collections::BTreeSet<_> = docs
+        .iter()
+        .flat_map(|doc| held(doc, &field))
+        .map(|value| value.to_string())
+        .collect();
+      json!({"value": values.len()})
+    } else if agg.get("terms").is_some() {
+      let (field, exclude) = (field("terms"), agg["terms"]["exclude"].as_array());
+      let mut rows = BTreeMap::<String, (Value, Vec<&Doc>)>::new();
+      for doc in docs {
+        for value in held(doc, &field) {
+          if !exclude.is_some_and(|exclude| exclude.contains(&value)) {
+            let row = rows.entry(value.to_string());
+            row.or_insert((value, Vec::new())).1.push(doc);
+          }
+        }
+      }
+      let mut rows: Vec<_> = rows.into_values().collect();
+      rows.sort_by_key(|(_, docs)| std::cmp::Reverse(docs.len()));
+      rows.truncate(agg["terms"]["size"].as_u64().unwrap() as usize);
+      let buckets: Vec<_> = rows
+        .into_iter()
+        .map(|(key, docs)| {
+          let mut bucket = bucket(&agg["aggs"], &docs);
+          bucket["key"] = key;
+          bucket
+        })
+        .collect();
+      json!({"buckets": buckets})
+    } else {
+      let histogram = &agg["histogram"];
+      let number = |value: &Value| value.as_i64().unwrap();
+      let (width, offset) = (number(&histogram["interval"]), number(&histogram["offset"]));
+      let start = |at: i64| (at - offset).div_euclid(width) * width + offset;
+      let bounds = &histogram["extended_bounds"];
+      let mut bars = BTreeMap::<i64, u64>::new();
+      let mut at = start(number(&bounds["min"]));
+      while at <= number(&bounds["max"]) {
+        bars.insert(at, 0);
+        at += width;
+      }
+      for doc in docs {
+        let at = start(i64::try_from(doc.event.created_at).unwrap());
+        *bars.entry(at).or_default() += 1;
+      }
+      let buckets: Vec<_> = bars
+        .iter()
+        .map(|(at, posts)| json!({"key": *at as f64, "doc_count": posts}))
+        .collect();
+      json!({"buckets": buckets})
+    };
+  }
+  out
+}
+
 impl Fake {
   /// A fake with the mapping of this release and no state.
   pub fn new() -> Self {
@@ -468,6 +558,28 @@ impl Fake {
       kinds,
       other_kinds,
     })
+  }
+
+  /// The body's aggregations on the documents it matches, decoded as OpenSearch's answer is.
+  pub async fn stats(
+    &self,
+    _index: &str,
+    body: &Value,
+    period: argus_os::stats::Period,
+    now: u64,
+  ) -> Result<argus_os::stats::Count, Error> {
+    self.call("stats").await?;
+    let inner = self.inner.lock().unwrap();
+    let docs: Vec<_> = inner
+      .docs
+      .values()
+      .filter(|doc| doc.matches(&body["query"]).0)
+      .collect();
+    let response = json!({
+      "hits": {"total": {"value": docs.len()}},
+      "aggregations": aggregations(&body["aggs"], &docs),
+    });
+    argus_os::stats::decode(&response, period, now).ok_or(Error::Decode)
   }
 
   pub async fn count(&self, _index: &str, query: &Value) -> Result<u64, Error> {

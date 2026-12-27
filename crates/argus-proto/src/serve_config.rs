@@ -140,6 +140,14 @@ pub struct ServeConfig {
   /// `in:` (lists of people, kinds 30000 and 39089), typed or in a feed. Off: it answers
   /// `unsupported_operator`.
   pub lists: bool,
+  /// `GET /api/stats` (public statistics). Not a key of `[serve]`: every service reads that file
+  /// and an older one would refuse it. Env only: `ARGUS_STATS` (`on` or `off`).
+  #[serde(skip)]
+  pub stats: bool,
+  /// Hashtags and clients the statistics never show, separated by commas. Never logged. Env only:
+  /// `ARGUS_STATS_HIDDEN`.
+  #[serde(skip)]
+  pub stats_hidden: argus_nostr::Sensitive<String>,
 }
 
 /// `[serve.semantic]`: the query embedding of semantic and hybrid search. The model must be the
@@ -216,6 +224,8 @@ impl Default for ServeConfig {
       semantic: SemanticConfig::default(),
       feeds: false,
       lists: false,
+      stats: false,
+      stats_hidden: argus_nostr::Sensitive::default(),
     }
   }
 }

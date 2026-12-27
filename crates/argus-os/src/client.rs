@@ -664,6 +664,28 @@ impl Client {
     crate::topics::decode(&response).ok_or(Error::Decode)
   }
 
+  /// The public statistics of `period` at `now` from a [`crate::stats::stats_body`]. `timed_out`
+  /// or failed shards are [`Error::Incomplete`]: never partial counts. OpenSearch cancels the
+  /// search by itself, so an abandoned one does not run on.
+  pub async fn stats(
+    &self,
+    index: &str,
+    body: &Value,
+    period: crate::stats::Period,
+    now: u64,
+  ) -> Result<crate::stats::Count, Error> {
+    let path = format!(
+      "/{index}/_search?allow_partial_search_results=false&request_cache=false\
+       &cancel_after_time_interval={}",
+      crate::stats::CANCEL_AFTER
+    );
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body.clone())))
+      .await?;
+    complete(&response)?;
+    crate::stats::decode(&response, period, now).ok_or(Error::Decode)
+  }
+
   /// Up to `size` profiles (kind 0) of the event alias with `origin_seq` in `(after, upto]`, not
   /// expired at `now`, in ascending `origin_seq` order: serve's bot list (`is:bot`). Only the
   /// author, time and content are read. `bot_word` keeps only profiles whose text has the word
@@ -1440,6 +1462,53 @@ mod tests {
     ] {
       assert!(!other.is_document_rejected(), "{other:?}");
     }
+  }
+
+  /// A count that timed out or lost a shard is an error, whatever numbers it carries, and one
+  /// that is never answered ends with the client's timeout.
+  #[tokio::test]
+  async fn partial_statistics_are_no_statistics() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let count = |answer: Option<Value>| async move {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let url = format!("http://{}", listener.local_addr().unwrap());
+      let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = tcp.read(&mut request).await.unwrap();
+        if let Some(answer) = answer {
+          let answer = answer.to_string();
+          let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+            answer.len()
+          );
+          tcp.write_all((head + &answer).as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+      });
+      let client = Client::new(Config {
+        url,
+        timeout: Duration::from_millis(500),
+        ..Config::default()
+      })
+      .unwrap();
+      let period = crate::stats::Period::Day;
+      let result = client.stats("i", &json!({}), period, 1).await;
+      server.abort();
+      result.unwrap_err()
+    };
+    let answer = |timed_out: bool, failed: u64| {
+      Some(json!({
+        "timed_out": timed_out,
+        "_shards": {"failed": failed},
+        "hits": {"total": {"value": 5}},
+      }))
+    };
+    assert!(matches!(count(answer(true, 0)).await, Error::Incomplete));
+    assert!(matches!(count(answer(false, 1)).await, Error::Incomplete));
+    assert!(matches!(count(answer(false, 0)).await, Error::Decode));
+    assert!(matches!(count(None).await, Error::Timeout));
   }
 
   #[test]

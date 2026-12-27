@@ -257,6 +257,7 @@ live の購読の上限（全体・アドレスごと・1 接続の `max_subscri
 | `ARGUS_MIRROR` | `[opensearch] mirror`（`auto`・`on`・`off`） |
 | `ARGUS_NIP05_DENY_CIDRS` | `[serve] nip05_deny_cidrs`（空白かカンマで区切る。空で一覧を空に） |
 | `ARGUS_UPSTREAM_URL` | `[serve] upstream_url`（空で無効） |
+| `ARGUS_STATS`・`ARGUS_STATS_HIDDEN` | 公開の統計（[§4.7](#47-公開の統計)）。`argus.toml` のキーは無い |
 | `ARGUS_ARTEMIS_CAPACITY`・`ARGUS_PANOPTES_CAPACITY` | `artemis_capacity`・`panoptes_capacity` |
 
 ### 3.2 サブコマンドの引数
@@ -351,6 +352,20 @@ ingest の中の mirror の作り直し・修復の書き込みに効く。空�
 | `ARGUS_DASHBOARDS_EDGE_NETWORK` | `argus_dashboards` | リバースプロキシとの間のネットワークの名前 |
 | `ARGUS_DASHBOARDS_IP` | `10.88.7.3` | その上の Dashboards のアドレス |
 | `ARGUS_DASHBOARDS_PORT` | `5601` | `dashboards/emergency.yaml` を重ねたときに 127.0.0.1 で待つポート |
+
+### 4.7 公開の統計
+
+`GET /api/stats`（[API §3.9](api.md#39-get-apistats)）。serve だけに渡す。`argus.toml` に置かないのは、同じファイルを読む前の版の
+サービスが知らないキーを断るため。
+
+| 変数 | 既定値 | 意味 |
+| --- | --- | --- |
+| `ARGUS_STATS` | 空（無効） | `on` で数えて公開する。`off` か空で無効。ほかの値では起動しない |
+| `ARGUS_STATS_HIDDEN` | 空 | 決して名前を出さないハッシュタグとクライアント。カンマで区切る（名前の中の空白はそのまま）。大文字と小文字、全角と半角は区別しない。`#` は付けない。名前の中のカンマは全角（`，`）で書く |
+
+変えたら serve を作り直す（`docker compose up -d --no-deps serve`。再起動では読み直さない）。
+`ARGUS_STATS_HIDDEN` の中身を serve はログ・指標・答えに出さない。`docker compose config` と `docker inspect` には出るので、
+その出力を人に渡さない。
 
 ## 5. 例の設定を本番に合わせるときに見る所
 

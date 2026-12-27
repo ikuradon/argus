@@ -32,7 +32,7 @@ http:
     # (`Accept: application/nostr+json`) stays on argus-http. HEAD and any other method or path
     # match no Argus router and fall through to the closed route.
     argus-static:
-      rule: 'Host(`search.yabu.me`) && Method(`GET`) && (PathPrefix(`/assets/`) || Path(`/favicon.svg`) || Path(`/apple-touch-icon.png`) || Path(`/og.jpg`) || Path(`/THIRD_PARTY.txt`) || Path(`/opensearch.xml`) || (Path(`/`) && !HeaderRegexp(`Accept`, `nostr\+json`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
+      rule: 'Host(`search.yabu.me`) && Method(`GET`) && (PathPrefix(`/assets/`) || Path(`/favicon.svg`) || Path(`/apple-touch-icon.png`) || Path(`/og.jpg`) || Path(`/THIRD_PARTY.txt`) || Path(`/opensearch.xml`) || Path(`/stats`) || (Path(`/`) && !HeaderRegexp(`Accept`, `nostr\+json`) && !HeaderRegexp(`Upgrade`, `(?i)^websocket$`)))'
       priority: 10015
       entryPoints: [websecure]
       tls: {}
@@ -41,6 +41,20 @@ http:
         tracing: false
         metrics: true
       middlewares: [argus-static-inflight]
+      service: argus-public-http
+    # The public statistics (JSON for the page /stats and for anybody): from memory, never a search.
+    # Its own budget, so that slow readers of the statistics cannot take the places of the search API,
+    # nor a flood of searches those of the page.
+    argus-stats:
+      rule: 'Host(`search.yabu.me`) && Path(`/api/stats`) && Method(`GET`)'
+      priority: 10012
+      entryPoints: [websecure]
+      tls: {}
+      observability:
+        accessLogs: false
+        tracing: false
+        metrics: true
+      middlewares: [argus-stats-inflight]
       service: argus-public-http
     argus-ws:
       rule: 'Host(`search.yabu.me`) && Path(`/`) && Method(`GET`) && HeaderRegexp(`Upgrade`, `(?i)^websocket$`)'
@@ -58,5 +72,8 @@ http:
       inFlightReq:
         amount: 16
     argus-static-inflight:
+      inFlightReq:
+        amount: 8
+    argus-stats-inflight:
       inFlightReq:
         amount: 8

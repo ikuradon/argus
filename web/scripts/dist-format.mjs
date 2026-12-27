@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const REQUIRED = ['index.html', 'favicon.svg', 'THIRD_PARTY.txt'];
+export const REQUIRED = ['index.html', 'stats.html', 'favicon.svg', 'THIRD_PARTY.txt'];
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 /** Returns a list of problems (empty = the dist is consistent). */

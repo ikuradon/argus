@@ -137,7 +137,8 @@ const en: Dict = {
       ['sort:relevance', 'Best matches first']
     ],
     api: 'API guide (NIP-50, HTTP)',
-    feeds: 'Feeds'
+    feeds: 'Feeds',
+    stats: 'Statistics'
   },
 
   help: {

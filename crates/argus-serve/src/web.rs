@@ -107,7 +107,7 @@ fn choose_from(headers: &HeaderMap, has_br: bool, has_gz: bool) -> Option<Coding
   best.map(|(coding, _)| coding)
 }
 
-fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
   headers
     .get_all(header::IF_NONE_MATCH)
     .iter()
@@ -354,7 +354,7 @@ fn opensearch(origin: &str) -> Bytes {
 const OPENSEARCH_PATH: &str = "/opensearch.xml";
 const OPENSEARCH_MIME: &str = "application/opensearchdescription+xml; charset=utf-8";
 
-fn etag_of(body: &[u8], prefix: &str) -> String {
+pub(crate) fn etag_of(body: &[u8], prefix: &str) -> String {
   use sha2::{Digest, Sha256};
   Sha256::digest(body)
     .iter()
@@ -373,10 +373,13 @@ pub(crate) fn serve(
   headers: &HeaderMap,
   public_origin: Option<&str>,
 ) -> Served {
-  let wanted = if path == "/" { "/index.html" } else { path };
-  if path == "/index.html" {
-    return Served::NotFound;
-  }
+  // a page has one address: its file name is not a second one
+  let wanted = match path {
+    "/" => "/index.html",
+    "/stats" => "/stats.html",
+    "/index.html" | "/stats.html" => return Served::NotFound,
+    _ => path,
+  };
   if path == OPENSEARCH_PATH {
     return match public_origin.filter(|origin| ws_origin(origin).is_ok()) {
       Some(origin) => {

@@ -176,6 +176,10 @@ services:
       # serve read-only. The relay sits on the upstream network: with it at 10.88.4.2 the value
       # is ws://10.88.4.2:7777/ (docs/configuration.md §2.6).
       ARGUS_UPSTREAM_URL: ${ARGUS_UPSTREAM_URL:-}
+      # Public statistics, GET /api/stats: `on`, or off when empty. The second lists hashtags and
+      # clients that are never shown (docs/configuration.md §4.7).
+      ARGUS_STATS: ${ARGUS_STATS:-}
+      ARGUS_STATS_HIDDEN: ${ARGUS_STATS_HIDDEN:-}
     # serve's resolv.conf points at the managed resolver, not at Docker's, so the name is in /etc/hosts.
     extra_hosts:
       opensearch: *opensearch-ip

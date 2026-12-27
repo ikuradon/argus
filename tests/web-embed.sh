@@ -73,11 +73,13 @@ printf '../../Cargo.toml\ttext/plain; charset=utf-8\t00\t1\n' >>"$dist/manifest.
 expect_build_fails "a manifest path escaping dist" cargo build --locked -p argus-serve
 reset
 
-# a fully consistent dist (re-packed, valid digests) whose index.html references a missing asset
-sed -i 's|</head>|<script src="/assets/missing.0000.js"></script></head>|' "$dist/index.html"
-node web/scripts/pack.mjs >/dev/null
-expect_build_fails "index.html referencing an asset that is not in the manifest" cargo build --locked -p argus-serve
-reset
+# a fully consistent dist (re-packed, valid digests) in which a page references a missing asset
+for page in index.html stats.html; do
+  sed -i 's|</head>|<script src="/assets/missing.0000.js"></script></head>|' "$dist/$page"
+  node web/scripts/pack.mjs >/dev/null
+  expect_build_fails "$page referencing an asset that is not in the manifest" cargo build --locked -p argus-serve
+  reset
+done
 
 printf 'not brotli data' >"$dist/index.html.br"
 expect_build_fails "a corrupted brotli representation (non-empty garbage)" cargo build --locked -p argus-serve
@@ -91,7 +93,7 @@ cp "$dist/favicon.svg.br" "$dist/index.html.br"
 expect_build_fails "a compressed representation of another file" cargo build --locked -p argus-serve
 reset
 
-for required in favicon.svg THIRD_PARTY.txt; do
+for required in stats.html favicon.svg THIRD_PARTY.txt; do
   grep -v "^$required	" "$dist/manifest.tsv" >"$dist/manifest.new" && mv "$dist/manifest.new" "$dist/manifest.tsv"
   expect_build_fails "required file $required missing from the manifest" cargo build --locked -p argus-serve
   reset

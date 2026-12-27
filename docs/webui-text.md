@@ -37,10 +37,15 @@ WebUI は日本語と英語で表示する。文言は言語ごとの辞書 `web
 
 ほかの単体試験は日本語の辞書で動く（`web/test/setup.ts`）。
 
+## 統計のページの文言
+
+`/stats`（`web/src/stats/`）は検索画面と別にビルドし、辞書を読まない。文言は `web/src/lib/i18n/stats.ts` に 2 言語とも書く。
+言語の選択（`argus.v2.lang`）は検索画面と同じものを使う。
+
 ## 言語の足し方
 
 `dict/<ISO 639-1>.ts` を `const xx: Dict = {…}; export default xx;` で足す。言語の一覧と切り替えは
-ファイルから作るので、ほかに変える所はない。API の説明は `apiDoc` で選ぶ（訳が無ければ `'.en'`）。
+ファイルから作るので、ほかに変えるのは `lib/i18n/stats.ts`（統計のページ）だけ。API の説明は `apiDoc` で選ぶ（訳が無ければ `'.en'`）。
 
 言語ごとの辞書は別のチャンクで、使う言語の 1 つだけを画面の前に読む。大きさの上限は `web/scripts/budget.mjs`。
 

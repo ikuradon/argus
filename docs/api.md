@@ -14,6 +14,8 @@ serve は OpenSearch だけで検索する。
 | | `POST /api/query/parse` | 検索文の解析だけ（[§3.2](#32-post-apiqueryparse)） |
 | | `POST /api/aggregate` | 一致した投稿の件数の推移と種類ごとの件数（[§3.5](#35-post-apiaggregate)） |
 | | `POST /api/topics` | 最近の投稿で目立つ語（[§3.6](#36-post-apitopics)。アドオン D） |
+| | `GET /api/stats` | 公開の統計（[§3.9](#39-get-apistats)）。`ARGUS_STATS=on` のときだけ |
+| | `GET /stats` | 公開の統計のページ（[§6](#6-webui-の配信)）。`ARGUS_STATS=on` のときだけ |
 | | `GET /assets/…` など | WebUI の静的なファイル |
 | WebSocket（`[serve] ws_listen`） | NIP-01 の文 | NIP-50 の検索 REQ、NIP-45 の COUNT（[§4](#4-websocket-nip-50-と-nip-45)）、それ以外は入口（[§5](#5-入口)） |
 | 指標（`[serve] metrics_listen`） | `GET /metrics` | Prometheus 形式。監視用のネットワークだけ |
@@ -229,6 +231,40 @@ bot の一覧（`is:bot`）の投稿者の投稿は取り出さない（`must_no
 - 検索のログには `in` の数だけを書く。番地、名前、メンバーはログにも指標にも誤りの文にも出さない。
 - 指標は `argus_serve_lists_total{result}`（`hit`・`miss`・`not_found`・`empty`・`too_large`）。
 
+### 3.9 `GET /api/stats`
+
+公開の統計。決まった 4 つの期間の件数を serve が時計で数えて（`stats.rs`）メモリに持ち、誰にも同じ答えを返す。
+引数は無く、`?` 以降は読まない。要求が OpenSearch の検索を起こすことは無く、`/api/aggregate` の枠も使わない。
+`ARGUS_STATS`（[設定 §4.7](configuration.md#47-公開の統計)）が `on` でなければ 404 `not_found`。GET 以外は 405。
+
+```json
+{"periods": [{"range": "7d", "at": 1798350000, "bucket": "hour", "total": 42000,
+  "times": [[1797742800, 250]], "kinds": [[1, 40000]],
+  "languages": {"top": [["ja", 30000]], "other": 300, "none": 5000},
+  "clients": {"top": [["example", 9000]], "other": 20000, "none": 13000},
+  "hashtags": [["nostr", 120]],
+  "media": {"image": 7000, "video": 400, "none": 35000}, "bots": 2000}]}
+```
+
+- **期間。** `range` は `24h`・`7d`・`30d`・`1y` の順。数がまだ無いか、続けて数えられなかった期間は入らない。
+- **数える投稿。** kind 1・20・42・1111・30023 で、期限切れを除き、いま索引にあるもの。削除・消去要求・期限切れは次に数えたときに
+  減る。`at` は数えた時刻。
+- **`times`。** `[棒の始め, 件数]` を順に、0 件も。`bucket` は `hour`（24h は 25 本、7d は 169 本）、`day`（JST の日、31 本）、
+  `week`（JST の月曜から、53 本）。最初の棒は欠けず、最後の棒だけが途中。
+- **`languages`・`clients`。** `top` は多い順に 20 行まで、`other` はそれ以外の合計、`none` は値の無い投稿。
+- **`hashtags`。** 多い順に 20 行まで（少ないことも、空のこともある）。bot の投稿は数えない。残りの合計は無い。
+  **`24h` にはこのキーが無い**（1 日では名前を出せるタグがほとんど無いため）。
+- **`media`。** 画像と動画の両方がある投稿は両方に数える。**`bots`** は `is:bot` の投稿者の投稿。
+- **名前を出す条件。** 言語・クライアント・ハッシュタグは、その期間に bot でない投稿者が 11 人以上使ったものだけを出す。満たさない
+  言語とクライアントは `other` に入り、ハッシュタグは出ない。人数は OpenSearch の `cardinality`（近似）で数え、比べた後に捨てる。
+  答え・ログ・指標のどれにも出さない。鍵や ID を含む名前（NIP-19、16 桁以上の 16 進）、`#` で
+  始まる名前（値に `#` まで書いたタグ。`#` の無いタグとは別に数えられる）、制御文字（改行など）を含む名前、`ARGUS_STATS_HIDDEN` の語も出さない。
+- **数える間隔。** 24h は 5 分、7d は 15 分、30d と 1y は 1 時間ごとに、1 つずつ。OpenSearch の `timeout` 10 秒、専用の接続の期限 15 秒。
+  時間切れや一部だけの答えは失敗として捨て、前の数を残す。3 回続けて失敗した期間は答えから外し、1 分後から間を延ばして試し直す。
+- **キャッシュ。** `ETag` と `Cache-Control: public, max-age=60`。`If-None-Match` が合えば 304。
+- **エラー。** 最初に数え終わる前（bot の一覧を読む前も）は 503 `stats_loading`、出せる期間が 1 つも無ければ 503
+  `stats_unavailable`。要求ごとにアドレスのレート（§2.1）を 1 つ使う。
+
 ## 4. WebSocket: NIP-50 と NIP-45
 
 ### 4.1 検索の REQ（NIP-50）
@@ -409,9 +445,10 @@ serve は起動しない。
 
 ## 6. WebUI の配信
 
-`GET /`（NIP-11 の `Accept` でも Upgrade でもないもの）は組み込みの WebUI。ほかに
+`GET /`（NIP-11 の `Accept` でも Upgrade でもないもの）は組み込みの WebUI。`GET /stats` は公開の統計のページ（`ARGUS_STATS=on` の
+ときだけ。無効なら 404）で、WebUI とは別にビルドし、`/api/stats` を開いたときに読む（期間を選んでも要求は出ない。`stats_loading` の間だけ 15 秒おきに読み直す）。ほかに
 `GET /assets/<ハッシュつきの名前>`・`/favicon.svg`・`/apple-touch-icon.png`・`/og.jpg`・
-`/THIRD_PARTY.txt`・`/opensearch.xml` だけを配り、`/index.html` を含むそれ以外は 404。HEAD と POST `/` は 405。
+`/THIRD_PARTY.txt`・`/opensearch.xml` だけを配り、`/index.html`・`/stats.html` を含むそれ以外は 404。HEAD と POST `/` は 405。
 
 - **カードのリンク**: `GET /?q=<検索文>`（WebUI の共有ボタンがコピーする形、ブラウザの検索エンジンが開く形）は
   同じ WebUI で、`public_origin` があれば `<title>`・`og:title`・`og:description`・`description` に検索文
@@ -447,6 +484,6 @@ WebUI の検索は WebSocket の REQ と COUNT だけで行い、`/api/search` �
 `Accept: application/nostr+json` の `GET /` に答える。`supported_nips` は `[1, 11, 40, 45, 50]`。
 `limitation` に接続の全体とアドレスごとの上限、購読の実効の上限、`max_limit`・`default_limit`・
 `max_filters`・`max_subid_length`・`max_message_length`、`ws_max_lifetime`、live の条件
-（`search_live_opt_in` は `false`（指定は要らない）、`search_live_access` は live を使える相手）、反応を数えているか（`reaction_counts`）、`feed:` を使えるか（`feeds`）、`in:` を使えるか（`lists`）、`auth_required: false` を載せる。読み取り専用のときは
+（`search_live_opt_in` は `false`（指定は要らない）、`search_live_access` は live を使える相手）、反応を数えているか（`reaction_counts`）、`feed:` を使えるか（`feeds`）、`in:` を使えるか（`lists`）、公開の統計があるか（`stats`）、`auth_required: false` を載せる。読み取り専用のときは
 `restricted_writes: true`。入口が有効なときは説明文が入口のものになり、`max_subscriptions` は検索と
 背後の小さい方で、`restricted_writes` は載せない（書き込みの可否は背後のリレーが決める）。

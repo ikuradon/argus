@@ -878,6 +878,7 @@
       <p class="hero-links">
         <a href="#api" data-testid="api-link">{t().intro.api}</a>
         {#if c.limitation?.feeds}<a href="#feeds" data-testid="feeds-open">{t().intro.feeds}</a>{/if}
+        {#if c.limitation?.stats}<a href="/stats" data-testid="stats-link">{t().intro.stats}</a>{/if}
         <button
           type="button"
           class="small ghost"
