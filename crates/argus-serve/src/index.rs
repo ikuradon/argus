@@ -82,6 +82,16 @@ impl Index {
     dispatch!(self, index => index.feed(after, upto, size).await)
   }
 
+  pub async fn aged(
+    &self,
+    ranges: &[(u64, u64)],
+    max_seq: u64,
+    after: Option<&(u64, argus_nostr::EventId)>,
+    size: usize,
+  ) -> Result<Vec<FeedDoc>, Error> {
+    dispatch!(self, index => index.aged(ranges, max_seq, after, size).await)
+  }
+
   pub async fn profiles(
     &self,
     after: u64,

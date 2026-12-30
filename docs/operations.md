@@ -1319,7 +1319,9 @@ OpenSearch の索引で答え続ける。原因（ログの `meta_open_failed` �
 
 - `ArgusLiveDeliveryParked`: 最古の live の購読の待ちが 300 秒に達した。`argus_serve_live_park_oldest_seconds`
   とログ `live_reader_parked`（batch、位置、購読の数）を見て、OpenSearch からの読み出し（`_source.event`）と
-  percolate の失敗を調べる。mirror の次の位置で照合が進めば解ける。
+  percolate の失敗を調べる。mirror の次の位置で照合が進めば解ける。ログ `live_slide_stuck`（batch、購読の数、
+  `timeout`）なら、時計で動く範囲（`until:-1h`）の読み出しか照合が失敗している。1 秒ごとにやり直し、
+  成功すれば解ける。
 - `ArgusLiveDeliveryInterrupted`: `live_park_max` を超えて接続を閉じた（`argus_serve_live_park_expired_total`、
   ログ `live_park_expired`）。クライアントは再接続して購読し直す。
 - `ArgusInitialWorkerUnhealthy`: 最初の検索の worker が取り消しの後も止まらない（ログ `worker_stuck`）。

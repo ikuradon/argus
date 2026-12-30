@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { validEvent } from '../src/lib/relay';
 import {
   classifyClosed,
+  comesOfAge,
   FIRST_EOSE_MS,
   IDLE_CLOSE_MS,
   MAX_RETRIES,
@@ -14,6 +15,7 @@ import {
   type State,
   type TimelineOptions
 } from '../src/lib/timeline';
+import type { Expr } from '../src/lib/types';
 import { ev, fakeSockets, type FakeWS } from './fakews';
 
 function setup(opts: Partial<TimelineOptions> = {}) {
@@ -129,6 +131,48 @@ describe('TimelineClient (newest order over one REQ)', () => {
     t.client.dispose();
   });
 
+  it('a live search whose range is over ends without an error and without another REQ', async () => {
+    const t = setup();
+    t.client.start({ search: '猫 until:2027-01-01', limit: 2, live: true });
+    const s = await socket(t.sockets);
+    const [, sub] = await req(s);
+    s.recv('EOSE', sub);
+    s.recv('EVENT', sub, ev(5, 5000));
+    s.recv('CLOSED', sub, 'live updates only without an until in the past');
+    await vi.waitFor(() => expect(t.states.at(-1)).toBe('idle'));
+    expect(t.events).toEqual([[5, 'live']]);
+    expect(t.stops.filter(Boolean)).toEqual([]);
+    expect(s.reqs().length).toBe(1);
+    expect(t.sockets.length).toBe(1);
+    t.client.dispose();
+  });
+
+  it('a REQ sent again leaves room for the posts that are yet to come of age', async () => {
+    const day = (type: 'since' | 'until', value: string): Expr => ({
+      type: 'predicate',
+      predicate: { type, value: { type: 'relative', value } }
+    });
+    const cat: Expr = { type: 'predicate', predicate: { type: 'word', value: '猫' } };
+    const not = (child: Expr): Expr => ({ type: 'not', child });
+    const all = (...children: Expr[]): Expr => ({ type: 'and', children });
+    const fixed: Expr = {
+      type: 'predicate',
+      predicate: { type: 'until', value: { type: 'iso', value: { year: 2027, month: 1, day: 1 } } }
+    };
+    expect(comesOfAge(all(cat, day('since', '-7d'), fixed))).toBe(0);
+    expect(comesOfAge(day('until', '-90m'))).toBe(5400);
+    expect(comesOfAge({ type: 'or', children: [cat, day('until', '-1d'), not(day('since', '-2w'))] })).toBe(1_209_600);
+    // 猫 -(犬 since:-1h), 猫 -(犬 until:-1h), 猫 -(犬 -until:-1h)
+    expect(comesOfAge(all(cat, not(all(cat, day('since', '-1h')))))).toBe(3600);
+    expect(comesOfAge(all(cat, not(all(cat, day('until', '-1h')))))).toBe(0);
+    expect(comesOfAge(all(cat, not(all(cat, not(day('until', '-1h'))))))).toBe(3600);
+    const t = setup();
+    t.client.start({ search: '猫 OR until:-1h', limit: 2, live: true, age: 3600 }, { since: 50_000 });
+    const [, , filter] = await req(await socket(t.sockets));
+    expect(filter.since).toBe(50_000 - RESUME_OVERLAP_S - 3600);
+    t.client.dispose();
+  });
+
   it('after a 1001 rx-nostr reconnects and re-sends the REQ from shortly before the newest post; that batch is "recovery"', async () => {
     // the first reconnect waits 1 s (not up to 5 s, drawn per client) within the 5 s test timeout
     vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -195,6 +239,7 @@ describe('TimelineClient (newest order over one REQ)', () => {
     for (const [reason, why] of [
       ['live updates unavailable: subscription limit', 'limit'],
       ['live updates unavailable: client subscription limit', 'limit'],
+      ['live updates unavailable: sliding range limit', 'limit'],
       ['live updates unavailable: search index behind', 'behind']
     ] as const) {
       const t = setup();

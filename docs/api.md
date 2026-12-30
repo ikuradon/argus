@@ -301,10 +301,12 @@ NIP-50 には警告の欄が無いので、検索文に知らないキーの演�
 （`unsupported: the search index does not have this operator yet`）で断る。サーバが反応を数えていない間の `likes:`・`reposts:`・
 `zaps:`・`replies:` と `sort:top`・`sort:hot` も同じ。
 
-**過去で終わる範囲も一度きり。** すべてのフィルタの `until` が現在より前なら、その REQ も `EOSE` の後に `CLOSED`（`live updates only without an until in the past`）
-で終える（`until` で遡る古いページなど）。後から索引に入った古い日付の投稿は、この REQ には
-配らない。`until` の無いフィルタや未来の `until` が一つでもあれば live。検索語の `until:` はこの判定に
-使わない。
+**終わった範囲も一度きり。** もう新しい投稿が一致しえない REQ も `EOSE` の後に `CLOSED`（`live updates only without an until in the past`）
+で終える。どのフィルタも、`until`（wire の値か検索文の `until:`）が過去でもう何にも一致しえないとき（`until` で遡る
+古いページなど）と、範囲がいつも空のとき（`until:-1h since:-30m`）。過去の `until` があっても、まだ一致しうるもの
+（`猫 OR until:2020-01-01`、`until:-1h` と 1 分前の wire の `until`）は続く。後から索引に入った古い日付の投稿は、この REQ には
+配らない。終わりの無いフィルタが一つでもあれば live。未来の `until` は、その時が過ぎてから同じ `CLOSED` で終わる
+（[§4.2](#42-live) の「時刻の範囲」）。
 
 `live updates ` で始まる `CLOSED` は正常の完了で、REQ を送り直さない（nostr-tools では `oneose` の
 直後の `onclose`、rx-nostr では EOSE の後の `CLOSED`）。`live updates unavailable: ` で始まるものは、
@@ -330,6 +332,20 @@ NIP-50 には警告の欄が無いので、検索文に知らないキーの演�
   EOSE の後に順に配る。最初の検索と live の境目は P で、欠けも重なりもない。ただし最初の検索の後に
   削除されて同じイベントがまた入った場合は二度配ることがあり、索引から読んだ後に消された投稿は
   そのまま配る。
+- **時刻の範囲。** 今からの時間（`since:-1h`・`until:-1h`）は時計と一緒に動く。投稿は、REQ の後で条件に**初めて合ったとき**に 1 度だけ配る。
+  - `since:-1h`: 遅れて索引に入った投稿も、配る時点で 1 時間以内に書かれたものだけを配る。
+  - `until:-1h`: 投稿が 1 時間前のものになったときに配る（境目の秒を含む。`-since:-1h` はその 1 秒後）。古い順に届き、
+    遅れはふつう 10 秒以内（5 秒ごとに見る）。その前に削除・Vanish・拒否・期限切れになった投稿は届かない。
+  - OR・否定・複数のフィルタ・`feed:` の定義の中の範囲も同じ規則で、全体を一つの条件として見る。`猫 OR until:-1h` では、猫の投稿は
+    索引に入ったときに届き、1 時間後にもう一度は届かない。範囲を外れてまた入る投稿（`since:-10m OR until:-1h`）も、
+    また届くことはない（外れている間に索引に入った投稿も届かない）。
+  - 日付・時刻と wire の `since`・`until` は動かない。もう何も一致しえなくなったら、送り終えてから
+    `CLOSED`（`live updates only without an until in the past`）で終える。最後の投稿が索引に入るのを待つので、
+    その時刻の 10 秒ほど後になる。索引が遅れている間は閉じない。`until:-1h` と wire の `until: T` なら、T までの投稿が
+    1 時間前のものになる T の 1 時間後。
+  - 仕組み: 購読ごとに「どの時刻まで配ったか」を持ち、その間に境目を越えた投稿を、全購読まとめて 1 回の範囲検索（`created_at`）で
+    索引から読む。待っている投稿はメモリに置かないので、serve を起動し直しても失うものは無い。
+    OpenSearch が答えない間は時刻が進まず、戻ってから追い付く（`live_park_max` を超えれば下の「照合が続けて失敗したら」と同じ）。
 - `is:bot` は照合する時点の bot の一覧で決める（購読の後にプロフィールで bot と名乗った・やめた投稿者は、その後の
   投稿から変わる）。serve は一覧を 5 秒ごとに公開されたプロフィール（kind 0）から更新し、1 時間ごとに読み直す
   （そのときは本文に `bot` を含むプロフィールだけを読む。プロフィールのごく一部）。読み直しに失敗すると 5 秒から
@@ -376,6 +392,7 @@ NIP-50 には警告の欄が無いので、検索文に知らないキーの演�
 | アドレスごと（`max_subscriptions_per_ip`） | 同じく `live updates unavailable: client subscription limit` |
 | 1 接続（`max_subscriptions`） | 同じく `live updates unavailable: connection subscription limit` |
 | 語の前方一致（`nost*`）の live の購読の全体（16） | 同じく `live updates unavailable: prefix limit`（パーコレータで語を取り出せない葉は新しい投稿ごとに必ず評価するため。数は `argus_serve_live_prefix_refused_total`） |
+| 時計で動く範囲の境目（`until:-1h` の 1 時間など、`until:-N` と `-since:-N` の異なる N。同じ N でも二つの形は別に数える）のサーバ全体の種類（16） | 同じく `live updates unavailable: sliding range limit`（境目ごとに読む投稿が増えるため。同じ形で同じ N の購読は何件でも 1 種類。`since:-N` は数えない。数は `argus_serve_rate_limited_total` の `sliding_range_limit`） |
 | 購読が使うメモリ（全体 64 MiB、アドレスごと `subscription_memory_per_ip`、購読ごと 4 MiB） | `CLOSED`（`error: subscription memory limit`）で断る |
 | 購読ごとの出力 | `CLOSED`（`error: subscription output limit`） |
 

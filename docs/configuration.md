@@ -202,7 +202,7 @@ ingest はこの節の `spool_dir` だけを読み、ほかのキー（採点係
 | `feeds` | `false` | `feed:`（名前付きフィード）を使えるようにする。先に取り込み元の `kinds` に 31890 を足す（[運用 §7.8](operations.md#78-フィードkind-31890)）。`public_origin` が無いと起動しない（フィードは対象のリレーを公開の URL で書く）。`false` の間は `feed:` を 422 `unsupported_operator` で断り、画面にフィードを出さない |
 | `lists` | `false` | `in:`（人のリスト）を使えるようにする。フィードの `list` も同じ設定で決まる。先に取り込み元の `kinds` に 30000 と 39089 を足す（[運用 §7.9](operations.md#79-人のリストkind-3000039089)）。`false` の間は 422 `unsupported_operator` で断る |
 | `max_subscriptions` | `32` | 1 接続の検索の購読（1〜32） |
-| `max_total_subscriptions` | `1024` | live の購読（新しい順の REQ は CLOSE まで live。過去で終わる `until` と空きの無いときは一度きり）の全体（1〜4096） |
+| `max_total_subscriptions` | `1024` | live の購読（新しい順の REQ は CLOSE まで live。過去で終わる範囲と空きの無いときは一度きり）の全体（1〜4096） |
 | `max_subscriptions_per_ip` | 接続の上限から計算 | アドレスごとの live の購読。省略時は `(http_connections_per_ip + ws_connections_per_ip) × 4` を 32〜1024 に収め、全体以下にした値 |
 | `subscription_memory_per_ip` | `8388608` | アドレスごとの購読が使うメモリの計上枠（全体は 64 MiB） |
 | `max_subid_length` | `64` | 購読 ID の長さ（1〜64） |

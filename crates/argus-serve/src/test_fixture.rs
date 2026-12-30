@@ -1226,6 +1226,7 @@ async fn behind_index_answers_live_once() {
 mod feeds;
 mod lists;
 mod os_container;
+mod sliding;
 
 type GateClient =
   tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;

@@ -27,6 +27,7 @@ pub mod stats;
 pub mod terms;
 pub mod topics;
 pub mod translate;
+pub mod window;
 
 pub use client::{
   BulkItem, BulkOp, BulkOutcome, Client, Config, Credentials, Error, FeedDoc, LiveIndex,

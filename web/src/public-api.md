@@ -51,20 +51,31 @@ WebSocket では、この REQ に `EVENT`（0 件以上）、`EOSE` が返り、
 
 ### 2.2 返り方: 新しい順は続く、それ以外は一度きり
 
-| 検索                              | 返り方                                                                            |
-| --------------------------------- | --------------------------------------------------------------------------------- |
-| 新しい順（既定）                  | `EVENT`…、`EOSE`、その後も新着を `EVENT` で配る。`CLOSE` か接続の終わりまで続く   |
-| `sort:relevance`（関連度順）      | `EVENT`…、`EOSE`、`CLOSED`（`live updates only in newest order without offset:`） |
-| `sort:top`・`sort:hot`（反応順）  | 同じく一度きり                                                                    |
-| `offset:N`（N ≥ 1）               | 同じく一度きり                                                                    |
-| `mode:semantic`・`mode:hybrid`    | `EVENT`…、`EOSE`、`CLOSED`（`live updates only in keyword mode`）                 |
-| すべてのフィルタの `until` が過去 | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without an until in the past`）    |
-| `likes:` など（反応の数）         | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without reaction counts`）         |
-| `similar:`（似た投稿）            | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without similar:`）                |
+| 検索                             | 返り方                                                                            |
+| -------------------------------- | --------------------------------------------------------------------------------- |
+| 新しい順（既定）                 | `EVENT`…、`EOSE`、その後も新着を `EVENT` で配る。`CLOSE` か接続の終わりまで続く   |
+| `sort:relevance`（関連度順）     | `EVENT`…、`EOSE`、`CLOSED`（`live updates only in newest order without offset:`） |
+| `sort:top`・`sort:hot`（反応順） | 同じく一度きり                                                                    |
+| `offset:N`（N ≥ 1）              | 同じく一度きり                                                                    |
+| `mode:semantic`・`mode:hybrid`   | `EVENT`…、`EOSE`、`CLOSED`（`live updates only in keyword mode`）                 |
+| すべてのフィルタが過去で終わる   | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without an until in the past`）    |
+| `likes:` など（反応の数）        | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without reaction counts`）         |
+| `similar:`（似た投稿）           | `EVENT`…、`EOSE`、`CLOSED`（`live updates only without similar:`）                |
 
 `live updates ` で始まる `CLOSED` は正常の終わりです。REQ を送り直さないでください。
 `live updates unavailable: ` で始まる `CLOSED` は、新しい順でも新着を配れなかった理由です（購読の上限、
-索引の遅れ、語の前方一致 `nost*` の購読の上限 `live updates unavailable: prefix limit`）。結果は届いています。
+索引の遅れ、語の前方一致 `nost*` の購読の上限 `live updates unavailable: prefix limit`、`until:-1h` のように
+動く範囲の種類の上限 `live updates unavailable: sliding range limit`）。結果は届いています。
+
+購読の間、今からの時間（`since:-1h`・`until:-1h`）は時計と一緒に動きます。
+
+- 投稿は、条件に初めて合ったときに 1 度届きます。`until:-1h` なら、書かれてから 1 時間後（遅れはふつう 10 秒以内）です。
+  それまでに削除された投稿は届きません。`猫 OR until:-1h` では、猫の投稿はすぐに 1 度だけ届きます。
+- 日付や時刻（`until:2027-01-01`、フィルタの `until`）は動きません。その時が過ぎて、もうどの投稿も新しく一致しえなく
+  なると、10 秒ほど後に `CLOSED`（`live updates only without an until in the past`）で終わります。初めから一致しえないなら、
+  結果のすぐ後に終わります。`until:-1h since:-30m` のようにいつも空の範囲も同じです。
+- まだ一致しうる間は続きます。`猫 OR until:2020-01-01` は終わりません。`猫 until:-1h` にフィルタの `until` を付けると、
+  その時に書かれた投稿が 1 時間たつまで続きます。
 
 新着の購読は、接続の寿命（下の表）で接続が閉じられたら、つなぎ直して REQ を送り直してください。
 送り直した最初の結果には、前に受け取った投稿がまた入ることがあるので、イベント ID で重複を除いてください。
@@ -415,7 +426,7 @@ Web ページからは呼べないので、ブラウザでは WebSocket（[§2](
 | `is:`                                     | `reply`・`bot`・`quote`・`bridged`                                                                                      | 返信（NIP-10 の kind 1・42、NIP-22 の kind 1111。URL などへのコメントも返信）。`-is:reply` で返信以外。`bot` はプロフィール（kind 0）の最新版で `"bot": true`（NIP-24）と名乗る投稿者の投稿、`-is:bot` でそれ以外。`quote` はほかの投稿の引用、`bridged` はほかの網から橋渡しされた投稿（NIP-48） |
 | `kind:`                                   | 10 進の数 1 つ                                                                                                          | 種類（`kind:1` 投稿、`kind:0` プロフィール、`kind:30023` 長文記事、`kind:20` 画像、`kind:1111` コメント、`kind:42` チャンネル）。複数は `(kind:1 OR kind:42)`                                                                                                                                     |
 | `t:`                                      | 文字列、末尾に `*` で前方一致（3 字以上、式に 1 つまで）                                                                | ハッシュタグ（`t` タグの値か、本文に書いた `#タグ`。大文字・小文字、全角・半角は区別しない。NIP-01 の `#t` のフィルタはタグの完全一致のまま）                                                                                                                                                     |
-| `since:`・`until:`                        | `YYYY-MM-DD`、時刻 `YYYY-MM-DDTHH:MM[:SS]` に `Z` か `±HH:MM`、今からの時間 `-30m`・`-3h`・`-7d`・`-2w`                 | 日付はその日（JST）から・その日まで（その日を含む）。時刻はその時刻から・まで（含む）。今からの時間は、HTTP では最初のページの時刻、新着の購読では REQ の時刻から数える                                                                                                                           |
+| `since:`・`until:`                        | `YYYY-MM-DD`、時刻 `YYYY-MM-DDTHH:MM[:SS]` に `Z` か `±HH:MM`、今からの時間 `-30m`・`-3h`・`-7d`・`-2w`                 | 日付はその日（JST）から・その日まで（その日を含む）。時刻はその時刻から・まで（含む）。今からの時間は、HTTP では最初のページの時刻、新着の購読では時計と一緒に動く                                                                                                                                |
 | `has:`                                    | `image`・`video`・`url`・`audio`・`cw`・`emoji`・`hashtag`                                                              | 画像・動画・URL・音声・閲覧注意の印（NIP-36）・カスタム絵文字・ハッシュタグを含む                                                                                                                                                                                                                 |
 | `site:`                                   | ドメイン                                                                                                                | 本文のリンクのドメイン（サブドメインを含む）                                                                                                                                                                                                                                                      |
 | `language:`・`lang:`                      | `ja`・`en` など小文字 2 字                                                                                              | 本文の言語（Argus が判定。kind 0 は言語なし）                                                                                                                                                                                                                                                     |
@@ -630,6 +641,7 @@ Argus が確かめたものではありません。
 | 検索文         | 256 文字・1,024 バイト（UTF-8）。`feed:`・`in:`・`me:` の値は数えない（全体で 1,024 文字まで）                                                                                                                                                        |
 | 演算子         | 8 個（キー付きの項、`OR`・`\|`、否定、括弧の組、近接の関係（`AROUND`・`BEFORE`・`-AROUND`）、前方一致、`similar:` をそれぞれ 1 と数える。波括弧は上の Gmail 風の表のとおり。修飾子・引用・`AND` は数えない）                                          |
 | 前方一致       | 語の前方一致とタグの前方一致はそれぞれ式に 1 つ。語の前方一致の新着の購読はサーバ全体で 16 まで（超えると結果だけ届き `live updates unavailable: prefix limit`）                                                                                      |
+| 動く範囲       | 新着の購読の `until:-N` と `-since:-N` は、合わせてサーバ全体で 16 種類まで。`until:-1h` と `-since:-1h` は 2 種類と数える（超えると結果だけ届き `live updates unavailable: sliding range limit`）。`since:-N` に上限は無い                           |
 | 式の深さ・項   | 深さ 8、項 32                                                                                                                                                                                                                                         |
 | 1 回の件数     | `limit` 1〜100（既定 20）                                                                                                                                                                                                                             |
 | 検索の深さ     | 関連度順・`offset:` は先頭から 1,000 件まで。意味検索は上位 100 件                                                                                                                                                                                    |
@@ -672,7 +684,7 @@ bot は、結果を受け取ったら `CLOSE` を送り、同じ検索を短い�
   URL、または取り込み元のリレーの URL がある要求を**取り込み元のリレーのどれかに送ると**、その公開鍵のそれまでのイベントを
   すべて検索から消し、以後も入れません。元には戻せません。
 - 結果の `event` は署名付きの元のイベントなので、クライアントで署名を確かめられます。
-- 新しい順の購読（live）は、索引に入った順に一致を配ります。
+- 新しい順の購読（live）は、索引に入った順に一致を配ります。`until:-1h` のように動く範囲に入ってくる投稿は、古い順に届きます。
 
 ## 8. 文法の版
 

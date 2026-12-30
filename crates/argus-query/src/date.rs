@@ -12,7 +12,8 @@ pub(crate) const MAX_AGO_SECONDS: u64 = 3_650 * 86_400;
 /// - `YYYY-MM-DDTHH:MM[:SS]` with `Z` or `±HH:MM`: that instant (ISO 8601 with an offset);
 /// - `-N` and a unit `m` (minutes), `h` (hours), `d` (days) or `w` (weeks): N units before the
 ///   time the query is evaluated. An HTTP search fixes that time on its first page (the cursor
-///   keeps it); a live REQ keeps the time it was registered, so `until:-1h` delivers nothing new.
+///   keeps it); in a live REQ it moves with the clock, so `until:-1h` delivers a post when it is
+///   an hour old.
 ///
 /// The relative words of grammar 2 (`今日`, `N日前`, ...) stay a client's to resolve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

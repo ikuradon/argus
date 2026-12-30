@@ -5,6 +5,12 @@
 //! conditions are evaluated in Rust ([`argus_os::eval::LiveQuery`]) on the document's indexed
 //! fields, and expiry at the time of the step.
 //!
+//! A relative `since:`/`until:` moves with the clock. A subscription a post can start to match by
+//! growing older has a clock beside its position ([`Subscription::clock`]), and every few seconds
+//! one read for all of them ([`LiveHub::slide`]) brings the posts that came of age: what was
+//! indexed up to the position and first matches between the old clock and the new one. New
+//! documents are matched at the clock, so a post is delivered by exactly one of the two.
+//!
 //! A step that runs out of time shrinks (down to one document) and, when one document keeps
 //! failing, parks its position until the index moves on; parked subscriptions close after
 //! `live_park_max`.
@@ -44,16 +50,28 @@ const MIN_PREPARATION_BYTES: usize = 128 * 1024;
 const MAX_SHARED_FAILURES: usize = 2;
 const MAX_TOTAL: usize = 10_000;
 const MAX_INTERRUPTS: usize = 2;
+/// How old (in seconds) the oldest clock gets before the posts that came of age are read.
+const SLIDE_EVERY: u64 = 5;
+/// How often the clock is looked at while a subscription slides or has an end, and how long a
+/// failed read of the posts that came of age waits.
+const CLOCK_TICK: Duration = Duration::from_secs(1);
+/// Different edges ([`argus_os::window::Window::edges`]) on the whole server: each is one more
+/// range of posts to read and percolate.
+pub(crate) const MAX_EDGES: usize = 16;
+/// Seconds a subscription stays open past its end, for the last posts to be indexed.
+const END_GRACE: u64 = 10;
 pub(crate) const CATCH_UP: &str = "error: live catch-up unavailable";
 
-/// One filter of a live subscription: its query, its NIP-01 conditions (normalized), the keys and
-/// the time it was registered with (relative dates keep that time, as in the initial search).
+/// One filter of a live subscription: its query, its NIP-01 conditions (normalized) and the keys
+/// it was registered with.
 pub(crate) struct FilterQuery {
   /// Equal for filters that match the same documents (the match cache key).
   pub key: [u8; 32],
   pub bytes: usize,
   /// The query compiled for matching; None if it cannot be translated (then it matches nothing).
   compiled: Option<argus_os::eval::LiveQuery>,
+  /// Whether a match depends on the time asked for (`since:-7d`).
+  relative: bool,
   /// `per_author:`: what this subscription was sent lately.
   recent: Option<Mutex<RecentAuthors>>,
 }
@@ -152,15 +170,11 @@ impl FilterQuery {
       .iter()
       .filter_map(|(people, _)| Some((people.clone(), Arc::clone(following.get(people)?))))
       .collect();
-    // A relative `since:`/`until:` (grammar 5) means another time for each registration: two
-    // subscriptions share a cached match only when registered in the same second.
-    let at = relative(&query.ast).then_some(evaluated);
     let encoded = serde_json::to_vec(&(
       semantic(&query.ast),
       &wire,
       named,
       &lists,
-      at,
       query.names_feeds,
     ))
     .expect("query key serializes");
@@ -196,6 +210,7 @@ impl FilterQuery {
       key,
       bytes,
       compiled,
+      relative: relative(&query.ast),
       recent: query.per_author.map(|most| {
         Mutex::new(RecentAuthors {
           most: most.into(),
@@ -220,13 +235,20 @@ impl FilterQuery {
     kept
   }
 
-  /// Whether the document `document` of event `id` matches, its text leaves answered by `truth`.
-  fn matches(&self, id: &EventId, document: &serde_json::Value, truth: &LeafTruth) -> bool {
+  /// Whether the document `document` of event `id` matches at `now`, its text leaves answered by
+  /// `truth`.
+  fn matches(
+    &self,
+    id: &EventId,
+    document: &serde_json::Value,
+    now: u64,
+    truth: &LeafTruth,
+  ) -> bool {
     let leaf = |leaf: &argus_os::LeafId| truth.get(leaf).is_some_and(|ids| ids.contains(id));
     self
       .compiled
       .as_ref()
-      .is_some_and(|compiled| compiled.matches(document, &leaf))
+      .is_some_and(|compiled| compiled.matches(document, now, &leaf))
   }
 }
 
@@ -273,6 +295,77 @@ pub(crate) struct QuerySet {
   pub _memory: Option<SubscriptionMemory>,
   /// The percolator leaves of the filters.
   pub _leaves: Option<crate::os::LeafGuard>,
+  /// The time of the initial search.
+  pub since: u64,
+  /// The ages at which a post can start to match one of the filters.
+  pub edges: EdgeGuard,
+  /// The last second a post can start to match, if there is one.
+  pub end: Option<u64>,
+}
+
+impl QuerySet {
+  /// When a post written at `created_at` first matches (`matches` at a time) from the initial
+  /// search to `to`. It can start to match only at an edge.
+  fn first_match(
+    &self,
+    created_at: u64,
+    to: u64,
+    mut matches: impl FnMut(u64) -> bool,
+  ) -> Option<u64> {
+    std::iter::once(self.since)
+      .chain(
+        self
+          .edges
+          .ages
+          .iter()
+          .map(|age| created_at.saturating_add(*age))
+          .filter(|at| *at > self.since && *at <= to),
+      )
+      .find(|at| matches(*at))
+  }
+}
+
+/// The edges in use with the number of subscriptions that have each.
+type Edges = Arc<Mutex<BTreeMap<u64, usize>>>;
+
+/// The edges of one subscription, given back when it ends.
+#[derive(Default)]
+pub(crate) struct EdgeGuard {
+  ages: BTreeSet<u64>,
+  held: Edges,
+}
+
+impl EdgeGuard {
+  /// None when the server would have more than [`MAX_EDGES`] different ones.
+  fn take(held: &Edges, ages: BTreeSet<u64>) -> Option<Self> {
+    let mut edges = held.lock().unwrap();
+    let new = ages.iter().filter(|age| !edges.contains_key(age)).count();
+    if new > 0 && edges.len() + new > MAX_EDGES {
+      return None;
+    }
+    for age in &ages {
+      *edges.entry(*age).or_default() += 1;
+    }
+    drop(edges);
+    Some(Self {
+      ages,
+      held: Arc::clone(held),
+    })
+  }
+}
+
+impl Drop for EdgeGuard {
+  fn drop(&mut self) {
+    let mut edges = self.held.lock().unwrap();
+    for age in &self.ages {
+      if let Some(count) = edges.get_mut(age) {
+        *count -= 1;
+        if *count == 0 {
+          edges.remove(age);
+        }
+      }
+    }
+  }
 }
 
 type MatchResult = (u64, std::result::Result<Vec<Admission>, MatchFailure>);
@@ -281,6 +374,17 @@ type MatchResult = (u64, std::result::Result<Vec<Admission>, MatchFailure>);
 enum MatchFailure {
   Cost,
   Failed(Failure),
+}
+
+impl MatchFailure {
+  /// Its own cost, or that of the whole step (`parent`).
+  fn of(error: Failure, parent: &Budget) -> Self {
+    if error.code == Failure::EXPENSIVE.code && parent.check().is_ok() {
+      Self::Cost
+    } else {
+      Self::Failed(error)
+    }
+  }
 }
 
 impl From<MatchFailure> for Failure {
@@ -301,9 +405,43 @@ struct Subscription {
   individual: bool,
   deferred: bool,
   parked_since: Option<Instant>,
+  /// With edges: every post up to `position` that matched at some time up to here was delivered.
+  clock: u64,
+  /// The clock is moving: the read of the posts that came of age has pages left. New documents
+  /// wait for it.
+  slide: Option<Slide>,
+  /// Since when that read fails.
+  stuck_since: Option<Instant>,
+}
+
+/// The way from a clock to the next.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Slide {
+  to: u64,
+  /// The last post seen (`created_at`, id).
+  after: Option<(u64, EventId)>,
 }
 
 impl Subscription {
+  /// Since when its delivery waits for documents that cannot be read or matched.
+  fn waiting_since(&self) -> Option<Instant> {
+    match (self.parked_since, self.stuck_since) {
+      (Some(parked), Some(stuck)) => Some(parked.min(stuck)),
+      (parked, stuck) => parked.or(stuck),
+    }
+  }
+
+  fn slides(&self) -> bool {
+    !self.filters.edges.ages.is_empty()
+  }
+
+  fn active(&self) -> bool {
+    self
+      .version
+      .upgrade()
+      .is_some_and(|version| version.active())
+  }
+
   fn advance(&mut self, next: u64, end: u64, documents: usize) {
     self.position = next;
     self.checked += documents;
@@ -484,6 +622,31 @@ impl LiveState {
   fn current(&self, view: &View) -> bool {
     self.store.as_deref() == Some(view.store_id.as_str())
   }
+
+  /// Hand `matches` to the client of `id`. When that fails the subscription is removed and
+  /// returned with the reason to close it for, and whether its client is too slow.
+  fn hand_on(
+    &mut self,
+    id: u64,
+    version: Arc<Version>,
+    matches: std::result::Result<Vec<Admission>, MatchFailure>,
+  ) -> Option<(Arc<Version>, &'static str, bool)> {
+    let enqueue = match matches {
+      Ok(matches) => version.live(matches),
+      Err(_) => return self.remove(id).map(|_| (version, CATCH_UP, false)),
+    };
+    let reason = if matches!(enqueue, Enqueue::VersionFull) {
+      VERSION_OUTPUT_LIMIT
+    } else {
+      CATCH_UP
+    };
+    if enqueue != Enqueue::Queued || !version.active() {
+      return self
+        .remove(id)
+        .map(|_| (version, reason, enqueue == Enqueue::OutputFull));
+    }
+    None
+  }
 }
 
 pub(crate) struct LiveHub {
@@ -495,6 +658,7 @@ pub(crate) struct LiveHub {
   views: Arc<Views>,
   limits: Arc<Limits>,
   os: Arc<OsBackend>,
+  edges: Edges,
   #[cfg(test)]
   pub before_catch_up: Mutex<Option<crate::test_fixture::Gate>>,
   #[cfg(test)]
@@ -545,6 +709,7 @@ impl LiveHub {
       views,
       limits,
       os,
+      edges: Edges::default(),
       #[cfg(test)]
       before_catch_up: Mutex::default(),
       #[cfg(test)]
@@ -564,6 +729,11 @@ impl LiveHub {
       #[cfg(test)]
       slow_match: Mutex::default(),
     }
+  }
+
+  /// The edges of a subscription to come; None when the server has too many different ones.
+  pub fn take_edges(&self, ages: BTreeSet<u64>) -> Option<EdgeGuard> {
+    EdgeGuard::take(&self.edges, ages)
   }
 
   /// Continue `version` live from `position` of `store` (where its initial search ended).
@@ -599,6 +769,9 @@ impl LiveHub {
       version.number,
       Subscription {
         version: Arc::downgrade(version),
+        clock: filters.since,
+        slide: None,
+        stuck_since: None,
         filters,
         position,
         checked: 0,
@@ -627,6 +800,24 @@ impl LiveHub {
       .fill_queue_budget_for_test();
   }
 
+  /// The clock and position of every subscription with edges.
+  #[cfg(test)]
+  pub fn clocks(&self) -> Vec<(u64, u64)> {
+    let state = self.state.lock().unwrap();
+    state
+      .subscriptions
+      .values()
+      .filter(|sub| sub.slides())
+      .map(|sub| (sub.clock, sub.position))
+      .collect()
+  }
+
+  /// Look at the clock now (tests: no wait for the next tick).
+  #[cfg(test)]
+  pub fn wake(&self) {
+    self.changed.notify_one();
+  }
+
   pub fn remove(&self, number: u64) {
     self.state.lock().unwrap().remove(number);
     self.changed.notify_one();
@@ -642,7 +833,7 @@ impl LiveHub {
       .subscriptions
       .values()
       .filter_map(|sub| {
-        let since = sub.parked_since?;
+        let since = sub.waiting_since()?;
         sub.version.upgrade()?.active().then_some(since)
       })
       .min()
@@ -658,7 +849,7 @@ impl LiveHub {
         let mut next = None;
         let mut due = Vec::new();
         for (&id, sub) in &state.subscriptions {
-          if let Some(since) = sub.parked_since {
+          if let Some(since) = sub.waiting_since() {
             let deadline = since + self.park_max;
             if deadline <= now {
               due.push((id, deadline));
@@ -722,6 +913,7 @@ impl LiveHub {
     let mut round = BTreeSet::new();
     let mut retries = BTreeMap::<u64, PreparationRetry>::new();
     let mut seq = None;
+    let mut slides = SlideRetry::default();
     loop {
       let latest = updates.borrow_and_update().clone();
       if let Some(view) = &latest {
@@ -745,6 +937,8 @@ impl LiveHub {
             retry.read_failures = 0;
           }
         }
+        self.close_ended(&view);
+        let slid = self.slide(&view, &mut slides).await;
         if let Some((start, jobs)) = self.jobs(&view, &mut round, &mut retries) {
           let mut retry = retries.remove(&start).unwrap_or_default();
           #[cfg(test)]
@@ -760,8 +954,13 @@ impl LiveHub {
           }
           continue;
         }
+        if slid {
+          continue;
+        }
       }
+      let clocked = self.clocked();
       tokio::select! {
+          () = tokio::time::sleep(CLOCK_TICK), if clocked => {},
           _ = self.changed.notified() => {},
           _ = updates.changed() => {},
           _ = worker.changed() => {},
@@ -795,15 +994,13 @@ impl LiveHub {
       state.remove(id);
     }
     round.retain(|id| {
-      state
-        .subscriptions
-        .get(id)
-        .is_some_and(|sub| sub.position < end && !state.parked_positions.contains(&sub.position))
+      state.subscriptions.get(id).is_some_and(|sub| {
+        sub.position < end && sub.slide.is_none() && !state.parked_positions.contains(&sub.position)
+      })
     });
-    let pending = state
-      .subscriptions
-      .iter()
-      .filter(|(_, sub)| sub.position < end && !state.parked_positions.contains(&sub.position));
+    let pending = state.subscriptions.iter().filter(|(_, sub)| {
+      sub.position < end && sub.slide.is_none() && !state.parked_positions.contains(&sub.position)
+    });
     if !retries.is_empty() {
       // Parked positions keep theirs: after the next P they resume where they were (shrunk
       // step, failure counts), not at full size.
@@ -829,6 +1026,7 @@ impl LiveHub {
       .map(|(id, sub)| LiveMatchJob {
         version: *id,
         filters: Arc::clone(&sub.filters),
+        at: sub.slides().then_some(sub.clock),
         individual: sub.individual,
         remaining: MAX_TOTAL.saturating_sub(sub.checked),
       })
@@ -905,7 +1103,7 @@ impl LiveHub {
       .flatten();
     let work = StepWork {
       documents,
-      start: position,
+      start: Some(position),
       end: view.max_seq,
       limit,
       raw_limit: retry.raw_limit,
@@ -1218,7 +1416,7 @@ impl LiveHub {
           return false;
         }
         (|| {
-          let sub = state.subscriptions.get_mut(&id)?;
+          let sub = state.subscriptions.get(&id)?;
           let version = sub.version.upgrade()?;
           if sub.position != position
             || !version.active()
@@ -1228,23 +1426,13 @@ impl LiveHub {
           {
             return None;
           }
-          let enqueue = match matches {
-            Ok(matches) => version.live(matches),
-            Err(_) => return state.remove(id).map(|_| (version, CATCH_UP, false)),
-          };
-          let reason = if matches!(enqueue, Enqueue::VersionFull) {
-            VERSION_OUTPUT_LIMIT
-          } else {
-            CATCH_UP
-          };
-          if enqueue != Enqueue::Queued || !version.active() {
-            return state
-              .remove(id)
-              .map(|_| (version, reason, enqueue == Enqueue::OutputFull));
+          let failure = state.hand_on(id, version, matches);
+          if failure.is_none() {
+            let sub = state.subscriptions.get_mut(&id)?;
+            sub.advance(next, view.max_seq, documents);
+            state.advanced(id, next);
           }
-          sub.advance(next, view.max_seq, documents);
-          state.advanced(id, next);
-          None
+          failure
         })()
       };
       self
@@ -1252,12 +1440,7 @@ impl LiveHub {
         .live_stages
         .with_label_values(&["enqueue"])
         .inc_by(started_at.elapsed().as_secs_f64());
-      if let Some((version, reason, slow)) = failure {
-        version.fail(reason);
-        if slow {
-          version.slow();
-        }
-      }
+      close_failed(failure);
     }
     true
   }
@@ -1293,7 +1476,7 @@ impl LiveHub {
     let slow = *self.slow_match.lock().unwrap();
     let batch: Vec<_> = batch
       .iter()
-      .map(|job| (job.version, Arc::clone(&job.filters)))
+      .map(|job| (job.version, Arc::clone(&job.filters), job.at))
       .collect();
     let step = Arc::clone(step);
     let matched = self
@@ -1335,6 +1518,305 @@ impl LiveHub {
     Ok(matched)
   }
 
+  /// Whether a subscription waits for a time and not only for new documents.
+  fn clocked(&self) -> bool {
+    let state = self.state.lock().unwrap();
+    state
+      .subscriptions
+      .values()
+      .any(|sub| sub.slides() || sub.filters.end.is_some())
+  }
+
+  /// End the subscriptions no post can start to match any more, once everything indexed was
+  /// delivered to them.
+  fn close_ended(&self, view: &View) {
+    if view.behind {
+      return;
+    }
+    let now = self.views.now();
+    let ended: Vec<_> = {
+      let mut state = self.state.lock().unwrap();
+      if !state.current(view) {
+        return;
+      }
+      let over = |sub: &Subscription| {
+        sub.filters.end.is_some_and(|end| {
+          now > end.saturating_add(END_GRACE)
+            && sub.position >= view.max_seq
+            && (!sub.slides() || (sub.clock >= end && sub.slide.is_none()))
+        })
+      };
+      let ids: Vec<_> = state
+        .subscriptions
+        .iter()
+        .filter(|(_, sub)| over(sub))
+        .map(|(id, _)| *id)
+        .collect();
+      ids
+        .into_iter()
+        .filter_map(|id| state.remove(id)?.version.upgrade())
+        .collect()
+    };
+    for version in ended {
+      version.complete(crate::ws::ONCE_ENDED);
+    }
+  }
+
+  /// The subscriptions whose clocks move together next. A round starts when a clock is
+  /// [`SLIDE_EVERY`] old and takes every subscription with edges to the same time; those with the
+  /// fewest pages behind them go first.
+  fn slide_jobs(&self, view: &View) -> Option<(Slide, Vec<SlideJob>)> {
+    let now = self.views.now();
+    let mut state = self.state.lock().unwrap();
+    if !state.current(view) {
+      return None;
+    }
+    let sliding = |sub: &Subscription| sub.slides() && sub.active();
+    if !state
+      .subscriptions
+      .values()
+      .any(|sub| sliding(sub) && sub.slide.is_some())
+    {
+      let oldest = state
+        .subscriptions
+        .values()
+        .filter(|sub| sliding(sub))
+        .map(|sub| sub.clock)
+        .min()?;
+      if oldest.saturating_add(SLIDE_EVERY) > now {
+        return None;
+      }
+      for sub in state.subscriptions.values_mut() {
+        if sub.slides() && sub.clock < now {
+          sub.slide = Some(Slide {
+            to: now,
+            after: None,
+          });
+        }
+      }
+    }
+    let next = state
+      .subscriptions
+      .values()
+      .filter(|sub| sliding(sub))
+      .filter_map(|sub| sub.slide)
+      .min_by_key(|slide| slide.after)?;
+    let jobs = state
+      .subscriptions
+      .iter()
+      .filter(|(_, sub)| sliding(sub) && sub.slide == Some(next))
+      .map(|(id, sub)| SlideJob {
+        version: *id,
+        filters: Arc::clone(&sub.filters),
+        position: sub.position,
+        clock: sub.clock,
+      })
+      .collect();
+    Some((next, jobs))
+  }
+
+  /// One page of the posts that came of age: read once for every subscription, prepared,
+  /// percolated and matched like new documents. True when there may be more to do now.
+  async fn slide(&self, view: &View, retry: &mut SlideRetry) -> bool {
+    if retry.not_before.is_some_and(|at| Instant::now() < at) {
+      return false;
+    }
+    let Some((slide, jobs)) = self.slide_jobs(view) else {
+      return false;
+    };
+    let started = Instant::now();
+    let done = self.slide_page(view, slide, &jobs, retry.size).await;
+    self
+      .metrics
+      .live_stages
+      .with_label_values(&["slide"])
+      .inc_by(started.elapsed().as_secs_f64());
+    match done {
+      Ok(()) => {
+        *retry = SlideRetry::default();
+        true
+      }
+      Err(slow) => {
+        if slow {
+          retry.size = (retry.size / 4).max(1);
+        }
+        retry.not_before = Some(Instant::now() + CLOCK_TICK);
+        let mut newly_stuck = 0_usize;
+        let mut state = self.state.lock().unwrap();
+        for job in &jobs {
+          if let Some(sub) = state.subscriptions.get_mut(&job.version)
+            && sub.slide == Some(slide)
+            && sub.stuck_since.is_none()
+          {
+            sub.stuck_since = Some(started);
+            newly_stuck += 1;
+          }
+        }
+        drop(state);
+        if newly_stuck > 0 {
+          tracing::warn!(
+            phase = "live_slide_stuck",
+            batch = view.batch,
+            subscriptions = newly_stuck,
+            timeout = slow,
+          );
+        }
+        self.park_changed.notify_one();
+        false
+      }
+    }
+  }
+
+  /// `Err(true)` when the page took too long (a smaller one may pass), `Err(false)` when it could
+  /// not be read. What was committed stays: a subscription's own [`Slide`] says where it goes on.
+  async fn slide_page(
+    &self,
+    view: &View,
+    slide: Slide,
+    jobs: &[SlideJob],
+    size: usize,
+  ) -> std::result::Result<(), bool> {
+    let from = jobs.iter().map(|job| job.clock).min().unwrap_or(slide.to);
+    let ages: BTreeSet<_> = jobs
+      .iter()
+      .flat_map(|job| &job.filters.edges.ages)
+      .copied()
+      .collect();
+    let ranges: Vec<_> = ages
+      .into_iter()
+      .filter(|age| *age <= slide.to)
+      .map(|age| (from.saturating_sub(age), slide.to - age))
+      .collect();
+    let failed = |error: &argus_os::Error| {
+      self.os.error(crate::os::error_kind(error));
+      matches!(error, argus_os::Error::Timeout)
+    };
+    let documents = crate::os::within(
+      Instant::now() + WORK,
+      self
+        .os
+        .index
+        .aged(&ranges, view.max_seq, slide.after.as_ref(), size),
+    )
+    .await
+    .map_err(|_| true)?
+    .map_err(|error| failed(&error))?;
+    let keys: Vec<_> = documents
+      .iter()
+      .map(|document| (document.event.created_at, document.event.id))
+      .collect();
+    let work = StepWork {
+      documents,
+      start: None,
+      end: view.max_seq,
+      limit: size,
+      raw_limit: MAX_PREPARATION_BYTES,
+      now: self.views.now(),
+      #[cfg(test)]
+      before_read: None,
+    };
+    let mut step = self
+      .limits
+      .live
+      .run(move |budget| work.build(budget))
+      .await
+      .map_err(|error| too_slow(&error))?;
+    if !step.percolated.is_empty() {
+      step.truth = self
+        .os
+        .leaves
+        .percolate(&step.percolated)
+        .await
+        .map_err(|error| failed(&error))?;
+    }
+    let next = (step.documents < keys.len() || keys.len() == size)
+      .then(|| {
+        Some(Slide {
+          to: slide.to,
+          after: Some(*keys.get(step.documents.checked_sub(1)?)?),
+        })
+      })
+      .flatten();
+    let step = Arc::new(step);
+    for batch in jobs.chunks(SUBSCRIPTIONS_PER_JOB) {
+      let matched: Vec<MatchResult> = if step.items.is_empty() {
+        batch
+          .iter()
+          .map(|job| (job.version, Ok(Vec::new())))
+          .collect()
+      } else {
+        let (step, batch) = (Arc::clone(&step), batch.to_vec());
+        let metrics = Arc::clone(&self.metrics);
+        self
+          .limits
+          .live
+          .run(move |parent| {
+            let _work = QueryWorkScope::enter(&metrics, QueryPath::Live);
+            batch
+              .iter()
+              .map(|job| {
+                parent.check()?;
+                let mut budget = parent.subtask(SUBSCRIPTION_WORK, SUBSCRIPTION_RAW_WORK);
+                let matches = step
+                  .come_of_age(job, slide.to, &mut budget)
+                  .map_err(|error| MatchFailure::of(error, parent));
+                Ok((job.version, matches))
+              })
+              .collect::<Result<_>>()
+          })
+          .await
+          .map_err(|error| too_slow(&error))?
+      };
+      if !self.commit_slide(view, slide, next, matched)? {
+        return Ok(());
+      }
+    }
+    Ok(())
+  }
+
+  /// Hand on what came of age and move each subscription to `next` (None: its clock arrived).
+  /// `Ok(false)` when the store was replaced first.
+  fn commit_slide(
+    &self,
+    view: &View,
+    slide: Slide,
+    next: Option<Slide>,
+    matched: Vec<MatchResult>,
+  ) -> std::result::Result<bool, bool> {
+    let mut late = false;
+    for (id, matches) in matched {
+      if matches!(matches, Err(MatchFailure::Failed(_))) {
+        late = true;
+        continue;
+      }
+      let failure = {
+        let mut state = self.state.lock().unwrap();
+        if !state.current(view) {
+          return Ok(false);
+        }
+        (|| {
+          let sub = state.subscriptions.get(&id)?;
+          let version = sub.version.upgrade()?;
+          if sub.slide != Some(slide) || !version.active() {
+            return None;
+          }
+          let failure = state.hand_on(id, version, matches);
+          if failure.is_none() {
+            let sub = state.subscriptions.get_mut(&id)?;
+            sub.stuck_since = None;
+            sub.slide = next;
+            if next.is_none() {
+              sub.clock = slide.to;
+            }
+          }
+          failure
+        })()
+      };
+      close_failed(failure);
+    }
+    if late { Err(true) } else { Ok(true) }
+  }
+
   fn end_jobs(&self, view: &View, ids: Vec<u64>) {
     if ids.is_empty() {
       return;
@@ -1355,10 +1837,54 @@ impl LiveHub {
   }
 }
 
+fn close_failed(failure: Option<(Arc<Version>, &'static str, bool)>) {
+  if let Some((version, reason, slow)) = failure {
+    version.fail(reason);
+    if slow {
+      version.slow();
+    }
+  }
+}
+
+/// Whether live work failed because it took too long.
+fn too_slow(error: &LiveWorkError) -> bool {
+  match error {
+    LiveWorkError::WorkerDeadline(_) => true,
+    LiveWorkError::Failed(error) => error.code == Failure::EXPENSIVE.code,
+    LiveWorkError::Unstarted => false,
+  }
+}
+
+/// How the next page of posts that came of age is read after a failure.
+struct SlideRetry {
+  size: usize,
+  not_before: Option<Instant>,
+}
+
+impl Default for SlideRetry {
+  fn default() -> Self {
+    Self {
+      size: MAX_DOCUMENTS,
+      not_before: None,
+    }
+  }
+}
+
+/// A subscription whose clock moves.
+#[derive(Clone)]
+struct SlideJob {
+  version: u64,
+  filters: Arc<QuerySet>,
+  position: u64,
+  clock: u64,
+}
+
 #[derive(Clone)]
 struct LiveMatchJob {
   version: u64,
   filters: Arc<QuerySet>,
+  /// The time its documents are matched at: its clock, or (None) the time of the step.
+  at: Option<u64>,
   individual: bool,
   remaining: usize,
 }
@@ -1366,7 +1892,9 @@ struct LiveMatchJob {
 /// The fetched documents of a step, to be prepared on the live worker.
 struct StepWork {
   documents: Vec<argus_os::FeedDoc>,
-  start: u64,
+  /// The position the feed was read from; None for posts that came of age, which are in order of
+  /// `created_at`.
+  start: Option<u64>,
   /// P.
   end: u64,
   /// How many documents were asked for.
@@ -1382,7 +1910,10 @@ struct StepWork {
 /// One step of live delivery: the documents in (start, `end`], those still visible prepared for
 /// delivery and matching.
 struct Step {
+  /// Where a step of the feed ends.
   end: u64,
+  /// The time of the step.
+  now: u64,
   /// Documents consumed (visible or not).
   documents: usize,
   /// Each visible document: what is delivered and what queries are evaluated against.
@@ -1405,11 +1936,11 @@ impl StepWork {
     let mut percolated = Vec::new();
     let mut raw = 0;
     let mut documents = 0;
-    let mut latest = self.start;
+    let mut latest = self.start.unwrap_or(0);
     let mut stopped = false;
     for document in self.documents {
       budget.check()?;
-      if document.origin_seq <= latest || document.origin_seq > self.end {
+      if document.origin_seq > self.end || (self.start.is_some() && document.origin_seq <= latest) {
         // The feed is ascending and within (start, end].
         return Err(Failure::UNAVAILABLE);
       }
@@ -1442,6 +1973,7 @@ impl StepWork {
     };
     Ok(Step {
       end,
+      now: self.now,
       documents,
       items,
       percolated,
@@ -1453,14 +1985,15 @@ impl StepWork {
 
 #[derive(Default)]
 struct MatchCache {
-  entries: HashMap<[u8; 32], Vec<usize>>,
+  /// By filter and, for a relative one, the time.
+  entries: HashMap<([u8; 32], u64), Vec<usize>>,
   bytes: usize,
 }
 
 impl Step {
   fn match_batch(
     &self,
-    batch: &[(u64, Arc<QuerySet>)],
+    batch: &[(u64, Arc<QuerySet>, Option<u64>)],
     parent: &Budget,
     metrics: &Metrics,
     mut before: impl FnMut(u64),
@@ -1468,21 +2001,21 @@ impl Step {
     let mut memo = self.memo.lock().unwrap();
     batch
       .iter()
-      .map(|(version, plan)| {
+      .map(|(version, plan, at)| {
         if let Err(error) = parent.check() {
           return (*version, Err(MatchFailure::Failed(error)));
         }
         let mut budget = parent.subtask(SUBSCRIPTION_WORK, SUBSCRIPTION_RAW_WORK);
         before(*version);
         let matches = self
-          .match_subscription(plan, &mut budget, &mut memo, metrics)
-          .map_err(|error| {
-            if error.code == Failure::EXPENSIVE.code && parent.check().is_ok() {
-              MatchFailure::Cost
-            } else {
-              MatchFailure::Failed(error)
-            }
-          });
+          .match_subscription(
+            plan,
+            at.unwrap_or(self.now),
+            &mut budget,
+            &mut memo,
+            metrics,
+          )
+          .map_err(|error| MatchFailure::of(error, parent));
         (*version, matches)
       })
       .collect()
@@ -1491,6 +2024,7 @@ impl Step {
   fn match_subscription(
     &self,
     plan: &QuerySet,
+    at: u64,
     budget: &mut Budget,
     memo: &mut MatchCache,
     metrics: &Metrics,
@@ -1498,7 +2032,8 @@ impl Step {
     let mut matched = BTreeSet::new();
     for filter in &plan.filters {
       budget.check()?;
-      if let Some(cached) = memo.entries.get(&filter.key) {
+      let key = (filter.key, if filter.relative { at } else { 0 });
+      if let Some(cached) = memo.entries.get(&key) {
         metrics.live_cache.with_label_values(&["hit"]).inc();
         matched.extend(filter.thin(cached, &self.items));
         continue;
@@ -1508,7 +2043,7 @@ impl Step {
       for (i, (admission, document)) in self.items.iter().enumerate() {
         budget.check()?;
         budget.charge(admission.event.json.len())?;
-        if filter.matches(&admission.id, document, &self.truth) {
+        if filter.matches(&admission.id, document, at, &self.truth) {
           hits.push(i);
         }
       }
@@ -1516,7 +2051,7 @@ impl Step {
       let bytes = 32 + std::mem::size_of::<Vec<usize>>() + hits.capacity() * 8;
       if memo.bytes + bytes <= MATCH_CACHE_BYTES {
         memo.bytes += bytes;
-        memo.entries.insert(filter.key, hits);
+        memo.entries.insert(key, hits);
       } else {
         metrics.live_cache.with_label_values(&["full"]).inc();
       }
@@ -1530,12 +2065,58 @@ impl Step {
         .collect(),
     )
   }
+
+  /// The posts of a step that first match `job`'s subscription after its clock, up to `to`.
+  fn come_of_age(&self, job: &SlideJob, to: u64, budget: &mut Budget) -> Result<Vec<Admission>> {
+    let plan = &job.filters;
+    let mut hits = vec![Vec::new(); plan.filters.len()];
+    for (i, (admission, document)) in self.items.iter().enumerate() {
+      budget.check()?;
+      let created_at = document["created_at"].as_u64().unwrap_or(0);
+      let due = |age: &u64| {
+        let at = created_at.saturating_add(*age);
+        at > job.clock && at <= to
+      };
+      // a document past the position is still to come as a new one
+      if admission.origin > job.position || !plan.edges.ages.iter().any(due) {
+        continue;
+      }
+      budget.charge(admission.event.json.len())?;
+      let matches =
+        |filter: &FilterQuery, at| filter.matches(&admission.id, document, at, &self.truth);
+      let first = plan.first_match(created_at, to, |at| {
+        plan.filters.iter().any(|filter| matches(filter, at))
+      });
+      if let Some(at) = first.filter(|at| *at > job.clock) {
+        for (filter, hits) in plan.filters.iter().zip(&mut hits) {
+          if matches(filter, at) {
+            hits.push(i);
+          }
+        }
+      }
+    }
+    budget.check()?;
+    let matched: BTreeSet<_> = plan
+      .filters
+      .iter()
+      .zip(&hits)
+      .flat_map(|(filter, hits)| filter.thin(hits, &self.items))
+      .collect();
+    Ok(
+      matched
+        .into_iter()
+        .map(|i| self.items[i].0.clone())
+        .collect(),
+    )
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::test_fixture::event;
+
+  const NOW: u64 = 101_500;
 
   fn filter(text: &str, wire: serde_json::Value, evaluated: u64) -> FilterQuery {
     following_filter(text, wire, evaluated, &crate::following::Following::new())
@@ -1583,15 +2164,13 @@ mod tests {
     assert_eq!(a.key, a2.key);
     let document = argus_os::match_document(&post, 1).unwrap();
     let truth = LeafTruth::new();
-    assert!(a.matches(&post.id, &document, &truth));
-    assert!(!b.matches(&post.id, &document, &truth));
+    assert!(a.matches(&post.id, &document, NOW, &truth));
+    assert!(!b.matches(&post.id, &document, NOW, &truth));
     // An unknown list (empty set) matches nothing.
     let none = following_filter(&text, serde_json::json!({}), 200, &with(vec![]));
-    assert!(!none.matches(&post.id, &document, &truth));
+    assert!(!none.matches(&post.id, &document, NOW, &truth));
   }
 
-  /// Grammar 5 in live: a relative time is fixed at registration (and keys the cache by it),
-  /// `is:reply` and `thread:` are evaluated on the document, a proximity quote is its own leaf.
   #[test]
   fn per_author_counts_within_an_hour_and_forgives_a_retry() {
     let id = |n: u8| EventId::from_bytes([n; 32]);
@@ -1618,6 +2197,8 @@ mod tests {
     }
   }
 
+  /// Grammar 5 in live: a relative time counts from the time asked for, `is:reply` and `thread:`
+  /// are evaluated on the document, a proximity quote is its own leaf.
   #[test]
   fn grammar_5_predicates_live() {
     let root = event("根", 1, 100_000, &[]);
@@ -1626,45 +2207,47 @@ mod tests {
     let plain = event("ただの投稿", 1, 101_000, &[]);
     let truth = LeafTruth::new();
     let doc = |event: &argus_nostr::Event| argus_os::match_document(event, 1).unwrap();
-    // registered at 101_500: since:-1h is created_at >= 97_900, until:-10m is <= 100_900
+    // at 101_500: since:-1h is created_at >= 97_900, until:-10m is <= 100_900
     let since = filter("since:-1h", serde_json::json!({}), 101_500);
-    assert!(since.matches(&reply.id, &doc(&reply), &truth));
+    assert!(since.matches(&reply.id, &doc(&reply), NOW, &truth));
     let until = filter("until:-10m", serde_json::json!({}), 101_500);
-    assert!(until.matches(&root.id, &doc(&root), &truth));
-    assert!(!until.matches(&reply.id, &doc(&reply), &truth));
-    // the same text registered at another second has another key; a fixed date does not
-    assert_ne!(
+    assert!(until.matches(&root.id, &doc(&root), NOW, &truth));
+    assert!(!until.matches(&reply.id, &doc(&reply), NOW, &truth));
+    // the reply is of age ten minutes after it was written, and then too old for since:-1h
+    assert!(!until.matches(&reply.id, &doc(&reply), 101_599, &truth));
+    assert!(until.matches(&reply.id, &doc(&reply), 101_600, &truth));
+    assert!(since.matches(&reply.id, &doc(&reply), 104_600, &truth));
+    assert!(!since.matches(&reply.id, &doc(&reply), 104_601, &truth));
+    // one key whenever it was registered: a match is cached with the time it was asked for
+    assert_eq!(
       until.key,
       filter("until:-10m", serde_json::json!({}), 101_501).key
     );
-    assert_eq!(
-      filter("until:2026-01-01", serde_json::json!({}), 1).key,
-      filter("until:2026-01-01", serde_json::json!({}), 2).key
-    );
+    assert!(until.relative && !filter("until:2026-01-01", serde_json::json!({}), 1).relative);
     let is_reply = filter("is:reply", serde_json::json!({}), 101_500);
-    assert!(is_reply.matches(&reply.id, &doc(&reply), &truth));
-    assert!(!is_reply.matches(&plain.id, &doc(&plain), &truth));
+    assert!(is_reply.matches(&reply.id, &doc(&reply), NOW, &truth));
+    assert!(!is_reply.matches(&plain.id, &doc(&plain), NOW, &truth));
     let not_reply = filter("-is:reply kind:1", serde_json::json!({}), 101_500);
-    assert!(!not_reply.matches(&reply.id, &doc(&reply), &truth));
-    assert!(not_reply.matches(&plain.id, &doc(&plain), &truth));
+    assert!(!not_reply.matches(&reply.id, &doc(&reply), NOW, &truth));
+    assert!(not_reply.matches(&plain.id, &doc(&plain), NOW, &truth));
     let thread = filter(
       &format!("thread:{root_hex}"),
       serde_json::json!({}),
       101_500,
     );
-    assert!(thread.matches(&root.id, &doc(&root), &truth));
-    assert!(thread.matches(&reply.id, &doc(&reply), &truth));
-    assert!(!thread.matches(&plain.id, &doc(&plain), &truth));
+    assert!(thread.matches(&root.id, &doc(&root), NOW, &truth));
+    assert!(thread.matches(&reply.id, &doc(&reply), NOW, &truth));
+    assert!(!thread.matches(&plain.id, &doc(&plain), NOW, &truth));
     // `"A B"~2` is answered by its own percolator leaf, not by the quote's
     let near = filter("\"ただ 投稿\"~2", serde_json::json!({}), 101_500);
     let mut truth = LeafTruth::new();
     truth.insert(argus_os::leaf_id("ただ 投稿"), [plain.id].into());
-    assert!(!near.matches(&plain.id, &doc(&plain), &truth));
+    assert!(!near.matches(&plain.id, &doc(&plain), NOW, &truth));
     truth.insert(
       argus_os::leaf_id_near("ただ 投稿", Some(2)),
       [plain.id].into(),
     );
-    assert!(near.matches(&plain.id, &doc(&plain), &truth));
+    assert!(near.matches(&plain.id, &doc(&plain), NOW, &truth));
   }
 
   #[test]
@@ -1706,7 +2289,7 @@ mod tests {
     let budget = &mut Budget::new(Instant::now() + WORK);
     let work = |limit, raw_limit| StepWork {
       documents: documents(&events),
-      start: 1,
+      start: Some(1),
       end: 12,
       limit,
       raw_limit,
@@ -1750,7 +2333,7 @@ mod tests {
           event: event.clone(),
         })
         .collect(),
-      start: 0,
+      start: Some(0),
       end: 4,
       limit: 256,
       raw_limit: MAX_PREPARATION_BYTES,
@@ -1769,12 +2352,16 @@ mod tests {
         filters,
         _memory: None,
         _leaves: None,
+        since: 200,
+        edges: EdgeGuard::default(),
+        end: None,
       })
     };
     let jobs = vec![
       (
         1,
         plan(vec![filter("雪 t:cats", serde_json::json!({}), 200)]),
+        None,
       ),
       (
         2,
@@ -1782,10 +2369,12 @@ mod tests {
           filter("雪", serde_json::json!({"kinds": [1]}), 200),
           filter("t:cats", serde_json::json!({}), 200),
         ]),
+        None,
       ),
       (
         3,
         plan(vec![filter("雪 -t:cats", serde_json::json!({}), 200)]),
+        None,
       ),
       (
         4,
@@ -1794,6 +2383,7 @@ mod tests {
           serde_json::json!({"kinds": [30023]}),
           200,
         )]),
+        None,
       ),
       (
         5,
@@ -1802,6 +2392,7 @@ mod tests {
           serde_json::json!({"search": "language:en"}),
           200,
         )]),
+        None,
       ),
     ];
     let matched = step.match_batch(&jobs, budget, &Metrics::new().unwrap(), |_| {});

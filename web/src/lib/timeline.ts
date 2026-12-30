@@ -22,7 +22,7 @@ import {
 } from 'rx-nostr';
 import { Subscription } from 'rxjs';
 import { validEvent } from './relay';
-import type { Nostr } from './types';
+import type { Day, Expr, Nostr } from './types';
 
 export type State = 'idle' | 'connecting' | 'syncing' | 'live' | 'backoff' | 'paused' | 'stopped' | 'failed';
 export type StopReason = 'limit' | 'invalid' | 'unsupported' | 'mismatch' | 'unknown' | 'attempts' | 'timeout';
@@ -45,6 +45,21 @@ const LIVE_UPDATES = 'live updates ';
 export const RESUME_OVERLAP_S = 600;
 /** Automatic reconnects in a row before the page offers a manual one. */
 export const MAX_RETRIES = 8;
+/**
+ * How long after it was written a post can still come into a search: the longest `until:-1h` (or
+ * negated `since:-1h`), in seconds. The `since` of a REQ sent again goes back by it too, or it would
+ * shut out posts that are yet to come. What a `feed:` holds is not known here.
+ */
+export function comesOfAge(e: Expr | null, negated = false): number {
+  if (!e || e.type === 'raw') return 0;
+  if (e.type === 'not') return comesOfAge(e.child, !negated);
+  if (e.type !== 'predicate') return Math.max(0, ...e.children.map((c) => comesOfAge(c, negated)));
+  const { type, value } = e.predicate;
+  if (type !== (negated ? 'since' : 'until')) return 0;
+  const day = value as Day;
+  if (day.type !== 'relative') return 0;
+  return parseInt(day.value.slice(1)) * { m: 60, h: 3600, d: 86400, w: 604800 }[day.value.at(-1) as 'm'];
+}
 const PAUSE_MS = 60_000;
 /** Server-side capacity (not this client's rate): retried with the backoff, never paused. */
 const CAPACITY = 'rate-limited: initial request capacity';
@@ -142,6 +157,8 @@ export interface Query {
    * search without it is closed by this client at its EOSE.
    */
   live: boolean;
+  /** `comesOfAge` of the expression. */
+  age?: number;
 }
 
 export class TimelineClient {
@@ -348,7 +365,7 @@ export class TimelineClient {
       // REQ has no `since` at all (undefined is dropped from the JSON; 0 would be sent as since:0)
       since: (() =>
         this.anchored && this.newest > 0
-          ? Math.max(0, this.newest - RESUME_OVERLAP_S)
+          ? Math.max(0, this.newest - RESUME_OVERLAP_S - (q.age ?? 0))
           : undefined) as unknown as () => number
     };
     // the subscription lives as long as this is subscribed; events are read from the frames

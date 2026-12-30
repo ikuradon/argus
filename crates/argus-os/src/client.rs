@@ -764,14 +764,50 @@ impl Client {
     let response = self
       .send(Method::POST, &path, Some(Body::Json(body)))
       .await?;
-    complete(&response)?;
-    hits(&response)?
+    feed_documents(&response)
+  }
+
+  /// Up to `size` documents of the event alias written in one of `ranges` (`created_at` in
+  /// `(after, upto]`) with `origin_seq <= max_seq`, oldest first (`created_at`, then id), after
+  /// the document `after`: what comes of age for a live search. Lists of people are left out as in
+  /// [`Self::feed`].
+  pub async fn aged(
+    &self,
+    ranges: &[(u64, u64)],
+    max_seq: u64,
+    after: Option<&(u64, EventId)>,
+    size: usize,
+  ) -> Result<Vec<FeedDoc>, Error> {
+    if ranges.is_empty() || size == 0 {
+      return Ok(Vec::new());
+    }
+    let ranges: Vec<_> = ranges
       .iter()
-      .map(|hit| match source_of(hit)? {
-        (Some(event), Some(origin_seq)) => Ok(FeedDoc { origin_seq, event }),
-        _ => Err(Error::Decode),
-      })
-      .collect()
+      .map(
+        |&(after, upto)| json!({"range": {"created_at": {"gt": long(after), "lte": long(upto)}}}),
+      )
+      .collect();
+    let mut body = json!({
+      "query": {"bool": {
+        "filter": [
+          {"bool": {"should": ranges, "minimum_should_match": 1}},
+          {"range": {"origin_seq": {"lte": long(max_seq)}}},
+        ],
+        "must_not": [{"terms": {"kind": crate::HIDDEN_KINDS}}],
+      }},
+      "sort": [{"created_at": {"order": "asc"}}, {"id": {"order": "asc"}}],
+      "size": size,
+      "track_total_hits": false,
+      "_source": ["event", "origin_seq"],
+    });
+    if let Some((created_at, id)) = after {
+      body["search_after"] = json!([long(*created_at), id.to_hex()]);
+    }
+    let path = format!("/{EVENTS_ALIAS}/_search?allow_partial_search_results=false");
+    let response = self
+      .send(Method::POST, &path, Some(Body::Json(body)))
+      .await?;
+    feed_documents(&response)
   }
 
   /// The scorer's selection (design §5.2): a `_search` of the event alias with `body` (its own
@@ -1383,6 +1419,18 @@ fn source_of(hit: &Value) -> Result<(Option<Event>, Option<u64>), Error> {
     .map(|seq| seq.as_u64().ok_or(Error::Decode))
     .transpose()?;
   Ok((event, origin_seq))
+}
+
+/// The events of a feed's answer with their positions, in its order.
+fn feed_documents(response: &Value) -> Result<Vec<FeedDoc>, Error> {
+  complete(response)?;
+  hits(response)?
+    .iter()
+    .map(|hit| match source_of(hit)? {
+      (Some(event), Some(origin_seq)) => Ok(FeedDoc { origin_seq, event }),
+      _ => Err(Error::Decode),
+    })
+    .collect()
 }
 
 fn long(value: u64) -> i64 {

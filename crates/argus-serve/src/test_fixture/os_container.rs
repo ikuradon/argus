@@ -539,16 +539,15 @@ async fn os_spec_vectors_on_the_search_and_live_paths() {
   assert_eq!(names.len(), vectors.docs.len(), "duplicate vector docs");
   let mut failures = Vec::new();
 
-  // Live: subscribe every case before the docs exist, then publish them. A case whose `until` is
-  // already past is answered once (EOSE, then CLOSED), so it has no live result to check.
-  let now = unix_now();
+  // Live: subscribe every case before the docs exist, then publish them. A case that ends in the
+  // past is answered once (EOSE, then CLOSED), so it has no live result to check.
+  let now = fixture.gate.app.views.now();
   let past = |case: &VectorCase| {
-    case
-      .filter
-      .as_ref()
-      .and_then(|filter| filter.get("until"))
-      .and_then(Value::as_u64)
-      .is_some_and(|until| until < now)
+    let wire =
+      serde_json::from_value(Value::Object(case.filter.clone().unwrap_or_default())).unwrap();
+    argus_os::window::Window::new(&argus_query::parse(&case.q).unwrap(), &wire)
+      .end
+      .is_some_and(|end| end < now)
   };
   let mut ended_cases = HashSet::new();
   let per_socket = config().max_subscriptions - 1;
@@ -2333,6 +2332,72 @@ async fn os_per_author_on_every_path() {
       2
     );
   }
+}
+
+/// Posts that come of age for a live `until:-1h`: the range read of OpenSearch in pages, its order,
+/// words answered by the percolator, and a deletion before the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs ARGUS_OS_URL"]
+async fn os_relative_until_slides() {
+  let url = os_url();
+  let mut fixture = OsFixture::new(&url, &url, LAG).await;
+  let now = unix_now();
+  let clock = |at: u64| fixture.gate.app.views.clock.store(at, Ordering::Relaxed);
+  clock(now);
+  let post = |text: &str, n: u64| event(&format!("{text} {n}"), 1, now - 3_600 + n, &[]);
+  // 150 in one second (more than a page), then one a second, other words between them
+  let mut posts: Vec<_> = (0..150)
+    .map(|n| post(&format!("東京タワー{n}"), 3))
+    .collect();
+  posts.extend((4..10).map(|n| post("東京タワー", n)));
+  posts.extend((1..10).map(|n| post("京都", n)));
+  let deleted = posts[155].id;
+  let origins: Vec<_> = posts.iter().cloned().zip(2..).collect();
+  fixture.publish(2, &origins).await;
+  let mut ws = fixture.gate.ws("192.0.2.1").await.unwrap();
+  for (id, search) in [("a", "タワー until:-1h"), ("b", "タワー -since:-1h")] {
+    ws.send(Message::text(
+      json!(["REQ", id, {"search": search, "limit": 10}]).to_string(),
+    ))
+    .await
+    .unwrap();
+  }
+  let replies = collect(&mut ws, LONG, |seen| {
+    ended(seen.get("a")) && ended(seen.get("b"))
+  })
+  .await;
+  assert!(ids(&replies["a"]).is_empty() && ids(&replies["b"]).is_empty());
+  fixture
+    .admin
+    .bulk(
+      INDEX,
+      &[BulkOp::Delete {
+        id: deleted,
+        version: 1_000,
+      }],
+    )
+    .await
+    .unwrap();
+  fixture.admin.refresh(INDEX).await.unwrap();
+  fixture
+    .gate
+    .app
+    .views
+    .clock
+    .store(now + 9, Ordering::Relaxed);
+  let mut expected: Vec<_> = posts[..155]
+    .iter()
+    .map(|post| (post.created_at, post.id))
+    .collect();
+  expected.sort_unstable();
+  let expected: Vec<_> = expected.into_iter().map(|(_, id)| id).collect();
+  let more = collect(&mut ws, LONG, |seen| {
+    let count = |id| seen.get(id).map_or(0, Vec::len);
+    count("a") >= 155 && count("b") >= 154
+  })
+  .await;
+  assert_eq!(ids(&more["a"]), expected);
+  assert_eq!(ids(&more["b"]), expected[..154]);
 }
 
 /// While the searched index has mapping 6, the operators of grammar 7 answer `unsupported_operator`

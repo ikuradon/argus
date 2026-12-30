@@ -7,7 +7,15 @@
 import { showable } from './kinds';
 import { ApiError, loadLimitation, parseQuery } from './api';
 import { applyForm, toForm, type FormModel } from './form';
-import { PageError, TimelineClient, type Phase, type State, type StateInfo, type StopReason } from './timeline';
+import {
+  comesOfAge,
+  PageError,
+  TimelineClient,
+  type Phase,
+  type State,
+  type StateInfo,
+  type StopReason
+} from './timeline';
 import type { IWebSocketConstructor } from 'rx-nostr';
 import { RateGate } from './ratelimit';
 import { forHttp, hasPerAuthor, hasSimilar, offsetOf, pageSearch, sortOf, withLive, withRange } from './queryops';
@@ -767,7 +775,7 @@ export class Controller {
     const live = this.liveWanted;
     this.liveBlocked = this.keepLive && this.liveAllowed && !live ? 'offset' : null;
     this.live.start(
-      { search: this.executedQuery, limit: this.limit, live },
+      { search: this.executedQuery, limit: this.limit, live, age: comesOfAge(this.executedAst) },
       resume && newest > 0 ? { since: newest } : undefined
     );
   }

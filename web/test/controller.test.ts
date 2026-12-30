@@ -790,6 +790,44 @@ describe('newest order: failure paths', () => {
     c.dispose();
   });
 
+  it('a search with until:-1h opened again asks from an hour earlier: those posts are yet to come', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    const until: Expr = {
+      type: 'predicate',
+      predicate: { type: 'until', value: { type: 'relative', value: '-1h' } }
+    };
+    ASTS['猫 OR until:-1h'] = { type: 'or', children: [w('猫'), until] };
+    c.input = '猫 OR until:-1h';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(7, 50_000));
+    s.recv('EOSE', req[1]);
+    c.pauseLive();
+    c.resumeLive();
+    await vi.waitFor(() => expect(s.reqs().length).toBe(2));
+    expect((s.reqs()[1] as Req)[2].since).toBe(50_000 - 600 - 3600);
+    c.dispose();
+  });
+
+  it('a post that comes of age goes to its place by time, and the end of the range is no error', async () => {
+    const sockets: FakeWS[] = [];
+    const c = make(sockets);
+    c.input = 'a OR b';
+    await c.search();
+    const { s, req } = await first(sockets);
+    s.recv('EVENT', req[1], ev(3, 3000));
+    s.recv('EVENT', req[1], ev(1, 1000));
+    s.recv('EOSE', req[1]);
+    s.recv('EVENT', req[1], ev(2, 2000));
+    expect(c.hits.map((h) => h.event.created_at)).toEqual([3000, 2000, 1000]);
+    s.recv('CLOSED', req[1], 'live updates only without an until in the past');
+    // the switch keeps the wish, the state beside it says that nothing comes any more
+    expect([c.liveOn, c.liveState, c.liveNote, c.error, c.status]).toEqual([true, 'idle', null, null, 'ready']);
+    expect(s.reqs().length).toBe(1);
+    c.dispose();
+  });
+
   it('the switch on while the first results load keeps that same REQ open after its EOSE', async () => {
     const sockets: FakeWS[] = [];
     const c = make(sockets);

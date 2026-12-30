@@ -49,6 +49,9 @@ struct Inner {
   failures: HashMap<&'static str, VecDeque<fn() -> Error>>,
 }
 
+/// The ranges of `created_at` and the page size.
+type AgedRead = (Vec<(u64, u64)>, usize);
+
 #[derive(Default)]
 pub(crate) struct Fake {
   inner: Mutex<Inner>,
@@ -56,6 +59,8 @@ pub(crate) struct Fake {
   pub down: AtomicBool,
   /// Percolate requests the fake reports as running (abandoned ones, for the drain).
   pub running: AtomicUsize,
+  /// Every read of posts that came of age, oldest first.
+  pub aged_reads: Mutex<Vec<AgedRead>>,
   /// Added to every call, to model a slow cluster.
   pub delay: Mutex<Option<Duration>>,
 }
@@ -616,6 +621,47 @@ impl Fake {
       return Err(Error::Decode);
     }
     Ok(docs)
+  }
+
+  /// The documents that come of age ([`argus_os::Client::aged`]).
+  pub async fn aged(
+    &self,
+    ranges: &[(u64, u64)],
+    max_seq: u64,
+    after: Option<&(u64, EventId)>,
+    size: usize,
+  ) -> Result<Vec<FeedDoc>, Error> {
+    self
+      .aged_reads
+      .lock()
+      .unwrap()
+      .push((ranges.to_vec(), size));
+    self.call("aged").await?;
+    let inner = self.inner.lock().unwrap();
+    let key = |doc: &Doc| (doc.event.created_at, doc.event.id);
+    let mut docs: Vec<_> = inner
+      .docs
+      .values()
+      .filter(|doc| {
+        ranges
+          .iter()
+          .any(|&(from, to)| doc.event.created_at > from && doc.event.created_at <= to)
+      })
+      .filter(|doc| doc.origin_seq <= max_seq)
+      .filter(|doc| after.is_none_or(|after| key(doc) > *after))
+      .filter(|doc| !argus_os::HIDDEN_KINDS.contains(&doc.event.kind))
+      .collect();
+    docs.sort_by_key(|doc| key(doc));
+    docs.truncate(size);
+    Ok(
+      docs
+        .into_iter()
+        .map(|doc| FeedDoc {
+          origin_seq: doc.origin_seq,
+          event: doc.event.clone(),
+        })
+        .collect(),
+    )
   }
 
   /// Profiles as [`argus_os::Client::profiles`]; `bot_word` as a substring (the fake has no

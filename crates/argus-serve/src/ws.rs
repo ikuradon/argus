@@ -65,8 +65,10 @@ const ONCE_REACTIONS: &str = "live updates only without reaction counts";
 const ONCE_SEMANTIC: &str = "live updates only in keyword mode";
 /// `similar:` (grammar 6) is a ranking, answered once.
 const ONCE_SIMILAR: &str = "live updates only without similar:";
-/// The completion of a REQ whose every filter has an `until` in the past (an older page).
-const ONCE_ENDED: &str = "live updates only without an until in the past";
+/// The completion of a REQ that no post can start to match any more: every filter has an `until` in
+/// the past, in its text or beside it (an older page), or a range that is always empty. Also the
+/// end of a live one when that moment has passed.
+pub(crate) const ONCE_ENDED: &str = "live updates only without an until in the past";
 /// A newest-order search answered in full that could not stay open (no live slot, or the index
 /// behind). Not an error either: the client may search again later for new posts.
 const LIVE_UNAVAILABLE_GLOBAL: &str = "live updates unavailable: subscription limit";
@@ -74,6 +76,9 @@ const LIVE_UNAVAILABLE_IP: &str = "live updates unavailable: client subscription
 const LIVE_UNAVAILABLE_CONNECTION: &str = "live updates unavailable: connection subscription limit";
 /// A newest-order search with a word prefix while the live prefixes are at their cap (grammar 6).
 const LIVE_UNAVAILABLE_PREFIX: &str = "live updates unavailable: prefix limit";
+/// A newest-order search with a relative `until:` (or `-since:`) while the server has its fill of
+/// different ones.
+const LIVE_UNAVAILABLE_SLIDING: &str = "live updates unavailable: sliding range limit";
 const LIVE_UNAVAILABLE_BEHIND: &str = "live updates unavailable: search index behind";
 const LIVE_PARK_INTERRUPTED: &str = "live delivery interrupted; please reconnect";
 const LIFETIME_REACHED: &str = "connection lifetime reached";
@@ -209,6 +214,27 @@ impl Version {
       output.queue(Payload::Closed(Arc::clone(self), reason), 1);
     }
     true
+  }
+
+  /// End a live subscription that is over: `CLOSED` with `reason` after everything queued for it.
+  /// The hub has removed it.
+  pub fn complete(self: &Arc<Self>, reason: &'static str) {
+    self.release();
+    if let Some(output) = self.output.upgrade() {
+      output.queue(Payload::Complete(Arc::clone(self), reason), 1);
+    }
+  }
+
+  /// Hands on the `CLOSED` of a subscription that ended as it should.
+  fn handoff_completion(&self, publish: impl FnOnce() -> WsResult) -> WsResult {
+    self.handoff(ACTIVE, || {
+      let sent = self.start_frame(publish);
+      // A replacement cannot enter this fence until the handoff finishes.
+      let _ = self
+        .status
+        .compare_exchange(ACTIVE, REPLACED, Ordering::AcqRel, Ordering::Acquire);
+      sent
+    })
   }
 
   fn release(&self) {
@@ -403,6 +429,8 @@ enum Payload {
   /// upstream subscription was closed or replaced meanwhile.
   Raw(String, Option<Arc<crate::relay::Ticket>>),
   Closed(Arc<Version>, &'static str),
+  /// The `CLOSED` of a live subscription that is over ([`Version::complete`]).
+  Complete(Arc<Version>, &'static str),
   Batch(Batch),
   Flush(oneshot::Sender<()>),
   Ping,
@@ -581,6 +609,7 @@ impl Output {
       Payload::Closed(version, _) if version.status.load(Ordering::Acquire) != CLOSED => {
         return Enqueue::Stale;
       }
+      Payload::Complete(version, _) if !version.active() => return Enqueue::Stale,
       _ => None,
     };
     let control = matches!(
@@ -643,7 +672,7 @@ impl Output {
       .unwrap()
       .retain(|frame| match &frame.payload {
         Payload::Batch(batch) => batch.version.number != id,
-        Payload::Closed(version, _) => version.number != id,
+        Payload::Closed(version, _) | Payload::Complete(version, _) => version.number != id,
         _ => true,
       });
   }
@@ -1597,11 +1626,12 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
   .await?;
   let mut ids = BTreeSet::new();
   // A search in newest order stays open after EOSE; one filter in relevance order or with an
-  // `offset:` page makes the whole REQ a one-time search. So does a REQ whose every filter
-  // ends (`until`) in the past: an older page (a backdated post indexed later is not
-  // delivered). `live:` is accepted and ignored.
+  // `offset:` page makes the whole REQ a one-time search. So does a REQ that no post can start to
+  // match any more (`until` in the past, in the text or beside it): an older page (a backdated
+  // post indexed later is not delivered). `live:` is accepted and ignored.
   let mut intent = SearchIntent::Live;
-  let mut ended = true;
+  let mut edges = BTreeSet::new();
+  let mut live_end = Some(0);
   for (query, filter) in &mut parsed {
     query.expand_synonyms();
     if crate::semantic::mode(query) != argus_query::Mode::Keyword {
@@ -1620,13 +1650,15 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
       // A post reaches a count long after it is published.
       intent = SearchIntent::Once(ONCE_REACTIONS);
     }
-    ended &= filter.until.is_some_and(|until| until < now);
+    let window = argus_os::window::Window::new(query, filter);
+    edges.extend(window.edges);
+    live_end = live_end.zip(window.end).map(|(a, b): (u64, u64)| a.max(b));
     ids.extend(query.nip05.iter().cloned());
   }
   if ids.len() > MAX_REQUEST_NIP05 {
     return Err(TOO_MANY_NIP05);
   }
-  if ended && intent == SearchIntent::Live {
+  if intent == SearchIntent::Live && live_end.is_some_and(|end| end < now) {
     intent = SearchIntent::Once(ONCE_ENDED);
   }
   output.unknown_operators(parsed.iter().map(|(query, _)| query));
@@ -1839,6 +1871,15 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
         .filter(|admission: &Admission| dedup.insert(admission.id)),
     );
   }
+  let mut taken = None;
+  if intent == SearchIntent::Live {
+    taken = server.live.take_edges(edges);
+    if taken.is_none() {
+      server.metrics.rejected("sliding_range_limit");
+      version.release();
+      intent = SearchIntent::Once(LIVE_UNAVAILABLE_SLIDING);
+    }
+  }
   let acquired = if intent == SearchIntent::Live {
     match within(end, os.acquire(&leaves)).await? {
       // grammar 6: the live word prefixes are capped; the search is answered in full but does
@@ -1868,6 +1909,9 @@ async fn initial_search(request: InitialSearch<'_>) -> Result<InitialOutcome> {
       filters,
       _memory: Some(memory),
       _leaves: Some(guard),
+      since: now,
+      edges: taken.expect("a live plan has its edges"),
+      end: live_end,
     }))
   };
   Ok(InitialOutcome {
@@ -2207,6 +2251,14 @@ async fn write_frames(
         )
         .await
       }
+      Payload::Complete(version, reason) => {
+        send_text(
+          &mut sink,
+          RelayMessage::Closed(version.id.clone(), sensitive(reason)).to_json(),
+          |publish| version.handoff_completion(publish),
+        )
+        .await
+      }
       Payload::Wire(message) => send_text(&mut sink, message.to_json(), |publish| publish()).await,
       Payload::Ping => timeout(WORK, sink.send(Message::Ping(Default::default())))
         .await
@@ -2307,19 +2359,7 @@ async fn write_batch(
         sink,
         output,
         RelayMessage::Closed(version.id.clone(), sensitive(reason)),
-        |publish| {
-          version.handoff(ACTIVE, || {
-            let sent = version.start_frame(publish);
-            // A replacement cannot enter this fence until the handoff finishes.
-            let _ = version.status.compare_exchange(
-              ACTIVE,
-              REPLACED,
-              Ordering::AcqRel,
-              Ordering::Acquire,
-            );
-            sent
-          })
-        },
+        |publish| version.handoff_completion(publish),
       )
       .await;
     }

@@ -154,6 +154,7 @@ serve は状態を持たない。OpenSearch だけを読む: events の alias（
 - **live**: 新しい順の REQ は、初回の検索の後も CLOSE まで新しい投稿を照合して配る（`live:` の指定は
   廃止）。P が進むたびに、前の位置から P までの文書を `origin_seq` の順に索引から読み、語と引用の照合は
   OpenSearch の percolator（`argus-live`）に任せ、否定・OR・属性・wire のフィルタは serve が評価する。
+  時計で動く範囲（`until:-1h`）は、5 秒ごとに、その間に境目を越えた投稿をまとめて索引から読んで配る。
   索引が遅れているとき（ストアが P より先にいて、差が `mirror_lag_limit_seq` を超えるか state が古い）や
   live の枠が満ちているときは一度きりで答える。
 - **COUNT**（NIP-45）: 検索の条件に一致する件数の目安を OpenSearch で数える（P まで）。

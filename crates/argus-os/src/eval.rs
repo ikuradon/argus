@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use argus_nostr::{Filter, Pubkey};
-use argus_query::{Expr, ExprKind, FEED_KIND, ParsedQuery, Predicate};
+use argus_query::{Expr, ExprKind, FEED_KIND, ParsedQuery, Predicate, Time};
 use serde_json::Value;
 
 use crate::translate::{
@@ -257,7 +257,7 @@ pub fn live_matches(
   document: &Value,
   leaf: &dyn Fn(&LeafId) -> bool,
 ) -> Result<bool, TranslateError> {
-  Ok(LiveQuery::new(query, wire, context)?.matches(document, leaf))
+  Ok(LiveQuery::new(query, wire, context)?.matches(document, context.now, leaf))
 }
 
 /// A live subscription compiled for [`live_matches`]: the wire clauses and the query DSL of each
@@ -280,11 +280,15 @@ enum Node {
   Authors(Arc<PubkeySet>),
   /// `is:bot`: the author is on the bot list of the moment (one hash lookup).
   Bots(crate::Bots),
+  /// `since:-7d` and `until:-7d`: at most, at least this many seconds before the moment asked for.
+  Since(u64),
+  Until(u64),
   Query(Value),
 }
 
 impl LiveQuery {
-  /// `context` is fixed for the subscription (its evaluation time and resolved keys).
+  /// `context` is fixed for the subscription (its resolved keys and lists), but for its time: a
+  /// relative `since:`/`until:` counts from the `now` of each [`Self::matches`].
   pub fn new(
     query: &ParsedQuery,
     wire: &Filter,
@@ -297,8 +301,8 @@ impl LiveQuery {
     })
   }
 
-  /// Whether `document` matches, its text leaves answered by `leaf`.
-  pub fn matches(&self, document: &Value, leaf: &dyn Fn(&LeafId) -> bool) -> bool {
+  /// Whether `document` matches at `now`, its text leaves answered by `leaf`.
+  pub fn matches(&self, document: &Value, now: u64, leaf: &dyn Fn(&LeafId) -> bool) -> bool {
     let mut never = |_: &Value| false;
     let kind = document.get("kind").and_then(Value::as_u64);
     !HIDDEN_KINDS
@@ -309,16 +313,20 @@ impl LiveQuery {
         .wire
         .iter()
         .all(|clause| matches(clause, document, &mut never))
-      && self.root.matches(document, leaf)
+      && self.root.matches(document, now, leaf)
   }
 }
 
 impl Node {
-  fn matches(&self, document: &Value, leaf: &dyn Fn(&LeafId) -> bool) -> bool {
+  fn matches(&self, document: &Value, now: u64, leaf: &dyn Fn(&LeafId) -> bool) -> bool {
+    let holds = |child: &Self| child.matches(document, now, leaf);
+    let created_at = || document.get("created_at").and_then(Value::as_u64);
     match self {
-      Self::And(children) => children.iter().all(|child| child.matches(document, leaf)),
-      Self::Or(children) => children.iter().any(|child| child.matches(document, leaf)),
-      Self::Not(child) => !child.matches(document, leaf),
+      Self::And(children) => children.iter().all(holds),
+      Self::Or(children) => children.iter().any(holds),
+      Self::Not(child) => !holds(child),
+      Self::Since(ago) => created_at().is_some_and(|at| at.saturating_add(*ago) >= now),
+      Self::Until(ago) => created_at().is_some_and(|at| at.saturating_add(*ago) <= now),
       Self::Leaf(id) => leaf(id),
       Self::Authors(set) => author(document).is_some_and(|key| set.contains(&key)),
       Self::Bots(bots) => author(document).is_some_and(|key| bots.current().contains(&key)),
@@ -368,6 +376,8 @@ fn compile(expr: &Expr, context: &Context<'_>) -> Result<Option<Node>, Translate
         )?)))
       }
       Predicate::Is(argus_query::Is::Bot) => Some(Node::Bots(context.bots.clone())),
+      Predicate::Since(Time::Ago(ago)) => Some(Node::Since(ago.seconds())),
+      Predicate::Until(Time::Ago(ago)) => Some(Node::Until(ago.seconds())),
       _ => predicate_query(predicate, expr.span, context)?.map(Node::Query),
     },
   })
@@ -683,10 +693,10 @@ mod tests {
     assert_eq!(set.len(), 2);
     let node = Node::Authors(Arc::clone(&set));
     let no = |_: &LeafId| false;
-    assert!(node.matches(&json!({"pubkey": a.to_hex()}), &no));
-    assert!(!node.matches(&json!({"pubkey": "0".repeat(64)}), &no));
-    assert!(!node.matches(&json!({"pubkey": "not hex"}), &no));
-    assert!(!node.matches(&json!({}), &no));
+    assert!(node.matches(&json!({"pubkey": a.to_hex()}), 1_000, &no));
+    assert!(!node.matches(&json!({"pubkey": "0".repeat(64)}), 1_000, &no));
+    assert!(!node.matches(&json!({"pubkey": "not hex"}), 1_000, &no));
+    assert!(!node.matches(&json!({}), 1_000, &no));
     let query = set.query();
     assert_eq!(
       query,
@@ -727,13 +737,13 @@ mod tests {
     let doc = |key: Pubkey| json!({"kind": 1, "pubkey": key.to_hex(), "created_at": 900});
     let no = |_: &LeafId| false;
     // not loaded yet: nobody is a bot
-    assert!(!only.matches(&doc(bot), &no) && not.matches(&doc(bot), &no));
+    assert!(!only.matches(&doc(bot), 1_000, &no) && not.matches(&doc(bot), 1_000, &no));
     bots.replace(PubkeySet::new([bot]));
-    assert!(only.matches(&doc(bot), &no) && !only.matches(&doc(person), &no));
-    assert!(!not.matches(&doc(bot), &no) && not.matches(&doc(person), &no));
+    assert!(only.matches(&doc(bot), 1_000, &no) && !only.matches(&doc(person), 1_000, &no));
+    assert!(!not.matches(&doc(bot), 1_000, &no) && not.matches(&doc(person), 1_000, &no));
     // the author dropped the flag
     bots.replace(PubkeySet::new([]));
-    assert!(!only.matches(&doc(bot), &no) && not.matches(&doc(bot), &no));
+    assert!(!only.matches(&doc(bot), 1_000, &no) && not.matches(&doc(bot), 1_000, &no));
     bots.replace(PubkeySet::new([bot]));
     let translation = crate::translate(
       &argus_query::parse("kind:1 -is:bot").unwrap(),
@@ -753,5 +763,43 @@ mod tests {
       "{}",
       translation.query
     );
+  }
+
+  /// A relative bound counts from the moment asked for, exactly as a search translated at that
+  /// moment: at the bound, a second before it and after it.
+  #[test]
+  fn relative_bounds_move_as_a_search_of_that_moment() {
+    let no = |_: &LeafId| false;
+    let doc = json!({"kind": 1, "created_at": 100_000});
+    for (text, first, last) in [
+      ("until:-1h", 103_600, u64::MAX),
+      ("since:-1h", 0, 103_600),
+      ("since:-2h until:-1h", 103_600, 107_200),
+      ("kind:1 -until:-1h", 0, 103_599),
+      ("kind:1 -since:-1h", 103_601, u64::MAX),
+      ("since:-10m OR until:-1h", 0, 100_600),
+    ] {
+      let query = argus_query::parse(text).unwrap();
+      let keys = BTreeMap::new();
+      let at = |now: u64| Context {
+        now,
+        keys: &keys,
+        following: &crate::NO_FOLLOWING,
+        bots: &crate::NO_BOTS,
+        similar: None,
+      };
+      let wire = Filter::default();
+      let live = LiveQuery::new(&query, &wire, &at(50_000)).unwrap();
+      for now in [
+        90_000, 100_000, 100_600, 100_601, 103_599, 103_600, 103_601, 107_200, 107_201, 500_000,
+      ] {
+        let search = translate(&query, &wire, &at(now), None).unwrap().query;
+        let expected = matches(&search, &doc, &mut |_| false);
+        assert_eq!(live.matches(&doc, now, &no), expected, "{text} at {now}");
+        if !text.contains("OR") {
+          assert_eq!(expected, (first..=last).contains(&now), "{text} at {now}");
+        }
+      }
+    }
   }
 }
